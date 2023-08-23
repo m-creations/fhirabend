@@ -1,0 +1,24 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(defsystem "fhirabend"
+  :description "End-to-end FHIR ingest demo: hclo HTTP server -> jaysimd
+tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
+  :author "m-creations GmbH"
+  :licence "AGPL-3.0-or-later"
+  :depends-on ("jaysimd" "hclo" "postmodern")
+  :pathname "src"
+  :serial t
+  :components ((:file "package")
+               (:file "fhirabend"))
+  :in-order-to ((test-op (test-op "fhirabend/test"))))
+
+(defsystem "fhirabend/test"
+  :description "Test suite for fhirabend."
+  :depends-on ("fhirabend" "hu.dwim.stefil")
+  :pathname "test"
+  :serial t
+  :components ((:file "package")
+               (:file "main")
+               (:file "end-to-end"))
+  :perform (test-op (op c)
+             (uiop:symbol-call '#:fhirabend/test '#:run-tests)))
