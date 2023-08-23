@@ -16,17 +16,22 @@
 
 (defparameter *table* "fhir_resources")
 
-(defun ensure-schema ()
-  (postmodern:with-connection *db-spec*
-    (postmodern:query "CREATE EXTENSION IF NOT EXISTS binary_jsonb")
-    (postmodern:query
-     (format nil "CREATE TABLE IF NOT EXISTS ~a (
-                    id bigserial PRIMARY KEY,
-                    received timestamptz NOT NULL DEFAULT now(),
-                    j jsonb NOT NULL)" *table*))
-    (postmodern:query
-     (format nil "ALTER TABLE ~a ALTER COLUMN j SET COMPRESSION lz4"
-             *table*))))
+(defparameter *migrations-dir*
+  (asdf:system-relative-pathname "fhirabend" "db/migrations/"))
+
+(defun migrate ()
+  (destructuring-bind (database user password host &key (port 5432))
+      *db-spec*
+    (let* ((provider (migratum.provider.local-path:make-provider
+                      (list *migrations-dir*)))
+           (driver (migratum.driver.postmodern-postgresql:make-driver
+                    provider
+                    (list :database database :user-name user
+                          :password password :host host :port port))))
+      (migratum:driver-init driver)
+      (unwind-protect
+           (migratum:apply-pending driver)
+        (migratum:driver-shutdown driver)))))
 
 (defun ingest (body-string)
   (let* ((doc (jaysimd:parse-document body-string))
@@ -135,7 +140,7 @@
       (hclo:respond req 405 "Method Not Allowed" :body "")))
 
 (defun start (&key (port *http-port*) (workers 4))
-  (ensure-schema)
+  (migrate)
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))

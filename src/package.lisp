@@ -4,7 +4,7 @@
   (:use #:cl)
   (:export #:start
            #:main
-           #:ensure-schema
+           #:migrate
            #:*http-port*
            #:*db-spec*
            #:*table*))
