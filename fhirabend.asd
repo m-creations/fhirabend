@@ -5,7 +5,7 @@
 tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :author "m-creations GmbH"
   :licence "AGPL-3.0-or-later"
-  :depends-on ("jaysimd" "hclo" "postmodern"
+  :depends-on ("jaysimd" "hclo" "postmodern" "uuid"
                "cl-migratum"
                "cl-migratum.provider.local-path"
                "cl-migratum.driver.postmodern-postgresql")
