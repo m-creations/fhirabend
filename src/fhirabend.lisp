@@ -63,7 +63,7 @@
 (defun %resource-type (node)
   (%string-member node "resourceType"))
 
-(defun %rewrite-references (node idmap)
+(defun %rewrite-references (node idmap unresolved)
   (case (jaysimd:json-type node)
     (:object
      (let ((members '()))
@@ -74,38 +74,81 @@
          (destructuring-bind (key . value) member
            (if (and (equal key "reference")
                     (eq :string (jaysimd:json-type value)))
-               (let ((new (gethash (jaysimd:json-value value) idmap)))
-                 (when new
-                   (jaysimd:json-set node "reference" new)))
-               (%rewrite-references value idmap))))))
+               (let* ((ref (jaysimd:json-value value))
+                      (new (gethash ref idmap)))
+                 (cond
+                   (new (jaysimd:json-set node "reference" new))
+                   ((%local-reference-parts ref)
+                    (setf (gethash ref unresolved) t))))
+               (%rewrite-references value idmap unresolved))))))
     (:array
      (jaysimd:map-json-array
-      (lambda (element) (%rewrite-references element idmap))
+      (lambda (element) (%rewrite-references element idmap unresolved))
       node))))
 
-(defun %ingest-bundle (root)
-  (let ((entries (jaysimd:json-get root "entry"))
-        (idmap (make-hash-table :test #'equal))
-        (planned '()))
-    (unless (and entries (eq :array (jaysimd:json-type entries)))
-      (error "Bundle without entry array"))
-    ;; pass 1 — mint server ids, record fullUrl/Type-id mappings
-    (jaysimd:map-json-array
-     (lambda (entry)
-       (let* ((resource (and (eq :object (jaysimd:json-type entry))
-                             (jaysimd:json-get entry "resource")))
-              (rtype (%resource-type resource))
-              (request (and (eq :object (jaysimd:json-type entry))
-                            (jaysimd:json-get entry "request")))
-              (method (or (%string-member request "method") "POST"))
-              (full-url (%string-member entry "fullUrl")))
-         (unless rtype
-           (error "bundle entry without resource.resourceType"))
-         (unless (equal "POST" method)
-           (error "bundle entry method ~a not supported yet ~
-                   (only POST)" method))
-         (let* ((table (%r4-table rtype))
-                (id (%v4-uuid))
+(defun %local-reference-parts (ref)
+  (let ((slash (position #\/ ref)))
+    (when (and slash
+               (not (find #\? ref))
+               (not (find #\# ref))
+               (not (find #\: ref))
+               (= slash (position #\/ ref :from-end t)))
+      (let ((rtype (subseq ref 0 slash)))
+        (when (gethash rtype *r4-types*)
+          (values rtype (subseq ref (1+ slash))))))))
+
+(defun %uuid-string-p (string)
+  (and (= 36 (length string))
+       (loop for ch across string
+             for i from 0
+             always (if (member i '(8 13 18 23))
+                        (char= ch #\-)
+                        (digit-char-p ch 16)))))
+
+(defun %check-external-references (unresolved)
+  (let ((by-type (make-hash-table :test #'equal)))
+    (loop for ref being the hash-keys of unresolved
+          do (multiple-value-bind (rtype id) (%local-reference-parts ref)
+               ;; non-uuid ids cannot exist in our tables: dangling
+               (unless (%uuid-string-p id)
+                 (error "dangling reference ~a (no such resource)" ref))
+               (push id (gethash rtype by-type))))
+    (loop for rtype being the hash-keys of by-type
+            using (hash-value ids)
+          do (let* ((found (postmodern:query
+                            (format nil "SELECT count(*) FROM r4.\"~a\" ~
+                                         WHERE id = ANY($1::uuid[])"
+                                    (gethash rtype *r4-types*))
+                            (coerce (remove-duplicates ids :test #'equal)
+                                    'vector)
+                            :single))
+                    (wanted (length (remove-duplicates ids :test #'equal))))
+               (unless (= found wanted)
+                 (error "dangling reference(s) to ~a: ~d of ~d targets ~
+                         not stored" rtype (- wanted found) wanted))))))
+
+(defun %if-match-version (if-match)
+  (when if-match
+    (let ((start (position-if #'digit-char-p if-match)))
+      (and start (parse-integer if-match :start start
+                                         :junk-allowed t)))))
+
+(defun %plan-entry (entry idmap)
+  (let* ((resource (and (eq :object (jaysimd:json-type entry))
+                        (jaysimd:json-get entry "resource")))
+         (rtype (%resource-type resource))
+         (request (and (eq :object (jaysimd:json-type entry))
+                       (jaysimd:json-get entry "request")))
+         (method (or (%string-member request "method") "POST"))
+         (full-url (%string-member entry "fullUrl")))
+    (unless rtype
+      (error "bundle entry without resource.resourceType"))
+    (let ((table (%r4-table rtype)))
+      (cond
+        ((equal "POST" method)
+         ;; create: the server assigns the id; a client id only serves as a
+         ;; bundle-local reference key
+         (let* ((id (%v4-uuid))
                 (location (concatenate 'string rtype "/" id))
                 (old-id (%string-member resource "id")))
            (when full-url
@@ -115,27 +158,89 @@
                             idmap)
                    location))
            (jaysimd:json-set resource "id" id)
-           (push (list table id resource location) planned))))
+           (list :create table id resource location nil)))
+        ((equal "PUT" method)
+         ;; update: the id must name a stored row, checked inside the
+         ;; transaction; update-as-create is disabled
+         (let* ((url (%string-member request "url"))
+                (rt/id (or url (error "PUT entry without request.url"))))
+           (multiple-value-bind (url-type id)
+               (%local-reference-parts rt/id)
+             (unless (and url-type (equal url-type rtype))
+               (error "PUT url ~a does not name a ~a" rt/id rtype))
+             (unless (%uuid-string-p id)
+               (error "update target ~a not stored here ~
+                       (update-as-create is disabled)" rt/id))
+             (let ((location (concatenate 'string rtype "/" id)))
+               (when full-url
+                 (setf (gethash full-url idmap) location))
+               (jaysimd:json-set resource "id" id)
+               (list :update table id resource location
+                     (%if-match-version
+                      (%string-member request "ifMatch")))))))
+        (t
+         (error "bundle entry method ~a not supported" method))))))
+
+(defun %store-plan (plan)
+  (destructuring-bind (op table id resource location if-match) plan
+    (declare (ignore location))
+    (let ((datum (jaysimd:serialize-jsonb-node resource)))
+      (ecase op
+        (:create
+         (postmodern:query
+          (format nil "INSERT INTO r4.\"~a\" (id, j) ~
+                       VALUES ($1, binary_jsonb($2))" table)
+          id datum)
+         "201 Created")
+        (:update
+         (let ((rows (postmodern:query
+                      (format nil
+                              "UPDATE r4.\"~a\" ~
+                               SET j = binary_jsonb($2), ~
+                                   version = version + 1 ~
+                               WHERE id = $1 ~a ~
+                               RETURNING version"
+                              table
+                              (if if-match
+                                  (format nil "AND version = ~d" if-match)
+                                  ""))
+                      id datum)))
+           (unless rows
+             (if (and if-match
+                      (postmodern:query
+                       (format nil "SELECT 1 FROM r4.\"~a\" WHERE id = $1"
+                               table)
+                       id :single))
+                 (error "version conflict updating ~a/~a ~
+                         (If-Match ~d)" table id if-match)
+                 (error "update target ~a/~a not found ~
+                         (update-as-create is disabled)" table id)))
+           "200 OK"))))))
+
+(defun %ingest-bundle (root)
+  (let ((entries (jaysimd:json-get root "entry"))
+        (idmap (make-hash-table :test #'equal))
+        (unresolved (make-hash-table :test #'equal))
+        (planned '()))
+    (unless (and entries (eq :array (jaysimd:json-type entries)))
+      (error "Bundle without entry array"))
+    (jaysimd:map-json-array
+     (lambda (entry) (push (%plan-entry entry idmap) planned))
      entries)
     (setf planned (nreverse planned))
-    ;; pass 2 — rewrite bundle-local references
     (dolist (p planned)
-      (%rewrite-references (third p) idmap))
-    ;; store — the whole bundle in one transaction (atomicity)
+      (%rewrite-references (fourth p) idmap unresolved))
     (postmodern:with-connection *db-spec*
       (postmodern:with-transaction ()
-        (dolist (p planned)
-          (destructuring-bind (table id resource location) p
-            (declare (ignore location))
-            (postmodern:query
-             (format nil "INSERT INTO r4.\"~a\" (id, j) ~
-                          VALUES ($1, binary_jsonb($2))" table)
-             id (jaysimd:serialize-jsonb-node resource))))))
-    (mapcar #'fourth planned)))
+        (%check-external-references unresolved)
+        (loop for p in planned
+              collect (cons (%store-plan p) (fifth p)))))))
 
 (defun %ingest-resource (doc root rtype)
   (let ((table (%r4-table rtype))
-        (id (%v4-uuid)))
+        (id (%v4-uuid))
+        (idmap (make-hash-table :test #'equal))
+        (unresolved (make-hash-table :test #'equal)))
     (jaysimd:json-set root "id" id)
     ;; stamp ingestion metadata through the overlay, without
     ;; materialising the document
@@ -143,11 +248,14 @@
                       (let ((meta (make-hash-table :test #'equal)))
                         (setf (gethash "source" meta) "fhirabend")
                         meta))
+    (%rewrite-references root idmap unresolved)
     (postmodern:with-connection *db-spec*
-      (postmodern:query
-       (format nil "INSERT INTO r4.\"~a\" (id, j) ~
-                    VALUES ($1, binary_jsonb($2))" table)
-       id (jaysimd:serialize-jsonb doc)))
+      (postmodern:with-transaction ()
+        (%check-external-references unresolved)
+        (postmodern:query
+         (format nil "INSERT INTO r4.\"~a\" (id, j) ~
+                      VALUES ($1, binary_jsonb($2))" table)
+         id (jaysimd:serialize-jsonb doc))))
     id))
 
 (defun ingest (body-string)
@@ -160,6 +268,115 @@
         (values :bundle (%ingest-bundle root))
         (values :resource rtype (%ingest-resource doc root rtype)))))
 
+(define-condition fhir-error (simple-error)
+  ((status :initarg :status :reader fhir-error-status)))
+
+(defun fhir-error (status format &rest arguments)
+  (error 'fhir-error :status status
+                     :format-control format
+                     :format-arguments arguments))
+
+(defparameter *fhir-content-type*
+  '(("Content-Type" . "application/fhir+json")))
+
+(defun %etag (version)
+  (cons "ETag" (format nil "W/\"~d\"" version)))
+
+(defun %created-response (rtype id)
+  (list :status 201 :reason "Created"
+        :headers (list* (cons "Location"
+                              (format nil "/fhir/~a/~a" rtype id))
+                        (%etag 1)
+                        *fhir-content-type*)
+        :body (format nil "{\"id\":\"~a\",\"resourceType\":\"~a\"}"
+                      id (%json-escape rtype))))
+
+(defun %rest-post-base (body)
+  (multiple-value-bind (kind a b) (ingest body)
+    (ecase kind
+      (:bundle
+       ;; FHIR transaction: 200 OK with a transaction-response bundle;
+       ;; all entries are stored in one transaction
+       (list :status 200 :reason "OK"
+             :headers *fhir-content-type*
+             :body (%transaction-response a)))
+      (:resource (%created-response a b)))))
+
+(defun %rest-create (rtype body)
+  (%r4-table rtype)
+  (let* ((doc (jaysimd:parse-document body))
+         (root (jaysimd:document-root doc))
+         (body-type (%resource-type root)))
+    (unless (equal body-type rtype)
+      (fhir-error 400 "resourceType ~a does not match URL type ~a"
+                  body-type rtype))
+    (%created-response rtype (%ingest-resource doc root rtype))))
+
+(defun %checked-target (rtype id)
+  (let ((table (gethash rtype *r4-types*)))
+    (unless table
+      (fhir-error 404 "unknown resource type ~a" rtype))
+    (unless (%uuid-string-p id)
+      (fhir-error 404 "~a/~a not found" rtype id))
+    table))
+
+(defun %rest-read (rtype id)
+  (let ((table (%checked-target rtype id)))
+    (postmodern:with-connection *db-spec*
+      (let ((row (postmodern:query
+                  (format nil "SELECT j::text, version FROM r4.\"~a\" ~
+                               WHERE id = $1" table)
+                  id :row)))
+        (unless row
+          (fhir-error 404 "~a/~a not found" rtype id))
+        (list :status 200 :reason "OK"
+              :headers (list* (%etag (second row)) *fhir-content-type*)
+              :body (first row))))))
+
+(defun %rest-update (rtype id body)
+  (let* ((table (%checked-target rtype id))
+         (doc (jaysimd:parse-document body))
+         (root (jaysimd:document-root doc))
+         (body-type (%resource-type root))
+         (idmap (make-hash-table :test #'equal))
+         (unresolved (make-hash-table :test #'equal)))
+    (unless (equal body-type rtype)
+      (fhir-error 400 "resourceType ~a does not match URL type ~a"
+                  body-type rtype))
+    (jaysimd:json-set root "id" id)
+    (%rewrite-references root idmap unresolved)
+    (postmodern:with-connection *db-spec*
+      (postmodern:with-transaction ()
+        (%check-external-references unresolved)
+        (let ((rows (postmodern:query
+                     (format nil "UPDATE r4.\"~a\" ~
+                                  SET j = binary_jsonb($2), ~
+                                      version = version + 1 ~
+                                  WHERE id = $1 RETURNING version"
+                             table)
+                     id (jaysimd:serialize-jsonb doc))))
+          (unless rows
+            (fhir-error 404 "update target ~a/~a not found ~
+                             (update-as-create is disabled)" rtype id))
+          (list :status 200 :reason "OK"
+                :headers (list* (%etag (first (first rows)))
+                                *fhir-content-type*)
+                :body (format nil
+                              "{\"id\":\"~a\",\"resourceType\":\"~a\"}"
+                              id (%json-escape rtype))))))))
+
+(defun %rest-delete (rtype id)
+  (let ((table (%checked-target rtype id)))
+    (postmodern:with-connection *db-spec*
+      (let ((rows (postmodern:query
+                   (format nil "DELETE FROM r4.\"~a\" WHERE id = $1 ~
+                                RETURNING id" table)
+                   id)))
+        (unless rows
+          (fhir-error 404 "~a/~a not found" rtype id))
+        ;; no reverse-reference check: a delete may leave dangling references
+        (list :status 204 :reason "No Content" :headers '() :body "")))))
+
 (defun %json-escape (string)
   (with-output-to-string (s)
     (loop for ch across string
@@ -170,68 +387,108 @@
                       (format s "\\u~4,'0x" (char-code ch))
                       (write-char ch s)))))))
 
-(defun %transaction-response (locations)
+(defun %transaction-response (results)
   (with-output-to-string (s)
     (format s "{\"resourceType\":\"Bundle\",\"id\":\"~a\",~
                \"type\":\"transaction-response\",\"entry\":["
             (%v4-uuid))
-    (loop for location in locations
+    (loop for (status . location) in results
           for i from 0
           do (when (plusp i) (write-char #\, s))
-             (format s "{\"response\":{\"status\":\"201 Created\",~
-                        \"location\":\"~a\"}}" location))
+             (format s "{\"response\":{\"status\":\"~a\",~
+                        \"location\":\"~a\"}}" status location))
     (write-string "]}" s)))
+
+(defun %parse-fhir-path (path)
+  (let ((rest (string-trim "/" (subseq path (min (length "/fhir")
+                                                 (length path))))))
+    (if (zerop (length rest))
+        (values nil nil)
+        (let ((slash (position #\/ rest)))
+          (if slash
+              (values (subseq rest 0 slash)
+                      (let ((id (string-right-trim
+                                 "/" (subseq rest (1+ slash)))))
+                        (and (plusp (length id)) id)))
+              (values rest nil))))))
+
+(defun %dispatch-rest (method rtype id body)
+  (cond
+    ((and (equal method "POST") (null rtype))
+     (%rest-post-base body))                       ; transaction/create
+    ((and (equal method "POST") rtype (null id))
+     (%rest-create rtype body))
+    ((and (equal method "GET") rtype id)
+     (%rest-read rtype id))
+    ((and (equal method "GET") rtype)
+     (fhir-error 501 "search is not implemented"))
+    ((and (equal method "PUT") rtype id)
+     (%rest-update rtype id body))
+    ((and (equal method "DELETE") rtype id)
+     (%rest-delete rtype id))
+    (t
+     (fhir-error 405 "method ~a not supported on this path" method))))
+
+(defun %error-plist (status message)
+  (list :status status
+        :reason (case status
+                  (400 "Bad Request") (404 "Not Found")
+                  (405 "Method Not Allowed") (409 "Conflict")
+                  (501 "Not Implemented") (t "Error"))
+        :headers '(("Content-Type" . "application/json"))
+        :body (format nil "{\"error\":\"~a\"}" (%json-escape message))))
 
 (defun fhir-handler (pool)
   (lambda (req)
-    (if (not (equal "POST" (hclo:request-method req)))
-        (hclo:respond req 405 "Method Not Allowed"
-                      :headers '(("Content-Type" . "application/json"))
-                      :body "{\"error\":\"POST a FHIR resource\"}")
-        (let ((body (hclo:request-body req)))
-          (hclo:defer-async
-           pool req
-           (lambda ()
-             ;; worker thread: the whole pipeline
-             (handler-case (multiple-value-list (ingest body))
-               (jaysimd:json-parse-error (c)
-                 (list :client-error (princ-to-string c)))
-               (error (c)
-                 (list :client-error (princ-to-string c)))))
-           (lambda (pending result)
-             (destructuring-bind (status . value) result
-               (cond
-                 ((not (eq status :ok))
-                  (hclo:complete-response
-                   pending 500 "Internal Server Error"
-                   :headers '(("Content-Type" . "application/json"))
-                   :body (format nil "{\"error\":~s}"
-                                 (%json-escape (princ-to-string value)))))
-                 ((eq (first value) :client-error)
-                  (hclo:complete-response
-                   pending 400 "Bad Request"
-                   :headers '(("Content-Type" . "application/json"))
-                   :body (format nil "{\"error\":\"~a\"}"
-                                 (%json-escape (second value)))))
-                 ((eq (first value) :bundle)
-                  ;; FHIR transaction: 200 OK with a transaction-response bundle;
-                  ;; all entries are stored in one transaction
-                  (hclo:complete-response
-                   pending 200 "OK"
-                   :headers '(("Content-Type" . "application/fhir+json"))
-                   :body (%transaction-response (second value))))
-                 (t
-                  (destructuring-bind (kind resource-type id) value
-                    (declare (ignore kind))
-                    (hclo:complete-response
-                     pending 201 "Created"
-                     :headers '(("Content-Type" . "application/json"))
-                     :body (format nil
-                                   "{\"id\":\"~a\",\"resourceType\":\"~a\"}"
-                                   id (%json-escape resource-type)))))))))))))
+    (let ((method (hclo:request-method req))
+          (path (hclo:request-path req))
+          (body (hclo:request-body req)))
+      (hclo:defer-async
+       pool req
+       (lambda ()
+         ;; worker thread: parse path, run the interaction
+         (handler-case
+             (multiple-value-bind (rtype id) (%parse-fhir-path path)
+               (%dispatch-rest method rtype id body))
+           (fhir-error (c)
+             (%error-plist (fhir-error-status c) (princ-to-string c)))
+           (jaysimd:json-parse-error (c)
+             (%error-plist 400 (princ-to-string c)))
+           (error (c)
+             (%error-plist 400 (princ-to-string c)))))
+       (lambda (pending result)
+         (destructuring-bind (status . value) result
+           (if (not (eq status :ok))
+               (hclo:complete-response
+                pending 500 "Internal Server Error"
+                :headers '(("Content-Type" . "application/json"))
+                :body (format nil "{\"error\":~s}"
+                              (%json-escape (princ-to-string value))))
+               (hclo:complete-response
+                pending (getf value :status) (getf value :reason)
+                :headers (getf value :headers)
+                :body (getf value :body)))))))))
 
 (defparameter *capability-statement*
-  "{\"resourceType\":\"CapabilityStatement\",\"status\":\"active\",\"date\":\"2026-07-24\",\"kind\":\"instance\",\"software\":{\"name\":\"FHIRAbend\"},\"fhirVersion\":\"4.0.1\",\"format\":[\"application/fhir+json\"],\"rest\":[{\"mode\":\"server\",\"interaction\":[{\"code\":\"transaction\"}]}]}")
+  (with-output-to-string (s)
+    (write-string
+     "{\"resourceType\":\"CapabilityStatement\",\"status\":\"active\",\
+\"date\":\"2026-07-25\",\"kind\":\"instance\",\
+\"software\":{\"name\":\"FHIRAbend\"},\"fhirVersion\":\"4.0.1\",\
+\"format\":[\"application/fhir+json\"],\
+\"rest\":[{\"mode\":\"server\",\
+\"interaction\":[{\"code\":\"transaction\"}],\"resource\":[" s)
+    (let ((types (sort (loop for k being the hash-keys of *r4-types*
+                             collect k)
+                       #'string<)))
+      (loop for rtype in types
+            for i from 0
+            do (when (plusp i) (write-char #\, s))
+               (format s "{\"type\":\"~a\",\"interaction\":[~
+                          {\"code\":\"read\"},{\"code\":\"create\"},~
+                          {\"code\":\"update\"},{\"code\":\"delete\"}]}"
+                       rtype)))
+    (write-string "]}]}" s)))
 
 (defun metadata-handler (req)
   (if (equal "GET" (hclo:request-method req))

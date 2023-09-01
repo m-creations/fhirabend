@@ -192,3 +192,157 @@
                                     *test-port*))
                       :output s))))
           (is (equal "405" out))))))
+
+(defun create-patient (&optional (family "Roe"))
+  (multiple-value-bind (status body)
+      (post-string (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}"
+                           family))
+    (assert (= 201 status))
+    (fetch-json-string "id" body)))
+
+(defun put-bundle (rtype id resource-json &optional if-match)
+  (post-string
+   (format nil
+           "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+              {\"resource\":~a,
+               \"request\":{\"method\":\"PUT\",\"url\":\"~a/~a\"~@[,\"ifMatch\":\"W/\\\"~d\\\"\"~]}}]}"
+           resource-json rtype id if-match)))
+
+(deftest test-end-to-end-put-update ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Before")))
+          ;; happy path with matching If-Match
+          (multiple-value-bind (status body)
+              (put-bundle "Patient" id
+                          "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"After\"}]}"
+                          1)
+            (is (= 200 status))
+            (is (search "\"status\":\"200 OK\"" body))
+            (postmodern:with-connection fhirabend:*db-spec*
+              (is (equal (list "After" 2)
+                         (postmodern:query
+                          "SELECT j->'name'->0->>'family', version
+                           FROM r4.patient WHERE id = $1::uuid"
+                          id :row)))))
+          ;; stale If-Match -> whole bundle rejected, row unchanged
+          (multiple-value-bind (status body)
+              (put-bundle "Patient" id
+                          "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Lost\"}]}"
+                          1)
+            (is (= 400 status))
+            (is (search "version conflict" body))
+            (postmodern:with-connection fhirabend:*db-spec*
+              (is (equal "After"
+                         (postmodern:query
+                          "SELECT j->'name'->0->>'family'
+                           FROM r4.patient WHERE id = $1::uuid"
+                          id :single)))))
+          ;; unknown id -> update-as-create disabled
+          (multiple-value-bind (status body)
+              (put-bundle "Patient"
+                          "00000000-0000-4000-8000-000000000000"
+                          "{\"resourceType\":\"Patient\"}")
+            (is (= 400 status))
+            (is (search "update-as-create is disabled" body)))))))
+
+(deftest test-end-to-end-external-references ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Target")))
+          ;; reference to a stored resource: accepted, left as-is
+          (multiple-value-bind (status body)
+              (post-string
+               (format nil
+                       "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                          {\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                                         \"subject\":{\"reference\":\"Patient/~a\"}},
+                           \"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}"
+                       id))
+            (is (= 200 status))
+            (let ((obs-loc (first (response-locations body))))
+              (is (= 1 (location-row-exists-p obs-loc)))))
+          ;; dangling literal reference: whole bundle rejected
+          (multiple-value-bind (status body)
+              (post-string
+               "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                  {\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                                 \"subject\":{\"reference\":\"Patient/11111111-2222-4333-8444-555555555555\"}},
+                   \"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}")
+            (is (= 400 status))
+            (is (search "dangling" body)))))))
+
+(defun curl-rest (method path &optional body)
+  (let ((out (with-output-to-string (s)
+               (uiop:run-program
+                (append (list "curl" "-s" "-D" "-" "-X" method)
+                        (when body (list "--data-binary" body))
+                        (list (format nil "http://127.0.0.1:~d~a"
+                                      *test-port* path)))
+                :output s))))
+    ;; headers block ends at the blank line
+    (let* ((sep (search (format nil "~c~c~c~c" #\Return #\Newline
+                                #\Return #\Newline)
+                        out))
+           (headers (subseq out 0 sep))
+           (body (subseq out (+ sep 4)))
+           (status (parse-integer headers
+                                  :start (1+ (position #\Space headers))
+                                  :junk-allowed t)))
+      (values status body headers))))
+
+(deftest test-end-to-end-rest-surface ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        ;; create via typed path
+        (multiple-value-bind (status body headers)
+            (curl-rest "POST" "/fhir/Patient"
+                       "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Rest\"}]}")
+          (is (= 201 status))
+          (is (search "Location: /fhir/Patient/" headers))
+          (let ((id (fetch-json-string "id" body)))
+            ;; read: canonical jsonb text + ETag
+            (multiple-value-bind (status body headers)
+                (curl-rest "GET" (format nil "/fhir/Patient/~a" id))
+              (is (= 200 status))
+              (is (search "W/\"1\"" headers))
+              (is (search "\"family\": \"Rest\"" body)) ; jsonb text form
+              (is (search "application/fhir+json" headers)))
+            ;; update: version bumps, DB row changes
+            (multiple-value-bind (status body headers)
+                (curl-rest "PUT" (format nil "/fhir/Patient/~a" id)
+                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Rested\"}]}")
+              (declare (ignore body))
+              (is (= 200 status))
+              (is (search "W/\"2\"" headers)))
+            (postmodern:with-connection fhirabend:*db-spec*
+              (is (equal "Rested"
+                         (postmodern:query
+                          "SELECT j->'name'->0->>'family'
+                           FROM r4.patient WHERE id = $1::uuid"
+                          id :single))))
+            ;; type mismatch body vs url
+            (multiple-value-bind (status body)
+                (curl-rest "PUT" (format nil "/fhir/Patient/~a" id)
+                           "{\"resourceType\":\"Observation\",\"status\":\"final\"}")
+              (is (= 400 status))
+              (is (search "does not match" body)))
+            ;; delete, then read -> 404
+            (is (= 204 (curl-rest "DELETE"
+                                  (format nil "/fhir/Patient/~a" id))))
+            (is (= 404 (curl-rest "GET"
+                                  (format nil "/fhir/Patient/~a" id))))
+            ;; delete again -> 404
+            (is (= 404 (curl-rest "DELETE"
+                                  (format nil "/fhir/Patient/~a" id))))))
+        ;; search not implemented
+        (is (= 501 (curl-rest "GET" "/fhir/Patient")))
+        ;; unknown type segment
+        (is (= 404 (curl-rest "GET"
+                              "/fhir/NotAThing/00000000-0000-4000-8000-000000000000"))))))
