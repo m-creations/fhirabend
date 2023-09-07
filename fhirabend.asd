@@ -12,7 +12,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :pathname "src"
   :serial t
   :components ((:file "package")
-               (:file "fhirabend"))
+               (:file "fhirabend")
+               (:file "search"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))
 
 (defsystem "fhirabend/test"

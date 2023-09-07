@@ -412,16 +412,19 @@
                         (and (plusp (length id)) id)))
               (values rest nil))))))
 
-(defun %dispatch-rest (method rtype id body)
+(defun %dispatch-rest (method rtype id body query)
   (cond
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
+    ((and (equal method "POST") rtype (equal id "_search"))
+     ;; form-encoded body, same semantics as the GET query
+     (%rest-search rtype body))
     ((and (equal method "POST") rtype (null id))
      (%rest-create rtype body))
     ((and (equal method "GET") rtype id)
      (%rest-read rtype id))
     ((and (equal method "GET") rtype)
-     (fhir-error 501 "search is not implemented"))
+     (%rest-search rtype query))
     ((and (equal method "PUT") rtype id)
      (%rest-update rtype id body))
     ((and (equal method "DELETE") rtype id)
@@ -442,6 +445,7 @@
   (lambda (req)
     (let ((method (hclo:request-method req))
           (path (hclo:request-path req))
+          (query (hclo:request-query req))
           (body (hclo:request-body req)))
       (hclo:defer-async
        pool req
@@ -449,7 +453,7 @@
          ;; worker thread: parse path, run the interaction
          (handler-case
              (multiple-value-bind (rtype id) (%parse-fhir-path path)
-               (%dispatch-rest method rtype id body))
+               (%dispatch-rest method rtype id body query))
            (fhir-error (c)
              (%error-plist (fhir-error-status c) (princ-to-string c)))
            (jaysimd:json-parse-error (c)
@@ -486,7 +490,8 @@
             do (when (plusp i) (write-char #\, s))
                (format s "{\"type\":\"~a\",\"interaction\":[~
                           {\"code\":\"read\"},{\"code\":\"create\"},~
-                          {\"code\":\"update\"},{\"code\":\"delete\"}]}"
+                          {\"code\":\"update\"},{\"code\":\"delete\"},~
+                          {\"code\":\"search-type\"}]}"
                        rtype)))
     (write-string "]}]}" s)))
 

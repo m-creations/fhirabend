@@ -341,8 +341,94 @@
             ;; delete again -> 404
             (is (= 404 (curl-rest "DELETE"
                                   (format nil "/fhir/Patient/~a" id))))))
-        ;; search not implemented
-        (is (= 501 (curl-rest "GET" "/fhir/Patient")))
+        ;; type-level GET is search now
+        (multiple-value-bind (status body)
+            (curl-rest "GET" "/fhir/Patient?_count=1")
+          (is (= 200 status))
+          (is (search "\"type\":\"searchset\"" body)))
         ;; unknown type segment
         (is (= 404 (curl-rest "GET"
                               "/fhir/NotAThing/00000000-0000-4000-8000-000000000000"))))))
+
+(defun fetch-total (body)
+  (let ((pos (search "\"total\":" body)))
+    (parse-integer body :start (+ pos 8) :junk-allowed t)))
+
+(defun match-count (body)
+  (count-substring "\"mode\":\"match\"" body))
+
+(deftest test-end-to-end-search ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Fam~d" (get-universal-time))))
+        (ensure-server)
+        ;; seed: two patients same family, different gender; one
+        ;; observation referencing the female patient
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",\"gender\":\"female\",\"birthDate\":\"1980-05-12\",\"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                                  (format nil "{\"resourceType\":\"Patient\",\"gender\":\"male\",\"birthDate\":\"1990-11-30\",\"name\":[{\"family\":\"~a\"}]}" fam))))
+            (is (= 200 (curl-rest "POST" "/fhir"
+                                  (format nil "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8867-4\"}]},\"subject\":{\"reference\":\"Patient/~a\"}},\"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}" pid))))
+            ;; multi-criteria AND: family + gender
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&gender=female" fam))
+              (is (= 200 status))
+              (is (search "\"type\":\"searchset\"" body))
+              (is (= 1 (fetch-total body)))
+              (is (= 1 (match-count body)))
+              (is (search "\"gender\": \"female\"" body)))
+            ;; case-insensitive prefix (spec): lowercase prefix matches
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a"
+                                         (string-downcase (subseq fam 0 4))))
+              (is (= 200 status))
+              (is (<= 2 (fetch-total body))))
+            ;; token system|code + comma OR
+            (multiple-value-bind (status body)
+                (curl-rest "GET" "/fhir/Observation?code=http://loinc.org|8867-4,http://loinc.org|9999-9&_count=5")
+              (is (= 200 status))
+              (is (<= 1 (fetch-total body))))
+            ;; date range AND on repeated parameter
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&birthdate=ge1979-01-01&birthdate=lt1985-01-01" fam))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; reference search
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?subject=Patient/~a" pid))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; chained: subject.family, then typed chain
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?subject.family=~a&code=8867-4" fam))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?subject:Patient.birthdate=1980-05-12&code=http://loinc.org|8867-4"))
+              (is (= 200 status))
+              (is (<= 1 (fetch-total body))))
+            ;; _id
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?_id=~a" pid))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; _search POST form body
+            (multiple-value-bind (status body)
+                (curl-rest "POST" "/fhir/Patient/_search"
+                           (format nil "family=~a&gender=male" fam))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; _count caps matches, total stays accurate
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_count=1" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (= 1 (match-count body))))
+            ;; unknown parameter -> 400 (strict)
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?not-a-param=x")))
+            ;; unsupported modifier -> 400
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?family:below=x"))))))))
