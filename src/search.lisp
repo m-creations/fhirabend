@@ -104,6 +104,25 @@
               col path vars-placeholder)
       (format nil "jsonb_path_exists(~a, '~a'::jsonpath)" col path)))
 
+(defun %sql-quote (string)
+  (with-output-to-string (s)
+    (loop for ch across string
+          do (write-char ch s)
+             (when (char= ch #\') (write-char #\' s)))))
+
+(defun %jp-lit (value)
+  (%sql-quote (%json-escape value)))
+
+(defun %single-segment-p (path)
+  (not (find #\. path)))
+
+(defun %like-pattern (value)
+  (with-output-to-string (s)
+    (loop for ch across value
+          do (when (member ch '(#\% #\_ #\\)) (write-char #\\ s))
+             (write-char ch s))
+    (write-char #\% s)))
+
 (defun %regex-quote (value)
   (with-output-to-string (s)
     (loop for ch across value
@@ -115,6 +134,8 @@
                       (write-string "\\\"" s)
                       (write-char ch s)))))))
 
+;;; Per-type value compilers: each returns one SQL disjunct.
+
 (defun %compile-token (qb col paths value)
   (let* ((parts (%split-fhir-values value #\|))
          (system (when (>= (length parts) 2) (first parts)))
@@ -122,31 +143,54 @@
                    (or (second parts) "")
                    (first parts)))
          (frags '()))
-    (dolist (path paths)
-      (cond
-        ((and system (plusp (length system)) (plusp (length code)))
-         (let ((v (%qp qb (%vars-json "s" system "c" code))))
-           (push (%jp-exists col (format nil "$.~a.coding ? (@.code == $c && @.system == $s)" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@.code == $c && @.system == $s)" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@.value == $c && @.system == $s)" path) v) frags)))
-        ((and system (plusp (length system)))   ; system| — any code
-         (let ((v (%qp qb (%vars-json "s" system))))
-           (push (%jp-exists col (format nil "$.~a.coding ? (@.system == $s)" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@.system == $s)" path) v) frags)))
-        ((and system (zerop (length system)))   ; |code — no system
-         (let ((v (%qp qb (%vars-json "c" code))))
-           (push (%jp-exists col (format nil "$.~a.coding ? (@.code == $c && !exists(@.system))" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@.code == $c && !exists(@.system))" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@ == $c)" path) v) frags)))
-        (t                                      ; bare code — any system
-         (let ((v (%qp qb (%vars-json "c" code))))
-           (push (%jp-exists col (format nil "$.~a.coding ? (@.code == $c)" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@.code == $c)" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@.value == $c)" path) v) frags)
-           (push (%jp-exists col (format nil "$.~a ? (@ == $c)" path) v) frags)
-           (when (member code '("true" "false") :test #'equal)
-             (push (%jp-exists col (format nil "$.~a ? (@ == ~a)" path code) nil) frags))))))
+    (flet ((shapes (root vars-or-nil c-lit s-lit)
+             ;; ROOT is the jsonpath prefix; literals are inlined when
+             ;; VARS-OR-NIL is NIL
+             (let ((c (if vars-or-nil "$c" (format nil "\"~a\"" c-lit)))
+                   (s (if vars-or-nil "$s" (format nil "\"~a\"" s-lit))))
+               (cond
+                 ((and system (plusp (length system))
+                       (plusp (length code)))
+                  (list (format nil "~a.coding ? (@.code == ~a && @.system == ~a)" root c s)
+                        (format nil "~a ? (@.code == ~a && @.system == ~a)" root c s)
+                        (format nil "~a ? (@.value == ~a && @.system == ~a)" root c s)))
+                 ((and system (plusp (length system)))
+                  (list (format nil "~a.coding ? (@.system == ~a)" root s)
+                        (format nil "~a ? (@.system == ~a)" root s)))
+                 ((and system (zerop (length system)))
+                  (list (format nil "~a.coding ? (@.code == ~a && !exists(@.system))" root c)
+                        (format nil "~a ? (@.code == ~a && !exists(@.system))" root c)
+                        (format nil "~a ? (@ == ~a)" root c)))
+                 (t
+                  (append
+                   (list (format nil "~a.coding ? (@.code == ~a)" root c)
+                         (format nil "~a ? (@.code == ~a)" root c)
+                         (format nil "~a ? (@.value == ~a)" root c)
+                         (format nil "~a ? (@ == ~a)" root c))
+                   (when (member code '("true" "false") :test #'equal)
+                     (list (format nil "~a ? (@ == ~a)" root code)))))))))
+      (dolist (path paths)
+        (if (%single-segment-p path)
+            ;; indexable: GIN jsonb_path_ops on (j->'path') serves @?
+            (dolist (jp (shapes "$" nil (%jp-lit code)
+                                (and system (%jp-lit system))))
+              (push (format nil "~a->'~a' @? '~a'" col path jp) frags))
+            (let ((v (%qp qb (cond
+                               ((and system (plusp (length system))
+                                     (plusp (length code)))
+                                (%vars-json "s" system "c" code))
+                               ((and system (plusp (length system)))
+                                (%vars-json "s" system))
+                               (t (%vars-json "c" code))))))
+              (dolist (jp (shapes (format nil "$.~a" path) v nil nil))
+                (push (%jp-exists col jp v) frags))))))
     (format nil "(~{~a~^ OR ~})" frags)))
+
+(defun %text-contains (col root value)
+  (%jp-exists col
+              (format nil "~a.** ? (@.type() == \"string\" && @ like_regex \"~a\" flag \"i\")"
+                      root (%regex-quote value))
+              nil))
 
 (defun %compile-string (qb col paths modifier value)
   (let ((frags '()))
@@ -155,14 +199,16 @@
         ((equal modifier "exact")
          (let ((v (%qp qb (%vars-json "v" value))))
            (push (%jp-exists col (format nil "$.~a.** ? (@.type() == \"string\" && @ == $v)" path) v) frags)))
-        ((member modifier '(nil "contains") :test #'equal)
-         (let ((anchor (if modifier "" "^")))
-           (push (%jp-exists
-                  col
-                  (format nil "$.~a.** ? (@.type() == \"string\" && @ like_regex \"~a~a\" flag \"i\")"
-                          path anchor (%regex-quote value))
-                  nil)
-                 frags)))
+        ;; :text on a string parameter: match anywhere under the path
+        ((member modifier '("contains" "text") :test #'equal)
+         (push (%text-contains col (format nil "$.~a" path) value) frags))
+        ((null modifier)
+         (push (%jp-exists
+                col
+                (format nil "$.~a.** ? (@.type() == \"string\" && @ like_regex \"^~a\" flag \"i\")"
+                        path (%regex-quote value))
+                nil)
+               frags))
         (t (fhir-error 400 "unsupported string modifier :~a" modifier))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
@@ -180,22 +226,42 @@
       (fhir-error 400 "date prefix ~a is not supported" prefix))
     (let ((frags '()))
       (dolist (path paths)
-        (let ((v (%qp qb (%vars-json "v" rest))))
-          (push
-           (cond
-             ((member prefix '(nil "eq") :test #'equal)
-              (%jp-exists col (format nil "$.~a ? (@ starts with $v)" path) v))
-             ((equal prefix "ne")
-              (format nil "NOT ~a"
-                      (%jp-exists col (format nil "$.~a ? (@ starts with $v)" path) v)))
-             (t
-              (%jp-exists col (format nil "$.~a ? (@ ~a $v)" path
-                                      (cond ((equal prefix "gt") ">")
-                                            ((equal prefix "ge") ">=")
-                                            ((equal prefix "lt") "<")
-                                            ((equal prefix "le") "<=")))
-                          v)))
-           frags)))
+        (push
+         (if (%single-segment-p path)
+             ;; indexable: B-tree on ((j->>'path') COLLATE "C")
+             (let ((expr (format nil "(~a->>'~a') COLLATE \"C\""
+                                 col path)))
+               (cond
+                 ((member prefix '(nil "eq") :test #'equal)
+                  (format nil "~a LIKE ~a"
+                          expr (%qp qb (%like-pattern rest) "text")))
+                 ((equal prefix "ne")
+                  (format nil "(~a IS NULL OR ~a NOT LIKE ~a)"
+                          expr expr
+                          (%qp qb (%like-pattern rest) "text")))
+                 (t
+                  (format nil "~a ~a ~a"
+                          expr
+                          (cond ((equal prefix "gt") ">")
+                                ((equal prefix "ge") ">=")
+                                ((equal prefix "lt") "<")
+                                ((equal prefix "le") "<="))
+                          (%qp qb rest "text")))))
+             (let ((v (%qp qb (%vars-json "v" rest))))
+               (cond
+                 ((member prefix '(nil "eq") :test #'equal)
+                  (%jp-exists col (format nil "$.~a ? (@ starts with $v)" path) v))
+                 ((equal prefix "ne")
+                  (format nil "NOT ~a"
+                          (%jp-exists col (format nil "$.~a ? (@ starts with $v)" path) v)))
+                 (t
+                  (%jp-exists col (format nil "$.~a ? (@ ~a $v)" path
+                                          (cond ((equal prefix "gt") ">")
+                                                ((equal prefix "ge") ">=")
+                                                ((equal prefix "lt") "<")
+                                                ((equal prefix "le") "<=")))
+                              v)))))
+         frags))
       (format nil "(~{~a~^ OR ~})" frags))))
 
 (defun %numeric-token-p (string)
@@ -231,9 +297,14 @@
                           (list value)))))
     (dolist (path paths)
       (dolist (literal literals)
-        (let ((v (%qp qb (%vars-json "v" literal))))
-          (push (%jp-exists col (format nil "$.~a.reference ? (@ == $v)" path) v)
-                frags))))
+        (if (%single-segment-p path)
+            ;; indexable: B-tree on ((j->'path'->>'reference'))
+            (push (format nil "~a->'~a'->>'reference' = ~a"
+                          col path (%qp qb literal "text"))
+                  frags)
+            (let ((v (%qp qb (%vars-json "v" literal))))
+              (push (%jp-exists col (format nil "$.~a.reference ? (@ == $v)" path) v)
+                    frags)))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %compile-simple-clause (qb col rtype code modifier value)
@@ -242,18 +313,31 @@
       (fhir-error 400 "unknown search parameter ~a for ~a" code rtype))
     (destructuring-bind (ptype paths targets) entry
       (when (and modifier
-                 (not (and (eq ptype :string)
-                           (member modifier '("exact" "contains")
-                                   :test #'equal))))
+                 (not (or (and (eq ptype :string)
+                               (member modifier '("exact" "contains" "text")
+                                       :test #'equal))
+                          (and (eq ptype :token)
+                               (equal modifier "text")))))
         (fhir-error 400 "unsupported modifier :~a on ~a" modifier code))
       (let ((disjuncts
               (mapcar (lambda (one)
-                        (ecase ptype
-                          (:token (%compile-token qb col paths one))
-                          (:string (%compile-string qb col paths modifier one))
-                          (:date (%compile-date qb col paths one))
-                          (:number (%compile-number qb col paths one))
-                          (:reference (%compile-reference qb col paths targets one))))
+                        (cond
+                          ;; :text on a token: contains over every
+                          ;; string under the element
+                          ((and (eq ptype :token) (equal modifier "text"))
+                           (format nil "(~{~a~^ OR ~})"
+                                   (mapcar (lambda (path)
+                                             (%text-contains
+                                              col (format nil "$.~a" path)
+                                              one))
+                                           paths)))
+                          (t
+                           (ecase ptype
+                             (:token (%compile-token qb col paths one))
+                             (:string (%compile-string qb col paths modifier one))
+                             (:date (%compile-date qb col paths one))
+                             (:number (%compile-number qb col paths one))
+                             (:reference (%compile-reference qb col paths targets one))))))
                       (%split-fhir-values value #\,))))
         (format nil "(~{~a~^ OR ~})" disjuncts)))))
 
@@ -289,8 +373,12 @@
                   (format nil "(~{~a~^ OR ~})"
                           (mapcar
                            (lambda (path)
-                             (format nil "jsonb_path_query_array(~a, '$.~a.reference') ? ('~a/' || t.id::text)"
-                                     col path target))
+                             (if (%single-segment-p path)
+                                 ;; indexable join side
+                                 (format nil "~a->'~a'->>'reference' = ('~a/' || t.id::text)"
+                                         col path target)
+                                 (format nil "jsonb_path_query_array(~a, '$.~a.reference') ? ('~a/' || t.id::text)"
+                                         col path target)))
                            ref-paths))))
             (push (format nil "EXISTS (SELECT 1 FROM r4.\"~a\" t WHERE ~a AND ~a)"
                           (gethash target *r4-types*) ref-match inner)
@@ -307,6 +395,171 @@
 
 (defparameter *default-page-size* 50)
 (defparameter *max-page-size* 1000)
+(defparameter *include-cap* 1000)
+
+(defparameter *subsetted-tag*
+  "[{\"system\":\"http://terminology.hl7.org/CodeSystem/v3-ObservationValue\",\"code\":\"SUBSETTED\"}]")
+
+(defun %reference-params (rtype)
+  (loop for k being the hash-keys of *search-param-registry*
+          using (hash-value v)
+        when (and (equal (car k) rtype) (eq (first v) :reference))
+          collect (list (cdr k) (second v) (third v))))
+
+(defun %revinclude-sources (rtype)
+  (loop for k being the hash-keys of *search-param-registry*
+          using (hash-value v)
+        when (and (eq (first v) :reference)
+                  (member rtype (third v) :test #'equal)
+                  (gethash (car k) *r4-types*))
+          collect (list (car k) (cdr k) (second v))))
+
+(defun %select-expr (elements)
+  (if (null elements)
+      (values "j::text" '())
+      (values
+       (format nil
+               "(jsonb_set(~
+                  COALESCE((SELECT jsonb_object_agg(key, value) ~
+                            FROM jsonb_each(r.j) ~
+                            WHERE key = ANY($~~d::text[])), '{}'::jsonb), ~
+                  '{meta}', ~
+                  COALESCE(r.j->'meta','{}'::jsonb) || ~
+                  jsonb_build_object('tag', ~
+                    COALESCE(r.j->'meta'->'tag','[]'::jsonb) || ~
+                    '~a'::jsonb), ~
+                  true))::text" *subsetted-tag*)
+       (list (coerce (remove-duplicates
+                      (append '("resourceType" "id" "meta") elements)
+                      :test #'equal)
+                     'vector)))))
+
+(defun %order-by (rtype sort-keys)
+  (format nil "ORDER BY ~{~a, ~}r.id"
+          (mapcar
+           (lambda (key)
+             (let* ((desc (and (plusp (length key))
+                               (char= (char key 0) #\-)))
+                    (code (if desc (subseq key 1) key))
+                    (direction (if desc "DESC" "ASC")))
+               (if (equal code "_id")
+                   (format nil "r.id ~a" direction)
+                   (let ((entry (%search-param rtype code)))
+                     (unless entry
+                       (fhir-error 400 "cannot sort ~a by unknown ~
+                                        parameter ~a" rtype code))
+                     (format nil "COALESCE(~{jsonb_path_query_first(r.j, '$.~a'::jsonpath)~^, ~}) ~a NULLS LAST"
+                             (second entry) direction)))))
+           sort-keys)))
+
+(defun %parse-directive (value)
+  (if (equal value "*")
+      :wildcard
+      (let ((parts (%split-string value #\:)))
+        (unless (member (length parts) '(2 3))
+          (fhir-error 400 "malformed include directive ~a" value))
+        (values (first parts) (second parts) (third parts)))))
+
+(defun %collect-references (table ids paths)
+  (when ids
+    (let ((refs '()))
+      (dolist (path paths (remove-duplicates refs :test #'equal))
+        (dolist (row (%dynamic-query
+                      (format nil "SELECT DISTINCT v #>> '{}' ~
+                                   FROM r4.\"~a\" r, LATERAL ~
+                                   jsonb_path_query(r.j, '$.~a.reference'::jsonpath) v ~
+                                   WHERE r.id = ANY($1::uuid[])"
+                              table path)
+                      (list (coerce ids 'vector))))
+          (push (first row) refs))))))
+
+(defun %fetch-by-ids (rtype ids select-sql select-params)
+  (when ids
+    (mapcar (lambda (row) (list rtype (second row) (first row)))
+            (%dynamic-query
+             (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
+                          WHERE r.id = ANY($1::uuid[]) LIMIT ~d"
+                     (format nil select-sql 2)   ; ids=$1, elements=$2
+                     (gethash rtype *r4-types*)
+                     *include-cap*)
+             (append (list (coerce ids 'vector)) select-params)))))
+
+(defun %resolve-includes (rtype match-ids directives select-sql select-params)
+  (let ((wanted '()))                ; (target-type . id)
+    (dolist (directive directives)
+      (multiple-value-bind (source param target) (%parse-directive directive)
+        (let ((specs (if (eq source :wildcard)
+                         (%reference-params rtype)
+                         (progn
+                           (unless (equal source rtype)
+                             (fhir-error 400 "_include source ~a does not ~
+                                              match ~a" source rtype))
+                           (let ((entry (%search-param rtype param)))
+                             (unless (and entry (eq (first entry) :reference))
+                               (fhir-error 400 "~a is not a reference ~
+                                                parameter of ~a" param rtype))
+                             (list (list param (second entry)
+                                         (third entry))))))))
+          (dolist (spec specs)
+            (dolist (ref (%collect-references (gethash rtype *r4-types*)
+                                              match-ids (second spec)))
+              (let ((slash (position #\/ ref)))
+                (when (and slash
+                           (= slash (position #\/ ref :from-end t)))
+                  (let ((rt (subseq ref 0 slash))
+                        (id (subseq ref (1+ slash))))
+                    (when (and (gethash rt *r4-types*)
+                               (%uuid-string-p id)
+                               (or (null target) (equal target rt)))
+                      (pushnew (cons rt id) wanted :test #'equal))))))))))
+    (let ((by-type (make-hash-table :test #'equal)))
+      (loop for (rt . id) in wanted
+            do (push id (gethash rt by-type)))
+      (loop for rt being the hash-keys of by-type using (hash-value ids)
+            nconc (%fetch-by-ids rt ids select-sql select-params)))))
+
+(defun %resolve-revincludes (rtype match-ids directives select-sql select-params)
+  (let ((match-refs (mapcar (lambda (id)
+                              (concatenate 'string rtype "/" id))
+                            match-ids))
+        (rows '()))
+    (when match-refs
+      (dolist (directive directives)
+        (multiple-value-bind (source param target) (%parse-directive directive)
+          (let ((specs
+                  (if (eq source :wildcard)
+                      (%revinclude-sources rtype)
+                      (progn
+                        (when (and target (not (equal target rtype)))
+                          (fhir-error 400 "_revinclude target ~a does ~
+                                           not match ~a" target rtype))
+                        (let ((entry (%search-param source param)))
+                          (unless (and entry (eq (first entry) :reference)
+                                       (gethash source *r4-types*))
+                            (fhir-error 400 "~a is not a reference ~
+                                             parameter of ~a" param source))
+                          (list (list source param (second entry))))))))
+            (dolist (spec specs)
+              (destructuring-bind (src code paths) spec
+                (declare (ignore code))
+                (let ((match-frag
+                        (format nil "(~{~a~^ OR ~})"
+                                (mapcar
+                                 (lambda (path)
+                                   (format nil "jsonb_path_query_array(r.j, '$.~a.reference'::jsonpath) ?| $1::text[]"
+                                           path))
+                                 paths))))
+                  (dolist (row (%dynamic-query
+                                (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
+                                             WHERE ~a LIMIT ~d"
+                                        ;; refs=$1, elements=$2
+                                        (format nil select-sql 2)
+                                        (gethash src *r4-types*)
+                                        match-frag *include-cap*)
+                                (append (list (coerce match-refs 'vector))
+                                        select-params)))
+                    (push (list src (second row) (first row)) rows)))))))))
+    rows))
 
 (defun %rest-search (rtype query-string)
   (let ((table (gethash rtype *r4-types*)))
@@ -314,16 +567,63 @@
       (fhir-error 404 "unknown resource type ~a" rtype))
     (let ((qb (make-%query-builder))
           (clauses '())
-          (page-size *default-page-size*))
+          (page-size *default-page-size*)
+          (max-results nil)
+          (total-mode "accurate")
+          (sort-keys '())
+          (elements '())
+          (includes '())
+          (revincludes '()))
       (dolist (pair (%parse-query-string query-string))
         (destructuring-bind (name . value) pair
           (cond
             ((equal name "_count")
              (let ((n (parse-integer value :junk-allowed t)))
-               (unless (and n (plusp n))
+               (unless (and n (>= n 0))
                  (fhir-error 400 "invalid _count ~a" value))
                (setf page-size (min n *max-page-size*))))
-            ((equal name "_total"))     ; total is always computed
+            ((equal name "_maxresults")
+             (let ((n (parse-integer value :junk-allowed t)))
+               (unless (and n (plusp n))
+                 (fhir-error 400 "invalid _maxresults ~a" value))
+               (setf max-results n)))
+            ((equal name "_total")
+             (unless (member value '("none" "estimate" "accurate")
+                             :test #'equal)
+               (fhir-error 400 "invalid _total ~a" value))
+             (setf total-mode value))
+            ((equal name "_sort")
+             (setf sort-keys (append sort-keys
+                                     (%split-string value #\,))))
+            ((equal name "_elements")
+             ;; plain names and Type.element (other types' entries
+             ;; ignored); deeper nesting unsupported
+             (dolist (el (%split-string value #\,))
+               (let ((dot (position #\. el)))
+                 (cond
+                   ((null dot) (push el elements))
+                   ((equal (subseq el 0 dot) rtype)
+                    (let ((rest (subseq el (1+ dot))))
+                      (when (find #\. rest)
+                        (fhir-error 400 "nested _elements path ~a is ~
+                                         not supported" el))
+                      (push rest elements)))))))
+            ((equal name "_include") (push value includes))
+            ((equal name "_revinclude") (push value revincludes))
+            ;; whole-resource and narrative text search: contains,
+            ;; case-insensitive; comma values OR
+            ((equal name "_content")
+             (push (format nil "(~{~a~^ OR ~})"
+                           (mapcar (lambda (one)
+                                     (%text-contains "r.j" "$" one))
+                                   (%split-fhir-values value #\,)))
+                   clauses))
+            ((equal name "_text")
+             (push (format nil "(~{~a~^ OR ~})"
+                           (mapcar (lambda (one)
+                                     (%text-contains "r.j" "$.text" one))
+                                   (%split-fhir-values value #\,)))
+                   clauses))
             ((equal name "_id")
              (push (%compile-id-clause qb (%split-fhir-values value #\,))
                    clauses))
@@ -339,41 +639,147 @@
                (push (%compile-simple-clause qb "r.j" rtype code
                                              modifier value)
                      clauses))))))
-      (let ((where (if clauses
-                       (format nil "WHERE ~{~a~^ AND ~}"
-                               (nreverse clauses))
-                       ""))
-            (params (nreverse (%qb-params qb))))
-        (multiple-value-bind (matches total)
-            (postmodern:with-connection *db-spec*
-              (values
-               (%dynamic-query
-                (format nil "SELECT j::text, id::text FROM r4.\"~a\" r ~a LIMIT ~d"
-                        table where page-size)
-                params)
-               (caar (%dynamic-query
-                      (format nil "SELECT count(*) FROM r4.\"~a\" r ~a"
-                              table where)
-                      params))))
-          (list :status 200 :reason "OK"
-                :headers *fhir-content-type*
-                :body (%searchset-bundle rtype query-string
-                                         total matches)))))))
+      (let* ((where (if clauses
+                        (format nil "WHERE ~{~a~^ AND ~}"
+                                (nreverse clauses))
+                        ""))
+             (where-params (nreverse (%qb-params qb)))
+             (order (if sort-keys (%order-by rtype (nreverse sort-keys)) ""))
+             (limit (min page-size (or max-results page-size))))
+        (multiple-value-bind (select-sql select-params)
+            (%select-expr (nreverse elements))
+          ;; select-sql has one ~~d hole for the elements placeholder
+          (postmodern:with-connection *db-spec*
+            (let* ((matches
+                     (unless (zerop limit)
+                       (%dynamic-query
+                        (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~a ~a LIMIT ~d"
+                                (format nil select-sql
+                                        (1+ (length where-params)))
+                                table where order limit)
+                        (append where-params select-params))))
+                   (total (unless (equal total-mode "none")
+                            (caar (%dynamic-query
+                                   (format nil "SELECT count(*) FROM r4.\"~a\" r ~a"
+                                           table where)
+                                   where-params))))
+                   (match-ids (mapcar #'second matches))
+                   (match-rows (mapcar (lambda (row)
+                                         (list rtype (second row)
+                                               (first row)))
+                                       matches))
+                   (include-rows
+                     (when (and match-ids (or includes revincludes))
+                       (let ((seen (make-hash-table :test #'equal)))
+                         (dolist (m match-rows)
+                           (setf (gethash (cons (first m) (second m))
+                                          seen)
+                                 t))
+                         (remove-if
+                          (lambda (row)
+                            (let ((key (cons (first row) (second row))))
+                              (prog1 (gethash key seen)
+                                (setf (gethash key seen) t))))
+                          (nconc (%resolve-includes
+                                  rtype match-ids (nreverse includes)
+                                  select-sql select-params)
+                                 (%resolve-revincludes
+                                  rtype match-ids (nreverse revincludes)
+                                  select-sql select-params))))))
+                   (truncated (and max-results total
+                                   (> total max-results))))
+              (list :status 200 :reason "OK"
+                    :headers *fhir-content-type*
+                    :body (%searchset-bundle
+                           rtype query-string total match-rows
+                           include-rows truncated)))))))))
 
-(defun %searchset-bundle (rtype query-string total matches)
+(defun %searchset-bundle (rtype query-string total matches includes
+                          truncated)
   (with-output-to-string (s)
     (format s "{\"resourceType\":\"Bundle\",\"id\":\"~a\",~
-               \"type\":\"searchset\",\"total\":~d,~
-               \"link\":[{\"relation\":\"self\",\"url\":\"/fhir/~a~@[?~a~]\"}],~
+               \"type\":\"searchset\",~@[\"total\":~d,~]~
+               \"link\":[{\"relation\":\"self\",\"url\":\"~a/~a~@[?~a~]\"}],~
                \"entry\":["
-            (%v4-uuid) total rtype
+            (%v4-uuid) total *public-url* rtype
             (when (and query-string (plusp (length query-string)))
               (%json-escape query-string)))
-    (loop for (json id) in matches
-          for i from 0
-          do (when (plusp i) (write-char #\, s))
-             (format s "{\"fullUrl\":\"/fhir/~a/~a\",~
-                        \"search\":{\"mode\":\"match\"},~
-                        \"resource\":~a}"
-                     rtype id json))
+    (let ((first t))
+      (flet ((emit (rows mode)
+               (loop for (type id json) in rows
+                     do (if first (setf first nil) (write-char #\, s))
+                        (format s "{\"fullUrl\":\"~a/~a/~a\",~
+                                   \"search\":{\"mode\":\"~a\"},~
+                                   \"resource\":~a}"
+                                *public-url* type id mode json))))
+        (emit matches "match")
+        (emit includes "include"))
+      (when truncated
+        (unless first (write-char #\, s))
+        (format s "{\"search\":{\"mode\":\"outcome\"},\"resource\":~
+                   {\"resourceType\":\"OperationOutcome\",\"issue\":~
+                   [{\"severity\":\"warning\",\"code\":\"incomplete\",~
+                   \"diagnostics\":\"result set truncated by _maxresults\"}]}}")))
     (write-string "]}" s)))
+
+;;; _history: storage keeps one version, so history is the current
+;;; state, one entry per resource, newest received first.
+
+(defun %rest-history (rtype id query-string)
+  (let ((table (gethash rtype *r4-types*)))
+    (unless table
+      (fhir-error 404 "unknown resource type ~a" rtype))
+    (when (and id (not (%uuid-string-p id)))
+      (fhir-error 404 "~a/~a not found" rtype id))
+    (let ((page-size *default-page-size*))
+      (dolist (pair (%parse-query-string query-string))
+        (destructuring-bind (name . value) pair
+          (cond
+            ((equal name "_count")
+             (let ((n (parse-integer value :junk-allowed t)))
+               (unless (and n (>= n 0))
+                 (fhir-error 400 "invalid _count ~a" value))
+               (setf page-size (min n *max-page-size*))))
+            (t (fhir-error 400 "unsupported _history parameter ~a"
+                           name)))))
+      (let ((where (if id "WHERE r.id = $1::uuid" ""))
+            (params (if id (list id) '())))
+        (postmodern:with-connection *db-spec*
+          (let ((rows (%dynamic-query
+                       (format nil "SELECT j::text, id::text, version ~
+                                    FROM r4.\"~a\" r ~a ~
+                                    ORDER BY received DESC, id LIMIT ~d"
+                               table where page-size)
+                       params))
+                (total (caar (%dynamic-query
+                              (format nil "SELECT count(*) FROM r4.\"~a\" r ~a"
+                                      table where)
+                              params))))
+            (when (and id (zerop total))
+              (fhir-error 404 "~a/~a not found" rtype id))
+            (list
+             :status 200 :reason "OK"
+             :headers *fhir-content-type*
+             :body
+             (with-output-to-string (s)
+               (format s "{\"resourceType\":\"Bundle\",\"id\":\"~a\",~
+                          \"type\":\"history\",\"total\":~d,~
+                          \"link\":[{\"relation\":\"self\",~
+                          \"url\":\"~a/~a~@[/~a~]/_history\"}],~
+                          \"entry\":["
+                       (%v4-uuid) total *public-url* rtype id)
+               (loop for (json row-id version) in rows
+                     for i from 0
+                     do (when (plusp i) (write-char #\, s))
+                        (if (= version 1)
+                            (format s "{\"fullUrl\":\"~a/~a/~a\",~
+                                       \"resource\":~a,~
+                                       \"request\":{\"method\":\"POST\",\"url\":\"~a\"},~
+                                       \"response\":{\"status\":\"201 Created\",\"etag\":\"W/\\\"1\\\"\"}}"
+                                    *public-url* rtype row-id json rtype)
+                            (format s "{\"fullUrl\":\"~a/~a/~a\",~
+                                       \"resource\":~a,~
+                                       \"request\":{\"method\":\"PUT\",\"url\":\"~a/~a\"},~
+                                       \"response\":{\"status\":\"200 OK\",\"etag\":\"W/\\\"~d\\\"\"}}"
+                                    *public-url* rtype row-id json rtype row-id version)))
+               (write-string "]}" s)))))))))

@@ -305,7 +305,7 @@
             (curl-rest "POST" "/fhir/Patient"
                        "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Rest\"}]}")
           (is (= 201 status))
-          (is (search "Location: /fhir/Patient/" headers))
+          (is (search (format nil "Location: ~a/Patient/" fhirabend:*public-url*) headers))
           (let ((id (fetch-json-string "id" body)))
             ;; read: canonical jsonb text + ETag
             (multiple-value-bind (status body headers)
@@ -432,3 +432,128 @@
             (is (= 400 (curl-rest "GET" "/fhir/Patient?not-a-param=x")))
             ;; unsupported modifier -> 400
             (is (= 400 (curl-rest "GET" "/fhir/Patient?family:below=x"))))))))
+
+(deftest test-end-to-end-search-modifiers ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let* ((fam (format nil "Mod~d" (get-universal-time)))
+             (code (format nil "modc~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",\"gender\":\"female\",\"birthDate\":\"1970-01-01\",\"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                                  (format nil "{\"resourceType\":\"Patient\",\"gender\":\"male\",\"birthDate\":\"1960-06-15\",\"name\":[{\"family\":\"~a\"}]}" fam))))
+            (is (= 200 (curl-rest "POST" "/fhir"
+                                  (format nil "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"coding\":[{\"code\":\"~a\"}]},\"subject\":{\"reference\":\"Patient/~a\"}},\"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}" code pid))))
+            ;; _sort ascending / descending by birthdate
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=birthdate" fam))
+              (is (= 200 status))
+              (is (< (search "1960-06-15" body) (search "1970-01-01" body))))
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=-birthdate" fam))
+              (is (= 200 status))
+              (is (< (search "1970-01-01" body) (search "1960-06-15" body))))
+            ;; _count=0: total only, no entries
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_count=0" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (zerop (match-count body))))
+            ;; _total=none: no total member
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_total=none" fam))
+              (is (= 200 status))
+              (is (null (search "\"total\":" body))))
+            ;; _elements: projection + SUBSETTED, name gone
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_elements=gender" fam))
+              (is (= 200 status))
+              (is (search "SUBSETTED" body))
+              (is (null (search fam (subseq body (search "\"entry\"" body))))))
+            ;; _maxresults: truncation + outcome entry
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_maxresults=1" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (= 1 (match-count body)))
+              (is (search "\"mode\":\"outcome\"" body))
+              (is (search "truncated" body)))
+            ;; _include: observation search pulls the patient in
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?code=~a&_include=Observation:subject" code))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body)))
+              (is (= 1 (count-substring "\"mode\":\"include\"" body)))
+              (is (search fam body)))
+            ;; _revinclude: patient search pulls the observation in
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_revinclude=Observation:subject" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (= 1 (count-substring "\"mode\":\"include\"" body)))
+              (is (search code body)))
+            ;; errors
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?_sort=nope")))
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?_include=Observation:subject")))
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?_total=sometimes"))))))))
+
+(deftest test-end-to-end-text-search ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Txt~d" (get-universal-time))))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Johnathan\"]}],\"text\":{\"status\":\"generated\",\"div\":\"<div>narrative for ~a</div>\"}}" fam fam))))
+        ;; _content: whole-resource contains, case-insensitive
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?_content=~a"
+                                     (string-downcase fam)))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; _text: narrative only
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?_text=narrative%20for%20~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; name:text — substring inside given name
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name:text=ohnathan&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; token :text — Observation code.text contains
+        (is (= 201 (curl-rest "POST" "/fhir/Observation"
+                              (format nil "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"~a special assay\"}}" fam)))
+            "seed observation")
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Observation?code:text=~a%20special" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body)))))))
+
+(deftest test-end-to-end-history ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Historic")))
+          (put-bundle "Patient" id
+                      "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Historic2\"}]}")
+          ;; type-level: history bundle with _count cap
+          (multiple-value-bind (status body)
+              (curl-rest "GET" "/fhir/Patient/_history?_count=1")
+            (is (= 200 status))
+            (is (search "\"type\":\"history\"" body))
+            (is (<= 1 (fetch-total body))))
+          ;; instance-level: updated resource shows PUT + current etag
+          (multiple-value-bind (status body)
+              (curl-rest "GET" (format nil "/fhir/Patient/~a/_history" id))
+            (is (= 200 status))
+            (is (= 1 (fetch-total body)))
+            (is (search "\"method\":\"PUT\"" body))
+            (is (search "W/\\\"2\\\"" body)))
+          ;; unknown id -> 404; unsupported param -> 400
+          (is (= 404 (curl-rest "GET" "/fhir/Patient/00000000-0000-4000-8000-000000000001/_history")))
+          (is (= 400 (curl-rest "GET" "/fhir/Patient/_history?_sort=x")))))))

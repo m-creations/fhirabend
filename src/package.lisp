@@ -6,4 +6,5 @@
            #:main
            #:migrate
            #:*http-port*
+           #:*public-url*
            #:*db-spec*))

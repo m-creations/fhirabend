@@ -4,6 +4,8 @@
 
 (defparameter *http-port* 8888)
 
+(defvar *public-url* nil)
+
 (defparameter *db-spec*
   (list "fj"                              ; database
         (or (uiop:getenv "USER") "darabi") ; user
@@ -285,7 +287,8 @@
 (defun %created-response (rtype id)
   (list :status 201 :reason "Created"
         :headers (list* (cons "Location"
-                              (format nil "/fhir/~a/~a" rtype id))
+                              (format nil "~a/~a/~a" *public-url*
+                                      rtype id))
                         (%etag 1)
                         *fhir-content-type*)
         :body (format nil "{\"id\":\"~a\",\"resourceType\":\"~a\"}"
@@ -400,25 +403,27 @@
     (write-string "]}" s)))
 
 (defun %parse-fhir-path (path)
-  (let ((rest (string-trim "/" (subseq path (min (length "/fhir")
-                                                 (length path))))))
-    (if (zerop (length rest))
-        (values nil nil)
-        (let ((slash (position #\/ rest)))
-          (if slash
-              (values (subseq rest 0 slash)
-                      (let ((id (string-right-trim
-                                 "/" (subseq rest (1+ slash)))))
-                        (and (plusp (length id)) id)))
-              (values rest nil))))))
+  (let* ((rest (string-trim "/" (subseq path (min (length "/fhir")
+                                                  (length path)))))
+         (segments (if (zerop (length rest))
+                       '()
+                       (remove "" (%split-string rest #\/)
+                               :test #'equal))))
+    (values (first segments) (second segments) (third segments))))
 
-(defun %dispatch-rest (method rtype id body query)
+(defun %dispatch-rest (method rtype id sub body query)
   (cond
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
-    ((and (equal method "POST") rtype (equal id "_search"))
+    ((and (equal method "POST") rtype (equal id "_search") (null sub))
      ;; form-encoded body, same semantics as the GET query
      (%rest-search rtype body))
+    ((and (equal method "GET") rtype (equal id "_history") (null sub))
+     (%rest-history rtype nil query))
+    ((and (equal method "GET") rtype id (equal sub "_history"))
+     (%rest-history rtype id query))
+    (sub
+     (fhir-error 404 "no such path"))
     ((and (equal method "POST") rtype (null id))
      (%rest-create rtype body))
     ((and (equal method "GET") rtype id)
@@ -452,8 +457,8 @@
        (lambda ()
          ;; worker thread: parse path, run the interaction
          (handler-case
-             (multiple-value-bind (rtype id) (%parse-fhir-path path)
-               (%dispatch-rest method rtype id body query))
+             (multiple-value-bind (rtype id sub) (%parse-fhir-path path)
+               (%dispatch-rest method rtype id sub body query))
            (fhir-error (c)
              (%error-plist (fhir-error-status c) (princ-to-string c)))
            (jaysimd:json-parse-error (c)
@@ -504,6 +509,8 @@
 
 (defun start (&key (port *http-port*) (workers 4))
   (migrate)
+  (unless *public-url*
+    (setf *public-url* (format nil "http://localhost:~d/fhir" port)))
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))
