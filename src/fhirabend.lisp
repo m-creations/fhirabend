@@ -413,6 +413,18 @@
 
 (defun %dispatch-rest (method rtype id sub body query)
   (cond
+    ;; bulk export: opaque protocol paths first
+    ((and (equal method "GET") (equal rtype "$export") (null id))
+     (%rest-export-kickoff :system query))
+    ((and (equal method "GET") (equal rtype "Patient")
+          (equal id "$export") (null sub))
+     (%rest-export-kickoff :patient query))
+    ((and (equal rtype "$export-status") id (null sub))
+     (cond ((equal method "GET") (%rest-export-status id))
+           ((equal method "DELETE") (%rest-export-cancel id))
+           (t (fhir-error 405 "method ~a not supported here" method))))
+    ((and (equal method "GET") (equal rtype "$export-files") id sub)
+     (%rest-export-file id sub))
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
     ((and (equal method "POST") rtype (equal id "_search") (null sub))
@@ -511,6 +523,11 @@
   (migrate)
   (unless *public-url*
     (setf *public-url* (format nil "http://localhost:~d/fhir" port)))
+  (unless *export-spool-dir*
+    (setf *export-spool-dir*
+          (asdf:system-relative-pathname "fhirabend" "var/export/")))
+  (ensure-directories-exist *export-spool-dir*)
+  (%sweep-export-spool)
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))

@@ -7,4 +7,5 @@
            #:migrate
            #:*http-port*
            #:*public-url*
+           #:*export-spool-dir*
            #:*db-spec*))
