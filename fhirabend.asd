@@ -5,7 +5,7 @@
 tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :author "m-creations GmbH"
   :licence "AGPL-3.0-or-later"
-  :depends-on ("jaysimd" "hclo" "postmodern" "uuid"
+  :depends-on ("jaysimd" "hclo" "postmodern" "uuid" "perfect-hash"
                "cl-migratum"
                "cl-migratum.provider.local-path"
                "cl-migratum.driver.postmodern-postgresql")
@@ -14,7 +14,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :components ((:file "package")
                (:file "fhirabend")
                (:file "search")
-               (:file "export"))
+               (:file "export")
+               (:file "terminology"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))
 
 (defsystem "fhirabend/test"

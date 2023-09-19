@@ -8,4 +8,6 @@
            #:*http-port*
            #:*public-url*
            #:*export-spool-dir*
+           #:load-terminology
+           #:compile-terminology
            #:*db-spec*))

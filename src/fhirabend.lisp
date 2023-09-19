@@ -425,6 +425,23 @@
            (t (fhir-error 405 "method ~a not supported here" method))))
     ((and (equal method "GET") (equal rtype "$export-files") id sub)
      (%rest-export-file id sub))
+    ;; terminology operations
+    ((and (equal method "POST") (equal rtype "$load-terminology")
+          (null id))
+     ;; recompile the in-image index from stored CodeSystems
+     (list :status 200 :reason "OK"
+           :headers '(("Content-Type" . "application/json"))
+           :body (format nil "{\"concepts\":~d}" (load-terminology))))
+    ((and (equal method "GET") (equal rtype "CodeSystem")
+          (equal id "$lookup") (null sub))
+     (%term-lookup query))
+    ((and (equal method "GET") (equal rtype "ValueSet")
+          (equal id "$expand") (null sub))
+     (%term-expand query))
+    ((and (equal method "GET")
+          (member rtype '("CodeSystem" "ValueSet") :test #'equal)
+          (equal id "$validate-code") (null sub))
+     (%term-validate-code rtype query))
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
     ((and (equal method "POST") rtype (equal id "_search") (null sub))
@@ -528,6 +545,9 @@
           (asdf:system-relative-pathname "fhirabend" "var/export/")))
   (ensure-directories-exist *export-spool-dir*)
   (%sweep-export-spool)
+  ;; compile the already-extracted terminology; full extraction only
+  ;; on $load-terminology
+  (compile-terminology)
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))
