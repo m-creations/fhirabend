@@ -273,6 +273,14 @@
 (define-condition fhir-error (simple-error)
   ((status :initarg :status :reader fhir-error-status)))
 
+(defvar *request-if-match* nil)
+(defvar *request-prefer* nil)
+
+(defun %lenient-p ()
+  (and *request-prefer*
+       (search "handling=lenient" *request-prefer*)
+       t))
+
 (defun fhir-error (status format &rest arguments)
   (error 'fhir-error :status status
                      :format-control format
@@ -341,6 +349,7 @@
          (doc (jaysimd:parse-document body))
          (root (jaysimd:document-root doc))
          (body-type (%resource-type root))
+         (expected (%if-match-version *request-if-match*))
          (idmap (make-hash-table :test #'equal))
          (unresolved (make-hash-table :test #'equal)))
     (unless (equal body-type rtype)
@@ -355,12 +364,20 @@
                      (format nil "UPDATE r4.\"~a\" ~
                                   SET j = binary_jsonb($2), ~
                                       version = version + 1 ~
-                                  WHERE id = $1 RETURNING version"
-                             table)
+                                  WHERE id = $1 ~@[AND version = ~d~] ~
+                                  RETURNING version"
+                             table expected)
                      id (jaysimd:serialize-jsonb doc))))
           (unless rows
-            (fhir-error 404 "update target ~a/~a not found ~
-                             (update-as-create is disabled)" rtype id))
+            (if (and expected
+                     (postmodern:query
+                      (format nil "SELECT 1 FROM r4.\"~a\" WHERE id = $1"
+                              table)
+                      id :single))
+                (fhir-error 409 "version conflict updating ~a/~a ~
+                                 (If-Match ~d)" rtype id expected)
+                (fhir-error 404 "update target ~a/~a not found ~
+                                 (update-as-create is disabled)" rtype id)))
           (list :status 200 :reason "OK"
                 :headers (list* (%etag (first (first rows)))
                                 *fhir-content-type*)
@@ -480,14 +497,19 @@
     (let ((method (hclo:request-method req))
           (path (hclo:request-path req))
           (query (hclo:request-query req))
-          (body (hclo:request-body req)))
+          (body (hclo:request-body req))
+          ;; headers must be copied out on the event-loop thread
+          (if-match (hclo:request-header req "If-Match"))
+          (prefer (hclo:request-header req "Prefer")))
       (hclo:defer-async
        pool req
        (lambda ()
          ;; worker thread: parse path, run the interaction
          (handler-case
              (multiple-value-bind (rtype id sub) (%parse-fhir-path path)
-               (%dispatch-rest method rtype id sub body query))
+               (let ((*request-if-match* if-match)
+                     (*request-prefer* prefer))
+                 (%dispatch-rest method rtype id sub body query)))
            (fhir-error (c)
              (%error-plist (fhir-error-status c) (princ-to-string c)))
            (jaysimd:json-parse-error (c)

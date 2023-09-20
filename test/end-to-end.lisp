@@ -728,3 +728,76 @@
           (is (= 1 (count-substring "\"code\":" body))))
         ;; unknown ValueSet
         (is (= 404 (curl-rest "GET" "/fhir/ValueSet/$expand?url=http://example.org/no-such-vs"))))))
+
+(deftest test-end-to-end-request-headers ()
+  ;; If-Match on REST PUT and Prefer: handling=lenient on search
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Hdrfam")))
+          ;; stale If-Match -> 409, row untouched
+          (multiple-value-bind (status body)
+              (curl-rest-h "PUT" (format nil "/fhir/Patient/~a" id)
+                           '("If-Match: W/\"7\"")
+                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Lost\"}]}")
+            (is (= 409 status))
+            (is (search "version conflict" body)))
+          ;; matching If-Match -> 200, version bumps
+          (multiple-value-bind (status body headers)
+              (curl-rest-h "PUT" (format nil "/fhir/Patient/~a" id)
+                           '("If-Match: W/\"1\"")
+                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Kept\"}]}")
+            (declare (ignore body))
+            (is (= 200 status))
+            (is (search "W/\"2\"" headers)))
+          ;; strict default: unknown param 400; lenient: ignored
+          (is (= 400 (curl-rest "GET" "/fhir/Patient?nonsense=1&_count=1")))
+          (multiple-value-bind (status body)
+              (curl-rest-h "GET" "/fhir/Patient?nonsense=1&_count=1"
+                           '("Prefer: handling=lenient") nil)
+            (is (= 200 status))
+            (is (search "\"type\":\"searchset\"" body)))))))
+
+(defun curl-rest-h (method path headers &optional body)
+  (let ((out (with-output-to-string (s)
+               (uiop:run-program
+                (append (list "curl" "-s" "-D" "-" "-X" method)
+                        (loop for h in headers nconc (list "-H" h))
+                        (when body (list "--data-binary" body))
+                        (list (format nil "http://127.0.0.1:~d~a"
+                                      *test-port* path)))
+                :output s))))
+    (let* ((sep (search (format nil "~c~c~c~c" #\Return #\Newline
+                                #\Return #\Newline)
+                        out))
+           (hdrs (subseq out 0 sep))
+           (respbody (subseq out (+ sep 4)))
+           (status (parse-integer hdrs
+                                  :start (1+ (position #\Space hdrs))
+                                  :junk-allowed t)))
+      (values status respbody hdrs))))
+
+(deftest test-end-to-end-string-search-quoting ()
+  ;; a string search value with an apostrophe must match, not error
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "O'Q~d" (get-universal-time))))
+        (ensure-server)
+        (post-string (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}" fam))
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?family=~a"
+                                     (uiop:run-program
+                                      (list "python3" "-c"
+                                            (format nil "import urllib.parse;print(urllib.parse.quote(~s),end='')" fam))
+                                      :output '(:string :stripped t))))
+          (is (= 200 status))
+          (is (<= 1 (fetch-total body))))
+        ;; injection attempt is inert: table still there, request 200
+        (multiple-value-bind (status body)
+            (curl-rest "GET" "/fhir/Patient?family=x%27%3B%20DROP%20TABLE%20r4.patient%3B--")
+          (declare (ignore body))
+          (is (= 200 status)))
+        (is (postmodern:with-connection fhirabend:*db-spec*
+              (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL"
+                                :single))))))

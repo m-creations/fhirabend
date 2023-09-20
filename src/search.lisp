@@ -128,7 +128,7 @@
     (loop for ch across value
           do (cond
                ((alphanumericp ch) (write-char ch s))
-               ;; regex escape, then jsonpath escape of the backslash
+               ((char= ch #\') (write-string "\\\\''" s))
                (t (write-string "\\\\" s)
                   (if (char= ch #\")
                       (write-string "\\\"" s)
@@ -628,17 +628,29 @@
              (push (%compile-id-clause qb (%split-fhir-values value #\,))
                    clauses))
             ((and (plusp (length name)) (char= (char name 0) #\_))
-             (fhir-error 400 "unsupported search parameter ~a" name))
+             (unless (%lenient-p)
+               (fhir-error 400 "unsupported search parameter ~a" name)))
             ((find #\. name)
-             (push (%compile-chained-clause qb "r.j" rtype name value)
-                   clauses))
+             (handler-case
+                 (push (%compile-chained-clause qb "r.j" rtype name value)
+                       clauses)
+               (fhir-error (c)
+                 ;; Prefer: handling=lenient ignores unknown parameters
+                 (unless (and (%lenient-p)
+                              (= 400 (fhir-error-status c)))
+                   (error c)))))
             (t
              (let* ((colon (position #\: name))
                     (code (if colon (subseq name 0 colon) name))
                     (modifier (when colon (subseq name (1+ colon)))))
-               (push (%compile-simple-clause qb "r.j" rtype code
-                                             modifier value)
-                     clauses))))))
+               (handler-case
+                   (push (%compile-simple-clause qb "r.j" rtype code
+                                                 modifier value)
+                         clauses)
+                 (fhir-error (c)
+                   (unless (and (%lenient-p)
+                                (= 400 (fhir-error-status c)))
+                     (error c)))))))))
       (let* ((where (if clauses
                         (format nil "WHERE ~{~a~^ AND ~}"
                                 (nreverse clauses))
