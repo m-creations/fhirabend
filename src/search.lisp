@@ -192,24 +192,60 @@
                       root (%regex-quote value))
               nil))
 
+(defun %posix-quote (value)
+  (with-output-to-string (s)
+    (loop for ch across value
+          do (when (find ch ".^$*+?()[]{}|\\")
+               (write-char #\\ s))
+             (write-char ch s))))
+
+(defun %extracted-string-text (col path)
+  (format nil "jsonb_path_query_array(~a, '$.~a.** ? (@.type() == \"string\")')::text"
+          col path))
+
 (defun %compile-string (qb col paths modifier value)
   (let ((frags '()))
     (dolist (path paths)
       (cond
         ((equal modifier "exact")
+         ;; exact: bound var equality, not trigram-served
          (let ((v (%qp qb (%vars-json "v" value))))
            (push (%jp-exists col (format nil "$.~a.** ? (@.type() == \"string\" && @ == $v)" path) v) frags)))
-        ;; :text on a string parameter: match anywhere under the path
-        ((member modifier '("contains" "text") :test #'equal)
-         (push (%text-contains col (format nil "$.~a" path) value) frags))
-        ((null modifier)
-         (push (%jp-exists
-                col
-                (format nil "$.~a.** ? (@.type() == \"string\" && @ like_regex \"^~a\" flag \"i\")"
-                        path (%regex-quote value))
-                nil)
-               frags))
-        (t (fhir-error 400 "unsupported string modifier :~a" modifier))))
+        ((%single-segment-p path)
+         ;; indexable: GIN gin_trgm_ops on the extracted leaf text
+         (let ((expr (%extracted-string-text col path)))
+           (cond
+             ((member modifier '("contains" "text") :test #'equal)
+              (push (format nil "~a ILIKE ~a"
+                            expr
+                            (%qp qb (concatenate 'string "%"
+                                                 (%like-pattern value))
+                                 "text"))
+                    frags))
+             ((null modifier)
+              ;; FHIR default (value starts with): word-boundary regex
+              ;; over the extracted text
+              (push (format nil "~a ~~* ~a"
+                            expr
+                            (%qp qb (concatenate 'string "(^|[^[:alnum:]])"
+                                                 (%posix-quote value))
+                                 "text"))
+                    frags))
+             (t (fhir-error 400 "unsupported string modifier :~a" modifier)))))
+        (t
+         ;; multi-segment string path: jsonpath forms, not indexable;
+         ;; the inline like_regex is escaped by %regex-quote
+         (cond
+           ((member modifier '("contains" "text") :test #'equal)
+            (push (%text-contains col (format nil "$.~a" path) value) frags))
+           ((null modifier)
+            (push (%jp-exists
+                   col
+                   (format nil "$.~a.** ? (@.type() == \"string\" && @ like_regex \"^~a\" flag \"i\")"
+                           path (%regex-quote value))
+                   nil)
+                  frags))
+           (t (fhir-error 400 "unsupported string modifier :~a" modifier))))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %value-prefix (value)

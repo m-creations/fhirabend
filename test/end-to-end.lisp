@@ -801,3 +801,35 @@
         (is (postmodern:with-connection fhirabend:*db-spec*
               (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL"
                                 :single))))))
+
+(deftest test-end-to-end-string-trigram ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Trg~d" (get-universal-time))))
+        (ensure-server)
+        (post-string (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Winston\"]}]}" fam))
+        ;; prefix (default): matches start of any name value
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; given is a value under name.** too — prefix hits it
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name=Winsto&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; :contains substring
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name:contains=insto&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; a prefix that is not at a value boundary must not match
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name=insto&family=~a" fam))
+          (is (= 200 status))
+          (is (= 0 (fetch-total body))))
+        ;; apostrophe on the single-seg path: bound param, inert
+        (is (= 200 (curl-rest "GET" "/fhir/Patient?name=O%27Brien")))
+        (is (= 200 (curl-rest "GET" "/fhir/Patient?name=x%27%3B%20DROP%20TABLE%20r4.patient%3B--")))
+        (is (postmodern:with-connection fhirabend:*db-spec*
+              (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL" :single))))))
