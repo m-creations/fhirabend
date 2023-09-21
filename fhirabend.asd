@@ -14,6 +14,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :components ((:file "package")
                (:file "fhirabend")
                (:file "search")
+               (:file "autoindex")
                (:file "export")
                (:file "terminology"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))

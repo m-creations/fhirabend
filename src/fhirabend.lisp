@@ -443,6 +443,15 @@
     ((and (equal method "GET") (equal rtype "$export-files") id sub)
      (%rest-export-file id sub))
     ;; terminology operations
+    ((and (equal method "GET") (equal rtype "$auto-index-status")
+          (null id))
+     (let ((r (auto-index-report)))
+       (list :status 200 :reason "OK"
+             :headers '(("Content-Type" . "application/json"))
+             :body (format nil "{\"enabled\":~a,\"threshold\":~d,\"minRows\":~d,\"created\":[~{~s~^,~}]}"
+                           (if (getf r :enabled) "true" "false")
+                           (getf r :threshold) (getf r :min-rows)
+                           (getf r :created)))))
     ((and (equal method "POST") (equal rtype "$load-terminology")
           (null id))
      ;; recompile the in-image index from stored CodeSystems

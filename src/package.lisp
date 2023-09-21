@@ -10,4 +10,8 @@
            #:*export-spool-dir*
            #:load-terminology
            #:compile-terminology
+           #:auto-index-report
+           #:*auto-index*
+           #:*auto-index-threshold*
+           #:*auto-index-min-rows*
            #:*db-spec*))

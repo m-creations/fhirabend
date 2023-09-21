@@ -355,6 +355,10 @@
                           (and (eq ptype :token)
                                (equal modifier "text")))))
         (fhir-error 400 "unsupported modifier :~a on ~a" modifier code))
+      ;; note the queried single-segment path for adaptive indexing
+      (unless (equal modifier "exact")
+        (dolist (path paths)
+          (%note-index-candidate (%index-candidate rtype ptype path))))
       (let ((disjuncts
               (mapcar (lambda (one)
                         (cond
@@ -649,15 +653,23 @@
             ;; whole-resource and narrative text search: contains,
             ;; case-insensitive; comma values OR
             ((equal name "_content")
+             ;; whole-resource contains, served by <table>_content_trgm
+             (%note-index-candidate (%content-candidate rtype))
              (push (format nil "(~{~a~^ OR ~})"
                            (mapcar (lambda (one)
-                                     (%text-contains "r.j" "$" one))
+                                     (format nil "jsonb_path_query_array(r.j, '$.** ? (@.type() == \"string\")')::text ILIKE ~a"
+                                             (%qp qb (concatenate 'string "%"
+                                                                  (%like-pattern one))
+                                                  "text")))
                                    (%split-fhir-values value #\,)))
                    clauses))
             ((equal name "_text")
              (push (format nil "(~{~a~^ OR ~})"
                            (mapcar (lambda (one)
-                                     (%text-contains "r.j" "$.text" one))
+                                     (format nil "jsonb_path_query_array(r.j, '$.text.** ? (@.type() == \"string\")')::text ILIKE ~a"
+                                             (%qp qb (concatenate 'string "%"
+                                                                  (%like-pattern one))
+                                                  "text")))
                                    (%split-fhir-values value #\,)))
                    clauses))
             ((equal name "_id")

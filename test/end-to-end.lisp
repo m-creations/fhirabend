@@ -833,3 +833,41 @@
         (is (= 200 (curl-rest "GET" "/fhir/Patient?name=x%27%3B%20DROP%20TABLE%20r4.patient%3B--")))
         (is (postmodern:with-connection fhirabend:*db-spec*
               (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL" :single))))))
+
+(deftest test-end-to-end-auto-index ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((idx "observation_content_trgm")
+            (saved-t fhirabend::*auto-index-threshold*)
+            (saved-r fhirabend::*auto-index-min-rows*))
+        (ensure-server)
+        ;; setf (not let): search worker threads do not inherit a dynamic
+        ;; binding
+        (setf fhirabend::*auto-index-threshold* 5
+              fhirabend::*auto-index-min-rows* 1000)
+        (unwind-protect
+             (progn
+               ;; clean slate for this candidate
+               (postmodern:with-connection fhirabend:*db-spec*
+                 (postmodern:query
+                  (format nil "DROP INDEX IF EXISTS r4.~a" idx)))
+               (sb-thread:with-mutex (fhirabend::*index-lock*)
+                 (remhash idx fhirabend::*index-usage*)
+                 (remhash idx fhirabend::*index-inflight*))
+               (dotimes (i 8)
+                 (curl-rest "GET" "/fhir/Observation?_content=blood&_count=1"))
+               ;; the CONCURRENTLY build runs off-thread; the audit endpoint
+               ;; records the index only after the build completes
+               (let ((created
+                       (loop repeat 60
+                             for body = (nth-value 1 (curl-rest "GET" "/fhir/$auto-index-status"))
+                             when (search idx body) return t
+                             do (sleep 0.5))))
+                 (is created "auto-index did not build the content trigram index")
+                 ;; and the index really exists in PG
+                 (is (postmodern:with-connection fhirabend:*db-spec*
+                       (postmodern:query
+                        "SELECT 1 FROM pg_indexes WHERE schemaname='r4' AND indexname=$1"
+                        idx :single)))))
+          (setf fhirabend::*auto-index-threshold* saved-t
+                fhirabend::*auto-index-min-rows* saved-r)))))
