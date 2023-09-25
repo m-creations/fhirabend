@@ -4,7 +4,7 @@
 
 (defvar *auto-index* t)
 (defvar *auto-index-threshold* 25)
-(defvar *auto-index-min-rows* 5000)
+(defvar *auto-index-min-rows* 1000)
 
 (defstruct (index-candidate (:constructor %make-index-candidate))
   (name nil :type string :read-only t)   ; index + counter key
@@ -14,8 +14,13 @@
   ;; to detect an equivalent index under a different name
   (signature nil :type (or null string) :read-only t))
 
+(defvar *auto-analyze* t)
+(defvar *auto-analyze-rows* 1000)
+
 (defvar *index-usage* (make-hash-table :test #'equal))
 (defvar *index-inflight* (make-hash-table :test #'equal))
+(defvar *analyze-pending* (make-hash-table :test #'equal))
+(defvar *analyze-inflight* (make-hash-table :test #'equal))
 (defvar *index-created* '())
 (defvar *index-lock* (sb-thread:make-mutex :name "fhirabend-autoindex"))
 
@@ -61,22 +66,61 @@
     (when table
       (%make-index-candidate
        :name (format nil "~a_content_trgm" table) :table table
-       :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a_content_trgm ON r4.\"~a\" USING gin ((jsonb_path_query_array(j, '$.** ? (@.type() == \"string\")')::text) gin_trgm_ops)"
-                    table table)))))
+       :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a_content_trgm ON r4.\"~a\" USING gin (~a gin_trgm_ops)"
+                    table table
+                    (if (equal "r.content_text" (%content-expression rtype))
+                        "content_text"
+                        "(jsonb_path_query_array(j, '$.** ? (@.type() == \"string\")')::text)"))))))
+
+(defun %maintenance-connection ()
+  (destructuring-bind (db user password host &key (port 5432)
+                       &allow-other-keys)
+      *db-spec*
+    (cl-postgres:open-database db user password host port)))
+
+(defun %analyze-table (table)
+  (handler-case
+      (let ((conn (%maintenance-connection)))
+        (unwind-protect
+             (cl-postgres:exec-query
+              conn (format nil "ANALYZE r4.\"~a\"" table))
+          (cl-postgres:close-database conn)))
+    (error (c)
+      (format t "~&[autoanalyze] failed ~a: ~a~%" table c)))
+  (sb-thread:with-mutex (*index-lock*)
+    (remhash table *analyze-inflight*)))
+
+(defun %note-writes (table n)
+  (when (and *auto-analyze* table (plusp n))
+    (let ((fire nil))
+      (sb-thread:with-mutex (*index-lock*)
+        (let ((total (+ n (gethash table *analyze-pending* 0))))
+          (if (and (>= total *auto-analyze-rows*)
+                   (not (gethash table *analyze-inflight*)))
+              (setf (gethash table *analyze-pending*) 0
+                    (gethash table *analyze-inflight*) t
+                    fire t)
+              (setf (gethash table *analyze-pending*) total))))
+      (when fire
+        (sb-thread:make-thread (lambda () (%analyze-table table))
+                               :name (format nil "autoanalyze-~a" table))))))
 
 (defun %build-index (candidate)
   (handler-case
-      (destructuring-bind (db user password host &key (port 5432)) *db-spec*
-        (let ((conn (cl-postgres:open-database db user password host port)))
-          (unwind-protect
-               (progn
-                 (cl-postgres:exec-query conn (index-candidate-ddl candidate))
-                 (sb-thread:with-mutex (*index-lock*)
-                   (pushnew (index-candidate-name candidate) *index-created*
-                            :test #'equal))
-                 (format t "~&[autoindex] created ~a~%"
-                         (index-candidate-name candidate)))
-            (cl-postgres:close-database conn))))
+      (let ((conn (%maintenance-connection)))
+        (unwind-protect
+             (progn
+               (cl-postgres:exec-query conn (index-candidate-ddl candidate))
+               ;; ANALYZE, so that the planner has statistics for the new index
+               (cl-postgres:exec-query
+                conn (format nil "ANALYZE r4.\"~a\""
+                             (index-candidate-table candidate)))
+               (sb-thread:with-mutex (*index-lock*)
+                 (pushnew (index-candidate-name candidate) *index-created*
+                          :test #'equal))
+               (format t "~&[autoindex] created ~a~%"
+                       (index-candidate-name candidate)))
+          (cl-postgres:close-database conn)))
     (error (c)
       (format t "~&[autoindex] failed ~a: ~a~%"
               (index-candidate-name candidate) c)
@@ -139,11 +183,25 @@
                 (remove #\Space sig)
                 :single))))))
 
+(defun promote-content-column (rtype)
+  (let ((table (or (gethash rtype *r4-types*)
+                   (error "unknown resource type ~a" rtype))))
+    (let ((conn (%maintenance-connection)))
+      (unwind-protect
+           (cl-postgres:exec-query
+            conn (format nil "SELECT r4.promote_content_column('~a')" table))
+        (cl-postgres:close-database conn)))
+    (remhash table *content-column-cache*)
+    (format t "~&[content] promoted ~a to content_text~%" table)
+    table))
+
 (defun auto-index-report ()
   (sb-thread:with-mutex (*index-lock*)
     (list :enabled *auto-index*
           :threshold *auto-index-threshold*
           :min-rows *auto-index-min-rows*
+          :analyze *auto-analyze*
+          :analyze-rows *auto-analyze-rows*
           :created (copy-list *index-created*)
           :counters (let ((out '()))
                       (maphash (lambda (k v)

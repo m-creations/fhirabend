@@ -11,7 +11,10 @@
            #:load-terminology
            #:compile-terminology
            #:auto-index-report
+           #:promote-content-column
            #:*auto-index*
            #:*auto-index-threshold*
            #:*auto-index-min-rows*
+           #:*auto-analyze*
+           #:*auto-analyze-rows*
            #:*db-spec*))

@@ -203,6 +203,30 @@
   (format nil "jsonb_path_query_array(~a, '$.~a.** ? (@.type() == \"string\")')::text"
           col path))
 
+(defvar *content-column-cache* (make-hash-table :test #'equal))
+
+(defun %content-expression (rtype)
+  (let* ((table (gethash rtype *r4-types*))
+         (has-column
+           (when table
+             (multiple-value-bind (hit foundp)
+                 (gethash table *content-column-cache*)
+               (if foundp
+                   hit
+                   ;; own connection, since compilation runs before the
+                   ;; query's WITH-CONNECTION; once per table and process
+                   (setf (gethash table *content-column-cache*)
+                         (and (postmodern:with-connection *db-spec*
+                                (postmodern:query
+                                 "SELECT 1 FROM information_schema.columns
+                                  WHERE table_schema='r4' AND table_name=$1
+                                    AND column_name='content_text'"
+                                 table :single))
+                              t)))))))
+    (if has-column
+        "r.content_text"
+        "jsonb_path_query_array(r.j, '$.** ? (@.type() == \"string\")')::text")))
+
 (defun %compile-string (qb col paths modifier value)
   (let ((frags '()))
     (dolist (path paths)
@@ -655,14 +679,15 @@
             ((equal name "_content")
              ;; whole-resource contains, served by <table>_content_trgm
              (%note-index-candidate (%content-candidate rtype))
-             (push (format nil "(~{~a~^ OR ~})"
-                           (mapcar (lambda (one)
-                                     (format nil "jsonb_path_query_array(r.j, '$.** ? (@.type() == \"string\")')::text ILIKE ~a"
-                                             (%qp qb (concatenate 'string "%"
-                                                                  (%like-pattern one))
-                                                  "text")))
-                                   (%split-fhir-values value #\,)))
-                   clauses))
+             (let ((expr (%content-expression rtype)))
+               (push (format nil "(~{~a~^ OR ~})"
+                             (mapcar (lambda (one)
+                                       (format nil "~a ILIKE ~a" expr
+                                               (%qp qb (concatenate 'string "%"
+                                                                    (%like-pattern one))
+                                                    "text")))
+                                     (%split-fhir-values value #\,)))
+                     clauses)))
             ((equal name "_text")
              (push (format nil "(~{~a~^ OR ~})"
                            (mapcar (lambda (one)

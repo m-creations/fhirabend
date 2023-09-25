@@ -14,13 +14,16 @@
             "/tmp/pgrun")
         :port (or (and (uiop:getenv "PGPORT")
                        (parse-integer (uiop:getenv "PGPORT")))
-                  5444)))
+                  5444)
+        ;; pooled; the pool is unbounded and settles at the hclo worker count
+        :pooled-p t))
 
 (defparameter *migrations-dir*
   (asdf:system-relative-pathname "fhirabend" "db/migrations/"))
 
 (defun migrate ()
-  (destructuring-bind (database user password host &key (port 5432))
+  (destructuring-bind (database user password host
+                       &key (port 5432) &allow-other-keys)
       *db-spec*
     (let* ((provider (migratum.provider.local-path:make-provider
                       (list *migrations-dir*)))
@@ -193,6 +196,7 @@
           (format nil "INSERT INTO r4.\"~a\" (id, j) ~
                        VALUES ($1, binary_jsonb($2))" table)
           id datum)
+         (%note-writes table 1)
          "201 Created")
         (:update
          (let ((rows (postmodern:query
@@ -217,6 +221,7 @@
                          (If-Match ~d)" table id if-match)
                  (error "update target ~a/~a not found ~
                          (update-as-create is disabled)" table id)))
+           (%note-writes table 1)
            "200 OK"))))))
 
 (defun %ingest-bundle (root)
@@ -258,6 +263,7 @@
          (format nil "INSERT INTO r4.\"~a\" (id, j) ~
                       VALUES ($1, binary_jsonb($2))" table)
          id (jaysimd:serialize-jsonb doc))))
+    (%note-writes table 1)
     id))
 
 (defun ingest (body-string)
@@ -448,9 +454,11 @@
      (let ((r (auto-index-report)))
        (list :status 200 :reason "OK"
              :headers '(("Content-Type" . "application/json"))
-             :body (format nil "{\"enabled\":~a,\"threshold\":~d,\"minRows\":~d,\"created\":[~{~s~^,~}]}"
+             :body (format nil "{\"enabled\":~a,\"threshold\":~d,\"minRows\":~d,\"analyze\":~a,\"analyzeRows\":~d,\"created\":[~{~s~^,~}]}"
                            (if (getf r :enabled) "true" "false")
                            (getf r :threshold) (getf r :min-rows)
+                           (if (getf r :analyze) "true" "false")
+                           (getf r :analyze-rows)
                            (getf r :created)))))
     ((and (equal method "POST") (equal rtype "$load-terminology")
           (null id))
