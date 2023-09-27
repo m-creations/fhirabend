@@ -354,6 +354,13 @@
   (let ((pos (search "\"total\":" body)))
     (parse-integer body :start (+ pos 8) :junk-allowed t)))
 
+(defun url-encode (string)
+  (with-output-to-string (s)
+    (loop for ch across string
+          do (if (or (alphanumericp ch) (find ch "-_.~"))
+                 (write-char ch s)
+                 (format s "%~2,'0X" (char-code ch))))))
+
 (defun match-count (body)
   (count-substring "\"mode\":\"match\"" body))
 
@@ -519,11 +526,15 @@
             (curl-rest "GET" (format nil "/fhir/Patient?_text=narrative%20for%20~a" fam))
           (is (= 200 status))
           (is (= 1 (fetch-total body))))
-        ;; name:text — substring inside given name
+        ;; name:text is full-text: a whole word matches, a fragment does not
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name:text=Johnathan&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
         (multiple-value-bind (status body)
             (curl-rest "GET" (format nil "/fhir/Patient?name:text=ohnathan&family=~a" fam))
           (is (= 200 status))
-          (is (= 1 (fetch-total body))))
+          (is (= 0 (fetch-total body))))
         ;; token :text — Observation code.text contains
         (is (= 201 (curl-rest "POST" "/fhir/Observation"
                               (format nil "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"~a special assay\"}}" fam)))
@@ -532,6 +543,121 @@
             (curl-rest "GET" (format nil "/fhir/Observation?code:text=~a%20special" fam))
           (is (= 200 status))
           (is (= 1 (fetch-total body)))))))
+
+(deftest test-text-query-grammar ()
+  (flet ((q (s) (fhirabend::text-query-to-tsquery s)))
+    (is (equal "'blood'" (q "blood")))
+    ;; juxtaposition is AND (OData's implicit-AND rule)
+    (is (equal (q "blood pressure") (q "blood AND pressure")))
+    (is (equal "('blood' | 'urine')" (q "blood OR urine")))
+    (is (equal "!'glucose'" (q "NOT glucose")))
+    ;; parentheses beat the default left-to-right grouping
+    (is (equal "(('blood' | 'urine') & 'pressure')"
+               (q "(blood OR urine) AND pressure")))
+    ;; quoted phrase becomes the tsquery FOLLOWED BY operator
+    (is (equal "('blood' <-> 'pressure')" (q "\"blood pressure\"")))
+    ;; operator characters inside a value stay literal lexemes
+    (is (equal "('a' & '&')" (q "a &")))
+    (is (equal "''';'" (q "';")))
+    ;; malformed queries signal, so the compiler can answer 400
+    (dolist (bad '("" "(blood" "blood)" "AND blood" "blood AND" "\"x"))
+      (is (handler-case (progn (q bad) nil)
+            (fhirabend::text-query-error () t))
+          "expected a text-query error"))))
+
+(deftest test-end-to-end-fulltext ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((word (format nil "Zephyrine~d" (get-universal-time))))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Quintus\"]}]}" word))))
+        (flet ((total (query)
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/Patient?_content=~a"
+                                              (url-encode query)))
+                   (is (= 200 status))
+                   (fetch-total body))))
+          ;; whole word matches, a prefix of it does not
+          (is (= 1 (total word)))
+          (is (= 0 (total (subseq word 0 6))))
+          ;; booleans
+          (is (= 1 (total (format nil "~a AND Quintus" word))))
+          (is (= 1 (total (format nil "~a OR Nonexistentzzz" word))))
+          (is (= 0 (total (format nil "~a AND Nonexistentzzz" word))))
+          (is (= 0 (total (format nil "~a NOT Quintus" word))))
+          (is (= 1 (total (format nil "(~a OR Nonexistentzzz) AND Quintus" word)))))
+        ;; a malformed query is a 400, not a 500
+        (multiple-value-bind (status body)
+            (curl-rest "GET" "/fhir/Patient?_content=%28unbalanced")
+          (is (= 400 status))
+          (is (search "text search query" body))))))
+
+(deftest test-end-to-end-string-folding ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (fam (format nil "Wüterich~d" stamp))
+             (folded (format nil "Wuterich~d" stamp)))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Zoë\"]}],\"address\":[{\"line\":[\"221B Baker Street\"],\"city\":\"Köln\"}]}" fam))))
+        (flet ((total (query)
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/Patient?~a" query))
+                   (is (= 200 status))
+                   (fetch-total body))))
+          ;; the accented value, queried with and without accents
+          (is (= 1 (total (format nil "family=~a" (url-encode fam)))))
+          (is (= 1 (total (format nil "family=~a" (url-encode folded)))))
+          ;; case-insensitive, and a prefix of the word (plusp: earlier runs
+          ;; leave matching rows in the table)
+          (is (plusp (total (format nil "family=~a"
+                                    (url-encode (string-downcase (subseq fam 0 5)))))))
+          ;; decision 5: a word inside a longer field value
+          (is (plusp (total (format nil "address=~a" (url-encode "Street")))))
+          ;; folded city
+          (is (plusp (total (format nil "address=~a" (url-encode "Koln")))))
+          ;; :exact is accent- and case-sensitive
+          (is (= 1 (total (format nil "family:exact=~a" (url-encode fam)))))
+          (is (= 0 (total (format nil "family:exact=~a"
+                                  (url-encode (string-downcase fam))))))))))
+
+(deftest test-end-to-end-score ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((word (format nil "Scorable~d" (get-universal-time))))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}" word))))
+        ;; FTS query -> a score in [0,1]
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?_content=~a" word))
+          (is (= 200 status))
+          (let ((pos (search "\"score\":" body)))
+            (is pos "FTS search must carry search.score")
+            (when pos
+              ;; read to the JSON delimiter by hand: READ-FROM-STRING would take
+              ;; #\} as part of a symbol
+              (let* ((start (+ pos 8))
+                     (end (position-if-not
+                           (lambda (ch) (or (digit-char-p ch) (char= ch #\.)))
+                           body :start start))
+                     (score (with-standard-io-syntax
+                              (let ((*read-default-float-format* 'double-float))
+                                (read-from-string body nil nil
+                                                  :start start :end end)))))
+                (is (and (numberp score) (<= 0 score 1))
+                    "score must be within [0,1]")))))
+        ;; non-FTS query -> no score at all
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?family=~a" word))
+          (is (= 200 status))
+          (is (not (search "\"score\":" body))
+              "a non-FTS match must not carry an invented score"))
+        ;; _sort=_score needs an FTS parameter
+        (is (= 200 (curl-rest "GET" (format nil "/fhir/Patient?_content=~a&_sort=_score" word))))
+        (is (= 400 (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=_score" word)))))))
 
 (deftest test-end-to-end-history ()
   (if (not (db-available-p))
@@ -837,7 +963,8 @@
 (deftest test-end-to-end-auto-index ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
-      (let ((idx "observation_content_trgm")
+      ;; the _content candidate is the tsvector GIN
+      (let ((idx "observation_content_tsv")
             (saved-t fhirabend::*auto-index-threshold*)
             (saved-r fhirabend::*auto-index-min-rows*))
         (ensure-server)
@@ -863,7 +990,7 @@
                              for body = (nth-value 1 (curl-rest "GET" "/fhir/$auto-index-status"))
                              when (search idx body) return t
                              do (sleep 0.5))))
-                 (is created "auto-index did not build the content trigram index")
+                 (is created "auto-index did not build the content FTS index")
                  ;; and the index really exists in PG
                  (is (postmodern:with-connection fhirabend:*db-spec*
                        (postmodern:query

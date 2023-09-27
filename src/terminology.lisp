@@ -9,7 +9,8 @@
   (uri-names nil :type simple-vector :read-only t)  ; system-id -> name
   (uri-ids nil :type hash-table :read-only t)       ; uri -> system-id
   (phash nil :read-only t)
-  (systems nil :type (simple-array (unsigned-byte 16) (*)) :read-only t)
+  ;; 32 bits, matching term.uri.id
+  (systems nil :type (simple-array (unsigned-byte 32) (*)) :read-only t)
   (codes nil :type simple-vector :read-only t)      ; dense-id -> code
   (displays nil :type simple-vector :read-only t)
   (entries nil :type (simple-array (unsigned-byte 32) (*)) :read-only t)
@@ -99,7 +100,7 @@
                            (%term-key (first row) (second row)))
                          rows))
            (phash (perfect-hash:build keys))
-           (systems (make-array n :element-type '(unsigned-byte 16)))
+           (systems (make-array n :element-type '(unsigned-byte 32)))
            (codes (make-array n :initial-element nil))
            (displays (make-array n :initial-element nil))
            (parents (make-array n :initial-element nil))

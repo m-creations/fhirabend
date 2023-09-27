@@ -51,9 +51,10 @@
                  (format nil "((j->'~a'->>'reference'))" path)
                  (format nil "(j->'~a'::text)->>'reference'::text" path)))
           (:string
-           ;; trgm names are consistent, so the name check suffices
+           ;; no signature: the name check suffices. The f_unaccent wrapper
+           ;; must match the compiler's predicate.
            (cand "trgm"
-                 (format nil "USING gin ((jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text) gin_trgm_ops)"
+                 (format nil "USING gin ((r4.f_unaccent(jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text)) gin_trgm_ops)"
                          path)
                  nil))
           (:number
@@ -65,12 +66,12 @@
   (let ((table (gethash rtype *r4-types*)))
     (when table
       (%make-index-candidate
-       :name (format nil "~a_content_trgm" table) :table table
-       :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a_content_trgm ON r4.\"~a\" USING gin (~a gin_trgm_ops)"
-                    table table
+       :name (format nil "~a_content_tsv" table) :table table
+       :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a_content_tsv ON r4.\"~a\" USING gin (to_tsvector('~a', ~a))"
+                    table table *text-search-config*
                     (if (equal "r.content_text" (%content-expression rtype))
                         "content_text"
-                        "(jsonb_path_query_array(j, '$.** ? (@.type() == \"string\")')::text)"))))))
+                        "jsonb_path_query_array(j, '$.** ? (@.type() == \"string\")')::text"))))))
 
 (defun %maintenance-connection ()
   (destructuring-bind (db user password host &key (port 5432)
@@ -104,6 +105,15 @@
       (when fire
         (sb-thread:make-thread (lambda () (%analyze-table table))
                                :name (format nil "autoanalyze-~a" table))))))
+
+(defun %fts-path-candidate (rtype path)
+  (let ((table (gethash rtype *r4-types*)))
+    (when table
+      (let ((name (format nil "~a_~a_tsv" table (%ident path))))
+        (%make-index-candidate
+         :name name :table table
+         :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON r4.\"~a\" USING gin (to_tsvector('~a', jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text))"
+                      name table *text-search-config* path))))))
 
 (defun %build-index (candidate)
   (handler-case

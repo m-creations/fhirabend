@@ -30,24 +30,35 @@
   (gethash (cons rtype code) *search-param-registry*))
 
 (defun %url-decode (string)
-  (with-output-to-string (out)
-    (loop with i = 0
-          while (< i (length string))
-          do (let ((ch (char string i)))
-               (case ch
-                 (#\+ (write-char #\Space out) (incf i))
-                 (#\% (if (< (+ i 2) (length string))
-                          (let ((code (parse-integer string
-                                                     :start (1+ i)
-                                                     :end (+ i 3)
-                                                     :radix 16
-                                                     :junk-allowed t)))
-                            (if code
-                                (progn (write-char (code-char code) out)
-                                       (incf i 3))
-                                (progn (write-char ch out) (incf i))))
-                          (progn (write-char ch out) (incf i))))
-                 (t (write-char ch out) (incf i)))))))
+  (let ((octets (make-array (length string) :element-type '(unsigned-byte 8)
+                                            :adjustable t :fill-pointer 0)))
+    (flet ((put (code) (vector-push-extend code octets)))
+      (loop with i = 0
+            while (< i (length string))
+            do (let ((ch (char string i)))
+                 (case ch
+                   (#\+ (put (char-code #\Space)) (incf i))
+                   (#\% (let ((code (and (< (+ i 2) (length string))
+                                         (parse-integer string
+                                                        :start (1+ i)
+                                                        :end (+ i 3)
+                                                        :radix 16
+                                                        :junk-allowed t))))
+                          (cond (code (put code) (incf i 3))
+                                (t (put (char-code ch)) (incf i)))))
+                   (t
+                    ;; characters the client sent raw go back to octets
+                    (loop for byte across (sb-ext:string-to-octets
+                                           (string ch) :external-format :utf-8)
+                          do (put byte))
+                    (incf i))))))
+    (handler-case
+        (sb-ext:octets-to-string (coerce octets '(vector (unsigned-byte 8)))
+                                 :external-format :utf-8)
+      (error ()
+        ;; invalid UTF-8 from the client: fall back to latin-1
+        (sb-ext:octets-to-string (coerce octets '(vector (unsigned-byte 8)))
+                                 :external-format :latin-1)))))
 
 (defun %parse-query-string (query)
   (when (and query (plusp (length query)))
@@ -75,7 +86,10 @@
 
 (defstruct (%query-builder (:conc-name %qb-))
   (params '())                          ; reversed
-  (count 0))
+  (count 0)
+  ;; ts_rank expressions of the full-text predicates, for
+  ;; Bundle.entry.search.score; empty means no score
+  (ranks '()))
 
 (defun %dynamic-query (sql params)
   (let ((conn postmodern:*database*))
@@ -199,9 +213,32 @@
                (write-char #\\ s))
              (write-char ch s))))
 
+(defun %folded (expr)
+  (format nil "r4.f_unaccent(~a)" expr))
+
+(defun %folded-param (qb value)
+  (%folded (%qp qb value "text")))
+
 (defun %extracted-string-text (col path)
   (format nil "jsonb_path_query_array(~a, '$.~a.** ? (@.type() == \"string\")')::text"
           col path))
+
+(defvar *text-search-config* "r4.fhir")
+
+(defun %fts-clause (qb expr value)
+  (let* ((tsquery (handler-case (text-query-to-tsquery value)
+                    (text-query-error (c)
+                      (fhir-error 400 "invalid text search query: ~a" c))))
+         (param (%qp qb tsquery "text"))
+         (vector (format nil "to_tsvector('~a', ~a)" *text-search-config* expr))
+         (query (format nil "to_tsquery('~a', ~a)" *text-search-config* param)))
+    ;; flag 32 is rank/(rank+1): the [0,1) range FHIR requires of
+    ;; Bundle.entry.search.score
+    (push (format nil "ts_rank(~a, ~a, 32)" vector query) (%qb-ranks qb))
+    (format nil "~a @@ ~a" vector query)))
+
+(defun %narrative-expression ()
+  (format nil "jsonb_path_query_array(r.j, '$.text.** ? (@.type() == \"string\")')::text"))
 
 (defvar *content-column-cache* (make-hash-table :test #'equal))
 
@@ -227,7 +264,7 @@
         "r.content_text"
         "jsonb_path_query_array(r.j, '$.** ? (@.type() == \"string\")')::text")))
 
-(defun %compile-string (qb col paths modifier value)
+(defun %compile-string (qb col rtype paths modifier value)
   (let ((frags '()))
     (dolist (path paths)
       (cond
@@ -235,41 +272,34 @@
          ;; exact: bound var equality, not trigram-served
          (let ((v (%qp qb (%vars-json "v" value))))
            (push (%jp-exists col (format nil "$.~a.** ? (@.type() == \"string\" && @ == $v)" path) v) frags)))
-        ((%single-segment-p path)
-         ;; indexable: GIN gin_trgm_ops on the extracted leaf text
-         (let ((expr (%extracted-string-text col path)))
+        (t
+         ;; the extracted leaf text, both sides through f_unaccent;
+         ;; a single-segment path has a trigram index on this expression
+         (let ((expr (%folded (%extracted-string-text col path))))
            (cond
-             ((member modifier '("contains" "text") :test #'equal)
+             ((equal modifier "text")
+              ;; :text is full-text search with the _content grammar,
+              ;; on its own tsvector index
+              (%note-index-candidate (%fts-path-candidate rtype path))
+              (push (%fts-clause qb (%extracted-string-text col path) value)
+                    frags))
+             ((equal modifier "contains")
               (push (format nil "~a ILIKE ~a"
                             expr
-                            (%qp qb (concatenate 'string "%"
-                                                 (%like-pattern value))
-                                 "text"))
+                            (%folded-param
+                             qb (concatenate 'string "%"
+                                             (%like-pattern value))))
                     frags))
              ((null modifier)
               ;; FHIR default (value starts with): word-boundary regex
               ;; over the extracted text
               (push (format nil "~a ~~* ~a"
                             expr
-                            (%qp qb (concatenate 'string "(^|[^[:alnum:]])"
-                                                 (%posix-quote value))
-                                 "text"))
+                            (%folded-param
+                             qb (concatenate 'string "(^|[^[:alnum:]])"
+                                             (%posix-quote value))))
                     frags))
-             (t (fhir-error 400 "unsupported string modifier :~a" modifier)))))
-        (t
-         ;; multi-segment string path: jsonpath forms, not indexable;
-         ;; the inline like_regex is escaped by %regex-quote
-         (cond
-           ((member modifier '("contains" "text") :test #'equal)
-            (push (%text-contains col (format nil "$.~a" path) value) frags))
-           ((null modifier)
-            (push (%jp-exists
-                   col
-                   (format nil "$.~a.** ? (@.type() == \"string\" && @ like_regex \"^~a\" flag \"i\")"
-                           path (%regex-quote value))
-                   nil)
-                  frags))
-           (t (fhir-error 400 "unsupported string modifier :~a" modifier))))))
+             (t (fhir-error 400 "unsupported string modifier :~a" modifier)))))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %value-prefix (value)
@@ -386,19 +416,23 @@
       (let ((disjuncts
               (mapcar (lambda (one)
                         (cond
-                          ;; :text on a token: contains over every
-                          ;; string under the element
+                          ;; :text on a token: full-text search over
+                          ;; every string under the element
                           ((and (eq ptype :token) (equal modifier "text"))
                            (format nil "(~{~a~^ OR ~})"
                                    (mapcar (lambda (path)
-                                             (%text-contains
-                                              col (format nil "$.~a" path)
+                                             (%note-index-candidate
+                                              (%fts-path-candidate rtype path))
+                                             (%fts-clause
+                                              qb
+                                              (%extracted-string-text col path)
                                               one))
                                            paths)))
                           (t
                            (ecase ptype
                              (:token (%compile-token qb col paths one))
-                             (:string (%compile-string qb col paths modifier one))
+                             (:string (%compile-string qb col rtype paths
+                                                       modifier one))
                              (:date (%compile-date qb col paths one))
                              (:number (%compile-number qb col paths one))
                              (:reference (%compile-reference qb col paths targets one))))))
@@ -498,7 +532,7 @@
                       :test #'equal)
                      'vector)))))
 
-(defun %order-by (rtype sort-keys)
+(defun %order-by (rtype sort-keys &optional score-expr)
   (format nil "ORDER BY ~{~a, ~}r.id"
           (mapcar
            (lambda (key)
@@ -506,14 +540,25 @@
                                (char= (char key 0) #\-)))
                     (code (if desc (subseq key 1) key))
                     (direction (if desc "DESC" "ASC")))
-               (if (equal code "_id")
-                   (format nil "r.id ~a" direction)
-                   (let ((entry (%search-param rtype code)))
-                     (unless entry
-                       (fhir-error 400 "cannot sort ~a by unknown ~
-                                        parameter ~a" rtype code))
-                     (format nil "COALESCE(~{jsonb_path_query_first(r.j, '$.~a'::jsonpath)~^, ~}) ~a NULLS LAST"
-                             (second entry) direction)))))
+               (cond
+                 ((equal code "_score")
+                  (unless score-expr
+                    (fhir-error 400 "_sort=_score requires a full-text ~
+                                     search parameter (_content, _text ~
+                                     or :text)"))
+                  ;; _score sorts descending by default,
+                  ;; unlike every other sort key
+                  (format nil "~a ~a" score-expr
+                          (if desc "ASC" "DESC")))
+                 ((equal code "_id")
+                  (format nil "r.id ~a" direction))
+                 (t
+                  (let ((entry (%search-param rtype code)))
+                    (unless entry
+                      (fhir-error 400 "cannot sort ~a by unknown ~
+                                       parameter ~a" rtype code))
+                    (format nil "COALESCE(~{jsonb_path_query_first(r.j, '$.~a'::jsonpath)~^, ~}) ~a NULLS LAST"
+                            (second entry) direction))))))
            sort-keys)))
 
 (defun %parse-directive (value)
@@ -674,27 +719,20 @@
                       (push rest elements)))))))
             ((equal name "_include") (push value includes))
             ((equal name "_revinclude") (push value revincludes))
-            ;; whole-resource and narrative text search: contains,
-            ;; case-insensitive; comma values OR
+            ;; whole-word full-text with the AND/OR/NOT/parens grammar,
+            ;; on the <table>_content_tsv GIN index; comma values OR
             ((equal name "_content")
-             ;; whole-resource contains, served by <table>_content_trgm
              (%note-index-candidate (%content-candidate rtype))
              (let ((expr (%content-expression rtype)))
                (push (format nil "(~{~a~^ OR ~})"
-                             (mapcar (lambda (one)
-                                       (format nil "~a ILIKE ~a" expr
-                                               (%qp qb (concatenate 'string "%"
-                                                                    (%like-pattern one))
-                                                    "text")))
+                             (mapcar (lambda (one) (%fts-clause qb expr one))
                                      (%split-fhir-values value #\,)))
                      clauses)))
             ((equal name "_text")
+             (%note-index-candidate (%fts-path-candidate rtype "text"))
              (push (format nil "(~{~a~^ OR ~})"
                            (mapcar (lambda (one)
-                                     (format nil "jsonb_path_query_array(r.j, '$.text.** ? (@.type() == \"string\")')::text ILIKE ~a"
-                                             (%qp qb (concatenate 'string "%"
-                                                                  (%like-pattern one))
-                                                  "text")))
+                                     (%fts-clause qb (%narrative-expression) one))
                                    (%split-fhir-values value #\,)))
                    clauses))
             ((equal name "_id")
@@ -729,7 +767,16 @@
                                 (nreverse clauses))
                         ""))
              (where-params (nreverse (%qb-params qb)))
-             (order (if sort-keys (%order-by rtype (nreverse sort-keys)) ""))
+             ;; a score only where full-text is involved; of several
+             ;; full-text predicates, the best
+             (score-expr (when (%qb-ranks qb)
+                           (if (rest (%qb-ranks qb))
+                               (format nil "GREATEST(~{~a~^, ~})"
+                                       (%qb-ranks qb))
+                               (first (%qb-ranks qb)))))
+             (order (if sort-keys
+                        (%order-by rtype (nreverse sort-keys) score-expr)
+                        ""))
              (limit (min page-size (or max-results page-size))))
         (multiple-value-bind (select-sql select-params)
             (%select-expr (nreverse elements))
@@ -738,9 +785,10 @@
             (let* ((matches
                      (unless (zerop limit)
                        (%dynamic-query
-                        (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~a ~a LIMIT ~d"
+                        (format nil "SELECT ~a, id::text~@[, ~a~] FROM r4.\"~a\" r ~a ~a LIMIT ~d"
                                 (format nil select-sql
                                         (1+ (length where-params)))
+                                score-expr
                                 table where order limit)
                         (append where-params select-params))))
                    (total (unless (equal total-mode "none")
@@ -750,8 +798,10 @@
                                    where-params))))
                    (match-ids (mapcar #'second matches))
                    (match-rows (mapcar (lambda (row)
+                                         ;; (type id json [score])
                                          (list rtype (second row)
-                                               (first row)))
+                                               (first row)
+                                               (when score-expr (third row))))
                                        matches))
                    (include-rows
                      (when (and match-ids (or includes revincludes))
@@ -779,6 +829,9 @@
                            rtype query-string total match-rows
                            include-rows truncated)))))))))
 
+(defun %score-json (score)
+  (format nil "~,6F" (max 0 (min 1 score))))
+
 (defun %searchset-bundle (rtype query-string total matches includes
                           truncated)
   (with-output-to-string (s)
@@ -791,12 +844,14 @@
               (%json-escape query-string)))
     (let ((first t))
       (flet ((emit (rows mode)
-               (loop for (type id json) in rows
+               (loop for (type id json score) in rows
                      do (if first (setf first nil) (write-char #\, s))
                         (format s "{\"fullUrl\":\"~a/~a/~a\",~
-                                   \"search\":{\"mode\":\"~a\"},~
+                                   \"search\":{\"mode\":\"~a\"~@[,\"score\":~a~]},~
                                    \"resource\":~a}"
-                                *public-url* type id mode json))))
+                                *public-url* type id mode
+                                (when score (%score-json score))
+                                json))))
         (emit matches "match")
         (emit includes "include"))
       (when truncated

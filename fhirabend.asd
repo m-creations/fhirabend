@@ -13,6 +13,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :serial t
   :components ((:file "package")
                (:file "fhirabend")
+               (:file "textquery")
                (:file "search")
                (:file "autoindex")
                (:file "export")
