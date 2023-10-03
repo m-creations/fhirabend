@@ -17,4 +17,8 @@
            #:*auto-index-min-rows*
            #:*auto-analyze*
            #:*auto-analyze-rows*
+           #:*rbac*
+           #:*scope-miss-status*
+           #:*write-denial-mode*
+           #:rbac-reload
            #:*db-spec*))

@@ -15,6 +15,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "fhirabend")
                (:file "textquery")
                (:file "search")
+               (:file "rbac")
+               (:file "jsonbproject")
                (:file "autoindex")
                (:file "export")
                (:file "terminology"))

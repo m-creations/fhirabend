@@ -1,0 +1,1 @@
+ALTER EXTENSION binary_jsonb UPDATE TO '0.2';

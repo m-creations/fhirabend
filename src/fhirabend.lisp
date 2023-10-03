@@ -163,7 +163,7 @@
                             idmap)
                    location))
            (jaysimd:json-set resource "id" id)
-           (list :create table id resource location nil)))
+           (list :create table id resource location nil rtype)))
         ((equal "PUT" method)
          ;; update: the id must name a stored row, checked inside the
          ;; transaction; update-as-create is disabled
@@ -182,35 +182,40 @@
                (jaysimd:json-set resource "id" id)
                (list :update table id resource location
                      (%if-match-version
-                      (%string-member request "ifMatch")))))))
+                      (%string-member request "ifMatch"))
+                     rtype)))))
         (t
          (error "bundle entry method ~a not supported" method))))))
 
 (defun %store-plan (plan)
-  (destructuring-bind (op table id resource location if-match) plan
+  (destructuring-bind (op table id resource location if-match rtype) plan
     (declare (ignore location))
-    (let ((datum (jaysimd:serialize-jsonb-node resource)))
+    (let ((datum (jaysimd:serialize-jsonb-node resource))
+          (rbac (%rbac-plan rtype)))
       (ecase op
         (:create
          (postmodern:query
           (format nil "INSERT INTO r4.\"~a\" (id, j) ~
                        VALUES ($1, binary_jsonb($2))" table)
           id datum)
+         (%rbac-check-scope rbac :create rtype table id)
          (%note-writes table 1)
          "201 Created")
         (:update
-         (let ((rows (postmodern:query
-                      (format nil
-                              "UPDATE r4.\"~a\" ~
-                               SET j = binary_jsonb($2), ~
-                                   version = version + 1 ~
-                               WHERE id = $1 ~a ~
-                               RETURNING version"
-                              table
-                              (if if-match
-                                  (format nil "AND version = ~d" if-match)
-                                  ""))
-                      id datum)))
+         (let* ((qb (make-%query-builder))
+                (id-ph (%qp qb id "uuid"))
+                (datum-ph (%qp qb datum "bytea"))
+                (scope (%rbac-scope-clause rbac :update rtype qb "r.j"))
+                (rows (%dynamic-query
+                       (format nil
+                               "UPDATE r4.\"~a\" r ~
+                                SET j = binary_jsonb(~a), ~
+                                    version = version + 1 ~
+                                WHERE r.id = ~a ~
+                                ~@[AND r.version = ~d ~]~@[AND ~a ~]~
+                                RETURNING r.version"
+                               table datum-ph id-ph if-match scope)
+                       (nreverse (%qb-params qb)))))
            (unless rows
              (if (and if-match
                       (postmodern:query
@@ -221,6 +226,7 @@
                          (If-Match ~d)" table id if-match)
                  (error "update target ~a/~a not found ~
                          (update-as-create is disabled)" table id)))
+           (%rbac-check-scope rbac :update rtype table id)
            (%note-writes table 1)
            "200 OK"))))))
 
@@ -235,6 +241,20 @@
      (lambda (entry) (push (%plan-entry entry idmap) planned))
      entries)
     (setf planned (nreverse planned))
+    ;; gate every entry before any touches the DB; update entries are
+    ;; compared with the stored rows, hence the connection
+    (when (some (lambda (p) (%rbac-plan (seventh p))) planned)
+      (postmodern:with-connection *db-spec*
+        (dolist (p planned)
+          (destructuring-bind (op table id resource location if-match
+                               rtype) p
+            (declare (ignore location if-match))
+            (let ((rbac (%rbac-plan rtype)))
+              (%rbac-require rbac op rtype)
+              (%rbac-validate-write rbac rtype resource
+                                    (when (eq op :update)
+                                      (%rbac-stored-equal table
+                                                          id))))))))
     (dolist (p planned)
       (%rewrite-references (fourth p) idmap unresolved))
     (postmodern:with-connection *db-spec*
@@ -245,9 +265,12 @@
 
 (defun %ingest-resource (doc root rtype)
   (let ((table (%r4-table rtype))
+        (plan (%rbac-plan rtype))
         (id (%v4-uuid))
         (idmap (make-hash-table :test #'equal))
         (unresolved (make-hash-table :test #'equal)))
+    (%rbac-require plan :create rtype)
+    (%rbac-validate-write plan rtype root)
     (jaysimd:json-set root "id" id)
     ;; stamp ingestion metadata through the overlay, without
     ;; materialising the document
@@ -262,7 +285,9 @@
         (postmodern:query
          (format nil "INSERT INTO r4.\"~a\" (id, j) ~
                       VALUES ($1, binary_jsonb($2))" table)
-         id (jaysimd:serialize-jsonb doc))))
+         id (jaysimd:serialize-jsonb doc))
+        ;; a scoped create grant only covers rows inside its scope
+        (%rbac-check-scope plan :create rtype table id)))
     (%note-writes table 1)
     id))
 
@@ -281,6 +306,7 @@
 
 (defvar *request-if-match* nil)
 (defvar *request-prefer* nil)
+(defvar *request-token* nil)
 
 (defun %lenient-p ()
   (and *request-prefer*
@@ -338,20 +364,36 @@
     table))
 
 (defun %rest-read (rtype id)
-  (let ((table (%checked-target rtype id)))
+  (let* ((table (%checked-target rtype id))
+         (plan (%rbac-plan rtype))
+         (mask (progn (%rbac-require plan :read rtype)
+                      (%plan-masked-p plan))))
     (postmodern:with-connection *db-spec*
-      (let ((row (postmodern:query
-                  (format nil "SELECT j::text, version FROM r4.\"~a\" ~
-                               WHERE id = $1" table)
-                  id :row)))
-        (unless row
-          (fhir-error 404 "~a/~a not found" rtype id))
-        (list :status 200 :reason "OK"
-              :headers (list* (%etag (second row)) *fhir-content-type*)
-              :body (first row))))))
+      (let* ((qb (make-%query-builder))
+             (id-ph (%qp qb id "uuid"))
+             (scope (%rbac-scope-clause plan :read rtype qb "r.j"))
+             (row (first (%dynamic-query
+                          (format nil "SELECT ~a, r.version ~
+                                       FROM r4.\"~a\" r ~
+                                       WHERE r.id = ~a~@[ AND ~a~]"
+                                  (if mask
+                                      "binary_jsonb_out(r.j)"
+                                      "r.j::text")
+                                  table id-ph scope)
+                          (nreverse (%qb-params qb))))))
+        (cond (row
+               (list :status 200 :reason "OK"
+                     :headers (list* (%etag (second row))
+                                     *fhir-content-type*)
+                     :body (if mask
+                               (project-jsonb (first row) mask)
+                               (first row))))
+              (scope (%rbac-scope-miss plan rtype table id))
+              (t (fhir-error 404 "~a/~a not found" rtype id)))))))
 
 (defun %rest-update (rtype id body)
   (let* ((table (%checked-target rtype id))
+         (plan (%rbac-plan rtype))
          (doc (jaysimd:parse-document body))
          (root (jaysimd:document-root doc))
          (body-type (%resource-type root))
@@ -361,19 +403,31 @@
     (unless (equal body-type rtype)
       (fhir-error 400 "resourceType ~a does not match URL type ~a"
                   body-type rtype))
+    (%rbac-require plan :update rtype)
     (jaysimd:json-set root "id" id)
     (%rewrite-references root idmap unresolved)
     (postmodern:with-connection *db-spec*
+      ;; runs on the connection: a violating element is tolerated when it
+      ;; round-trips the stored value
+      (when plan
+        (%rbac-validate-write plan rtype root
+                              (%rbac-stored-equal table id)))
       (postmodern:with-transaction ()
         (%check-external-references unresolved)
-        (let ((rows (postmodern:query
-                     (format nil "UPDATE r4.\"~a\" ~
-                                  SET j = binary_jsonb($2), ~
-                                      version = version + 1 ~
-                                  WHERE id = $1 ~@[AND version = ~d~] ~
-                                  RETURNING version"
-                             table expected)
-                     id (jaysimd:serialize-jsonb doc))))
+        (let* ((qb (make-%query-builder))
+               (id-ph (%qp qb id "uuid"))
+               (datum-ph (%qp qb (jaysimd:serialize-jsonb doc) "bytea"))
+               ;; the scope gates the row as stored (pre-update state)
+               (scope (%rbac-scope-clause plan :update rtype qb "r.j"))
+               (rows (%dynamic-query
+                      (format nil "UPDATE r4.\"~a\" r ~
+                                   SET j = binary_jsonb(~a), ~
+                                       version = version + 1 ~
+                                   WHERE r.id = ~a ~
+                                   ~@[AND r.version = ~d ~]~@[AND ~a ~]~
+                                   RETURNING r.version"
+                              table datum-ph id-ph expected scope)
+                      (nreverse (%qb-params qb)))))
           (unless rows
             (if (and expected
                      (postmodern:query
@@ -382,8 +436,13 @@
                       id :single))
                 (fhir-error 409 "version conflict updating ~a/~a ~
                                  (If-Match ~d)" rtype id expected)
-                (fhir-error 404 "update target ~a/~a not found ~
-                                 (update-as-create is disabled)" rtype id)))
+                (if scope
+                    (%rbac-scope-miss plan rtype table id)
+                    (fhir-error 404 "update target ~a/~a not found ~
+                                     (update-as-create is disabled)"
+                                rtype id))))
+          ;; the new content must still satisfy the scope
+          (%rbac-check-scope plan :update rtype table id)
           (list :status 200 :reason "OK"
                 :headers (list* (%etag (first (first rows)))
                                 *fhir-content-type*)
@@ -392,14 +451,22 @@
                               id (%json-escape rtype))))))))
 
 (defun %rest-delete (rtype id)
-  (let ((table (%checked-target rtype id)))
+  (let ((table (%checked-target rtype id))
+        (plan (%rbac-plan rtype)))
+    (%rbac-require plan :delete rtype)
     (postmodern:with-connection *db-spec*
-      (let ((rows (postmodern:query
-                   (format nil "DELETE FROM r4.\"~a\" WHERE id = $1 ~
-                                RETURNING id" table)
-                   id)))
+      (let* ((qb (make-%query-builder))
+             (id-ph (%qp qb id "uuid"))
+             (scope (%rbac-scope-clause plan :delete rtype qb "r.j"))
+             (rows (%dynamic-query
+                    (format nil "DELETE FROM r4.\"~a\" r ~
+                                 WHERE r.id = ~a~@[ AND ~a~] ~
+                                 RETURNING r.id" table id-ph scope)
+                    (nreverse (%qb-params qb)))))
         (unless rows
-          (fhir-error 404 "~a/~a not found" rtype id))
+          (if scope
+              (%rbac-scope-miss plan rtype table id)
+              (fhir-error 404 "~a/~a not found" rtype id)))
         ;; no reverse-reference check: a delete may leave dangling references
         (list :status 204 :reason "No Content" :headers '() :body "")))))
 
@@ -436,21 +503,26 @@
 
 (defun %dispatch-rest (method rtype id sub body query)
   (cond
-    ;; bulk export: opaque protocol paths first
+    ;; bulk export: protocol paths first; they need the system operation
     ((and (equal method "GET") (equal rtype "$export") (null id))
+     (%rbac-require-system)
      (%rest-export-kickoff :system query))
     ((and (equal method "GET") (equal rtype "Patient")
           (equal id "$export") (null sub))
+     (%rbac-require-system)
      (%rest-export-kickoff :patient query))
     ((and (equal rtype "$export-status") id (null sub))
+     (%rbac-require-system)
      (cond ((equal method "GET") (%rest-export-status id))
            ((equal method "DELETE") (%rest-export-cancel id))
            (t (fhir-error 405 "method ~a not supported here" method))))
     ((and (equal method "GET") (equal rtype "$export-files") id sub)
+     (%rbac-require-system)
      (%rest-export-file id sub))
     ;; terminology operations
     ((and (equal method "GET") (equal rtype "$auto-index-status")
           (null id))
+     (%rbac-require-system)
      (let ((r (auto-index-report)))
        (list :status 200 :reason "OK"
              :headers '(("Content-Type" . "application/json"))
@@ -462,19 +534,23 @@
                            (getf r :created)))))
     ((and (equal method "POST") (equal rtype "$load-terminology")
           (null id))
+     (%rbac-require-system)
      ;; recompile the in-image index from stored CodeSystems
      (list :status 200 :reason "OK"
            :headers '(("Content-Type" . "application/json"))
            :body (format nil "{\"concepts\":~d}" (load-terminology))))
     ((and (equal method "GET") (equal rtype "CodeSystem")
           (equal id "$lookup") (null sub))
+     (%rbac-require (%rbac-plan "CodeSystem") :read "CodeSystem")
      (%term-lookup query))
     ((and (equal method "GET") (equal rtype "ValueSet")
           (equal id "$expand") (null sub))
+     (%rbac-require (%rbac-plan "ValueSet") :read "ValueSet")
      (%term-expand query))
     ((and (equal method "GET")
           (member rtype '("CodeSystem" "ValueSet") :test #'equal)
           (equal id "$validate-code") (null sub))
+     (%rbac-require (%rbac-plan rtype) :read rtype)
      (%term-validate-code rtype query))
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
@@ -503,7 +579,8 @@
 (defun %error-plist (status message)
   (list :status status
         :reason (case status
-                  (400 "Bad Request") (404 "Not Found")
+                  (400 "Bad Request") (401 "Unauthorized")
+                  (403 "Forbidden") (404 "Not Found")
                   (405 "Method Not Allowed") (409 "Conflict")
                   (501 "Not Implemented") (t "Error"))
         :headers '(("Content-Type" . "application/json"))
@@ -517,7 +594,8 @@
           (body (hclo:request-body req))
           ;; headers must be copied out on the event-loop thread
           (if-match (hclo:request-header req "If-Match"))
-          (prefer (hclo:request-header req "Prefer")))
+          (prefer (hclo:request-header req "Prefer"))
+          (authorization (hclo:request-header req "Authorization")))
       (hclo:defer-async
        pool req
        (lambda ()
@@ -525,7 +603,8 @@
          (handler-case
              (multiple-value-bind (rtype id sub) (%parse-fhir-path path)
                (let ((*request-if-match* if-match)
-                     (*request-prefer* prefer))
+                     (*request-prefer* prefer)
+                     (*request-token* (%bearer-token authorization)))
                  (%dispatch-rest method rtype id sub body query)))
            (fhir-error (c)
              (%error-plist (fhir-error-status c) (princ-to-string c)))
@@ -587,6 +666,8 @@
   ;; compile the already-extracted terminology; full extraction only
   ;; on $load-terminology
   (compile-terminology)
+  ;; pick up roles and tokens when access control is on
+  (when *rbac* (rbac-reload))
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))

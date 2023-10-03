@@ -584,14 +584,32 @@
 
 (defun %fetch-by-ids (rtype ids select-sql select-params)
   (when ids
-    (mapcar (lambda (row) (list rtype (second row) (first row)))
-            (%dynamic-query
-             (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
-                          WHERE r.id = ANY($1::uuid[]) LIMIT ~d"
-                     (format nil select-sql 2)   ; ids=$1, elements=$2
-                     (gethash rtype *r4-types*)
-                     *include-cap*)
-             (append (list (coerce ids 'vector)) select-params)))))
+    (let ((plan (%rbac-plan rtype)))
+      (when (and plan (not (gethash :read (%plan-ops plan))))
+        (return-from %fetch-by-ids '()))
+      (let* ((mask (%plan-masked-p plan))
+             (qb (make-%query-builder))
+             (ids-ph (%qp qb (coerce ids 'vector) "uuid[]"))
+             (scope (%rbac-scope-clause plan :read rtype qb "r.j"))
+             (select (if mask
+                         "binary_jsonb_out(r.j)"
+                         ;; elements placeholder numbers after the
+                         ;; scope params
+                         (format nil select-sql (1+ (%qb-count qb)))))
+             (rows (%dynamic-query
+                    (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
+                                 WHERE r.id = ANY(~a)~@[ AND ~a~] ~
+                                 LIMIT ~d"
+                            select (gethash rtype *r4-types*)
+                            ids-ph scope *include-cap*)
+                    (append (nreverse (%qb-params qb))
+                            (unless mask select-params)))))
+        (mapcar (lambda (row)
+                  (list rtype (second row)
+                        (if mask
+                            (project-jsonb (first row) mask)
+                            (first row))))
+                rows)))))
 
 (defun %resolve-includes (rtype match-ids directives select-sql select-params)
   (let ((wanted '()))                ; (target-type . id)
@@ -609,6 +627,16 @@
                                                 parameter of ~a" param rtype))
                              (list (list param (second entry)
                                          (third entry))))))))
+          ;; a reference path masked from the caller is not followed
+          (let ((trie (%plan-masked-p (%rbac-plan rtype))))
+            (when trie
+              (setf specs
+                    (remove-if-not
+                     (lambda (spec)
+                       (every (lambda (path)
+                                (%trie-covers-path-p trie path))
+                              (second spec)))
+                     specs))))
           (dolist (spec specs)
             (dolist (ref (%collect-references (gethash rtype *r4-types*)
                                               match-ids (second spec)))
@@ -651,30 +679,61 @@
             (dolist (spec specs)
               (destructuring-bind (src code paths) spec
                 (declare (ignore code))
-                (let ((match-frag
-                        (format nil "(~{~a~^ OR ~})"
-                                (mapcar
-                                 (lambda (path)
-                                   (format nil "jsonb_path_query_array(r.j, '$.~a.reference'::jsonpath) ?| $1::text[]"
-                                           path))
-                                 paths))))
-                  (dolist (row (%dynamic-query
-                                (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
-                                             WHERE ~a LIMIT ~d"
-                                        ;; refs=$1, elements=$2
-                                        (format nil select-sql 2)
-                                        (gethash src *r4-types*)
-                                        match-frag *include-cap*)
-                                (append (list (coerce match-refs 'vector))
-                                        select-params)))
-                    (push (list src (second row) (first row)) rows)))))))))
+                ;; the source type's grants apply to revincluded rows:
+                ;; unreadable type or masked path contributes nothing
+                (let* ((src-plan (%rbac-plan src))
+                       (src-trie (%plan-masked-p src-plan)))
+                  (unless (or (and src-plan
+                                   (not (gethash :read
+                                                 (%plan-ops src-plan))))
+                              (and src-trie
+                                   (notevery
+                                    (lambda (path)
+                                      (%trie-covers-path-p src-trie
+                                                           path))
+                                    paths)))
+                    (let* ((qb (make-%query-builder))
+                           (refs-ph (%qp qb (coerce match-refs 'vector)
+                                         "text[]"))
+                           (scope (%rbac-scope-clause src-plan :read
+                                                      src qb "r.j"))
+                           (match-frag
+                             (format nil "(~{~a~^ OR ~})"
+                                     (mapcar
+                                      (lambda (path)
+                                        (format nil "jsonb_path_query_array(r.j, '$.~a.reference'::jsonpath) ?| ~a"
+                                                path refs-ph))
+                                      paths)))
+                           (select (if src-trie
+                                       "binary_jsonb_out(r.j)"
+                                       (format nil select-sql
+                                               (1+ (%qb-count qb))))))
+                      (dolist (row (%dynamic-query
+                                    (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
+                                                 WHERE ~a~@[ AND ~a~] LIMIT ~d"
+                                            select
+                                            (gethash src *r4-types*)
+                                            match-frag scope
+                                            *include-cap*)
+                                    (append (nreverse (%qb-params qb))
+                                            (unless src-trie
+                                              select-params))))
+                        (push (list src (second row)
+                                    (if src-trie
+                                        (project-jsonb (first row)
+                                                       src-trie)
+                                        (first row)))
+                              rows)))))))))))
     rows))
 
 (defun %rest-search (rtype query-string)
-  (let ((table (gethash rtype *r4-types*)))
+  (let ((table (gethash rtype *r4-types*))
+        (plan (%rbac-plan rtype)))
     (unless table
       (fhir-error 404 "unknown resource type ~a" rtype))
+    (%rbac-require plan :search rtype)
     (let ((qb (make-%query-builder))
+          (mask (%plan-masked-p plan))
           (clauses '())
           (page-size *default-page-size*)
           (max-results nil)
@@ -722,6 +781,11 @@
             ;; whole-word full-text with the AND/OR/NOT/parens grammar,
             ;; on the <table>_content_tsv GIN index; comma values OR
             ((equal name "_content")
+             ;; whole-document search under a partial read trie would
+             ;; probe unreadable elements
+             (when mask
+               (fhir-error 403 "_content is not permitted with a ~
+                                partial read grant on ~a" rtype))
              (%note-index-candidate (%content-candidate rtype))
              (let ((expr (%content-expression rtype)))
                (push (format nil "(~{~a~^ OR ~})"
@@ -729,6 +793,8 @@
                                      (%split-fhir-values value #\,)))
                      clauses)))
             ((equal name "_text")
+             (when mask
+               (%rbac-gate-search-param plan rtype "_text" '("text")))
              (%note-index-candidate (%fts-path-candidate rtype "text"))
              (push (format nil "(~{~a~^ OR ~})"
                            (mapcar (lambda (one)
@@ -742,6 +808,11 @@
              (unless (%lenient-p)
                (fhir-error 400 "unsupported search parameter ~a" name)))
             ((find #\. name)
+             ;; a chain reads content of the target type; rejected
+             ;; under a partial read trie
+             (when mask
+               (fhir-error 403 "chained parameter ~a is not permitted ~
+                                with a partial read grant" name))
              (handler-case
                  (push (%compile-chained-clause qb "r.j" rtype name value)
                        clauses)
@@ -754,6 +825,11 @@
              (let* ((colon (position #\: name))
                     (code (if colon (subseq name 0 colon) name))
                     (modifier (when colon (subseq name (1+ colon)))))
+               (when mask
+                 (let ((param (%search-param rtype code)))
+                   (when param
+                     (%rbac-gate-search-param plan rtype name
+                                              (second param)))))
                (handler-case
                    (push (%compile-simple-clause qb "r.j" rtype code
                                                  modifier value)
@@ -762,6 +838,21 @@
                    (unless (and (%lenient-p)
                                 (= 400 (fhir-error-status c)))
                      (error c)))))))))
+      ;; _elements under a masked role is rejected, not served unmasked
+      (when (and mask elements)
+        (fhir-error 501 "_elements is not implemented for roles with ~
+                         a partial read grant"))
+      ;; _sort authority follows the read trie like any parameter
+      (when mask
+        (dolist (key sort-keys)
+          (let* ((code (string-left-trim "-" key))
+                 (param (unless (equal code "_score")
+                          (%search-param rtype code))))
+            (when param
+              (%rbac-gate-search-param plan rtype code
+                                       (second param))))))
+      (let ((scope (%rbac-scope-clause plan :search rtype qb "r.j")))
+        (when scope (push scope clauses)))
       (let* ((where (if clauses
                         (format nil "WHERE ~{~a~^ AND ~}"
                                 (nreverse clauses))
@@ -779,7 +870,9 @@
                         ""))
              (limit (min page-size (or max-results page-size))))
         (multiple-value-bind (select-sql select-params)
-            (%select-expr (nreverse elements))
+            (if mask
+                (values "binary_jsonb_out(r.j)~*" '())
+                (%select-expr (nreverse elements)))
           ;; select-sql has one ~~d hole for the elements placeholder
           (postmodern:with-connection *db-spec*
             (let* ((matches
@@ -800,7 +893,10 @@
                    (match-rows (mapcar (lambda (row)
                                          ;; (type id json [score])
                                          (list rtype (second row)
-                                               (first row)
+                                               (if mask
+                                                   (project-jsonb
+                                                    (first row) mask)
+                                                   (first row))
                                                (when score-expr (third row))))
                                        matches))
                    (include-rows
@@ -866,9 +962,11 @@
 ;;; state, one entry per resource, newest received first.
 
 (defun %rest-history (rtype id query-string)
-  (let ((table (gethash rtype *r4-types*)))
+  (let ((table (gethash rtype *r4-types*))
+        (plan (%rbac-plan rtype)))
     (unless table
       (fhir-error 404 "unknown resource type ~a" rtype))
+    (%rbac-require plan :history rtype)
     (when (and id (not (%uuid-string-p id)))
       (fhir-error 404 "~a/~a not found" rtype id))
     (let ((page-size *default-page-size*))
@@ -882,13 +980,24 @@
                (setf page-size (min n *max-page-size*))))
             (t (fhir-error 400 "unsupported _history parameter ~a"
                            name)))))
-      (let ((where (if id "WHERE r.id = $1::uuid" ""))
-            (params (if id (list id) '())))
+      (let* ((qb (make-%query-builder))
+             (id-ph (when id (%qp qb id "uuid")))
+             (scope (%rbac-scope-clause plan :history rtype qb "r.j"))
+             (where (cond ((and id-ph scope)
+                           (format nil "WHERE r.id = ~a AND ~a"
+                                   id-ph scope))
+                          (id-ph (format nil "WHERE r.id = ~a" id-ph))
+                          (scope (format nil "WHERE ~a" scope))
+                          (t "")))
+             (params (nreverse (%qb-params qb))))
         (postmodern:with-connection *db-spec*
           (let ((rows (%dynamic-query
-                       (format nil "SELECT j::text, id::text, version ~
+                       (format nil "SELECT ~a, id::text, version ~
                                     FROM r4.\"~a\" r ~a ~
                                     ORDER BY received DESC, id LIMIT ~d"
+                               (if (%plan-masked-p plan)
+                                   "binary_jsonb_out(r.j)"
+                                   "j::text")
                                table where page-size)
                        params))
                 (total (caar (%dynamic-query
@@ -910,7 +1019,10 @@
                        (%v4-uuid) total *public-url* rtype id)
                (loop for (json row-id version) in rows
                      for i from 0
-                     do (when (plusp i) (write-char #\, s))
+                     do (let ((mask (%plan-masked-p plan)))
+                          (when mask
+                            (setf json (project-jsonb json mask))))
+                        (when (plusp i) (write-char #\, s))
                         (if (= version 1)
                             (format s "{\"fullUrl\":\"~a/~a/~a\",~
                                        \"resource\":~a,~
