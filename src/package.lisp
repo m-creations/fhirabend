@@ -21,4 +21,6 @@
            #:*scope-miss-status*
            #:*write-denial-mode*
            #:rbac-reload
+           #:install-smart-token
+           #:smart-scope-grants
            #:*db-spec*))

@@ -44,7 +44,9 @@
     (let ((roles (postmodern:query
                   "SELECT name, grants::text FROM auth.role"))
           (tokens (postmodern:query
-                   "SELECT token, roles FROM auth.token")))
+                   "SELECT token, roles FROM auth.token"))
+          ;; grants carried by stored Consent resources merge in by role name
+          (consent (%consent-grants)))
       (sb-thread:with-mutex (*rbac-lock*)
         (clrhash *rbac-roles*)
         (clrhash *rbac-tokens*)
@@ -53,6 +55,10 @@
               do (setf (gethash name *rbac-roles*)
                        (map 'list #'%parse-grant
                             (jaysimd:parse grants))))
+        (loop for role being the hash-keys of consent
+                using (hash-value grants)
+              do (setf (gethash role *rbac-roles*)
+                       (append (gethash role *rbac-roles*) grants)))
         (loop for (token role-names) in tokens
               do (setf (gethash token *rbac-tokens*)
                        (sort (coerce role-names 'list) #'string<)))
@@ -183,16 +189,22 @@
     (loop for (name . value) in pairs
           do (when (or (find #\. name)
                        (and (plusp (length name))
-                            (char= (char name 0) #\_)))
+                            (char= (char name 0) #\_)
+                            (not (equal name "_id"))))
                (fhir-error 500 "scope parameter ~a not allowed ~
                                 (criteria are simple parameters only)"
                            name))
-             (let* ((colon (position #\: name))
-                    (code (if colon (subseq name 0 colon) name))
-                    (modifier (when colon (subseq name (1+ colon)))))
-               (push (%compile-simple-clause qb col rtype code
-                                             modifier value)
-                     clauses)))
+             (if (equal name "_id")
+                 ;; the Patient row of a patient compartment is scoped by id
+                 (push (%compile-id-clause
+                        qb (%split-fhir-values value #\,))
+                       clauses)
+                 (let* ((colon (position #\: name))
+                        (code (if colon (subseq name 0 colon) name))
+                        (modifier (when colon (subseq name (1+ colon)))))
+                   (push (%compile-simple-clause qb col rtype code
+                                                 modifier value)
+                         clauses))))
     (format nil "(~{~a~^ AND ~})" (nreverse clauses))))
 
 (defun %rbac-check-scope (plan op rtype table id)

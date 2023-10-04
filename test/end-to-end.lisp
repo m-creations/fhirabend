@@ -1041,7 +1041,8 @@
               ('tok-admin', '{test-admin}'),
               ('tok-editor', '{test-editor}'),
               ('tok-linked', '{test-linked}'),
-              ('tok-nolink', '{test-nolink}')
+              ('tok-nolink', '{test-nolink}'),
+              ('tok-consent', '{consent-reader}')
             ON CONFLICT (token) DO UPDATE SET roles = EXCLUDED.roles"))
         (let ((in-id (create-patient "Rbacscope"))
               (out-id (create-patient "Rbacother"))
@@ -1051,6 +1052,18 @@
                          (fetch-json-string "id" body))))
           (multiple-value-bind (status body)
               (post-string (format nil "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"rbacobs\"},\"subject\":{\"reference\":\"Patient/~a\"}}"
+                                   rich-id))
+            (declare (ignore body))
+            (assert (= 201 status)))
+          ;; a second Observation outside rich-id's compartment, and a Consent
+          ;; granting consent-reader access to rich-id's Observations
+          (multiple-value-bind (status body)
+              (post-string (format nil "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"rbacother-obs\"},\"subject\":{\"reference\":\"Patient/~a\"}}"
+                                   out-id))
+            (declare (ignore body))
+            (assert (= 201 status)))
+          (multiple-value-bind (status body)
+              (post-string (format nil "{\"resourceType\":\"Consent\",\"status\":\"active\",\"patient\":{\"reference\":\"Patient/~a\"},\"provision\":{\"type\":\"permit\",\"actor\":[{\"reference\":{\"identifier\":{\"system\":\"http://fhirabend.org/fhir/roles\",\"value\":\"consent-reader\"}}}],\"class\":[{\"system\":\"http://hl7.org/fhir/resource-types\",\"code\":\"Observation\"}],\"action\":[{\"coding\":[{\"code\":\"access\"}]}]}}"
                                    rich-id))
             (declare (ignore body))
             (assert (= 201 status)))
@@ -1164,6 +1177,30 @@
                    (is (= 200 status))
                    (is (search "rbacobs" body))
                    (is (not (search "\"mode\":\"include\"" body))))
+                 ;; SMART scopes compile to compartment-scoped grants
+                 (fhirabend:install-smart-token
+                  "tok-smart" "patient/Observation.rs" :patient rich-id)
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" "/fhir/Observation?_count=1000"
+                                nil (rbac-auth "tok-smart"))
+                   (is (= 200 status))
+                   (is (search "rbacobs" body))
+                   (is (not (search "rbacother-obs" body))))
+                 (is (= 403 (curl-rest "POST" "/fhir/Observation"
+                                       "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"x\"}}"
+                                       (rbac-auth "tok-smart"))))
+                 (is (= 403 (curl-rest "GET" "/fhir/Patient?_count=5"
+                                       nil (rbac-auth "tok-smart"))))
+                 ;; a stored, profile-conforming Consent carries the same authority
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" "/fhir/Observation?_count=1000"
+                                nil (rbac-auth "tok-consent"))
+                   (is (= 200 status))
+                   (is (search "rbacobs" body))
+                   (is (not (search "rbacother-obs" body))))
+                 (is (= 403 (curl-rest "POST" "/fhir/Observation"
+                                       "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"x\"}}"
+                                       (rbac-auth "tok-consent"))))
                  ;; system endpoints need the system op on type "*"
                  (is (= 403 (curl-rest "GET" "/fhir/$auto-index-status"
                                        nil (rbac-auth "tok-reader"))))

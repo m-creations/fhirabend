@@ -17,6 +17,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "search")
                (:file "rbac")
                (:file "jsonbproject")
+               (:file "importers")
                (:file "autoindex")
                (:file "export")
                (:file "terminology"))
