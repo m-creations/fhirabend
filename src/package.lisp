@@ -23,4 +23,8 @@
            #:rbac-reload
            #:install-smart-token
            #:smart-scope-grants
+           #:*tenants-dir*
+           #:*default-tenant-name*
+           #:tenant-reload
+           #:load-tenants
            #:*db-spec*))

@@ -9,23 +9,6 @@
            (if pos (setf start (1+ pos))
                (return (nreverse result)))))
 
-(defparameter *search-param-registry*
-  (let ((table (make-hash-table :test #'equal)))
-    (with-open-file (s (asdf:system-relative-pathname
-                        "fhirabend" "db/r4-search-params.txt"))
-      (loop for line = (read-line s nil)
-            while line
-            do (destructuring-bind (base code ptype paths targets)
-                   (%split-string (string-right-trim '(#\Return) line)
-                                  #\|)
-                 (setf (gethash (cons base code) table)
-                       (list (intern (string-upcase ptype) :keyword)
-                             (%split-string paths #\;)
-                             (if (zerop (length targets))
-                                 '()
-                                 (%split-string targets #\,)))))))
-    table))
-
 (defun %search-param (rtype code)
   (gethash (cons rtype code) *search-param-registry*))
 
@@ -214,7 +197,7 @@
              (write-char ch s))))
 
 (defun %folded (expr)
-  (format nil "r4.f_unaccent(~a)" expr))
+  (format nil "fhirabend.f_unaccent(~a)" expr))
 
 (defun %folded-param (qb value)
   (%folded (%qp qb value "text")))
@@ -223,7 +206,7 @@
   (format nil "jsonb_path_query_array(~a, '$.~a.** ? (@.type() == \"string\")')::text"
           col path))
 
-(defvar *text-search-config* "r4.fhir")
+(defvar *text-search-config* "fhirabend.fhir")
 
 (defun %fts-clause (qb expr value)
   (let* ((tsquery (handler-case (text-query-to-tsquery value)
@@ -243,22 +226,23 @@
 (defvar *content-column-cache* (make-hash-table :test #'equal))
 
 (defun %content-expression (rtype)
-  (let* ((table (gethash rtype *r4-types*))
+  (let* ((table (gethash rtype *resource-types*))
+         (key (cons *schema* table))
          (has-column
            (when table
              (multiple-value-bind (hit foundp)
-                 (gethash table *content-column-cache*)
+                 (gethash key *content-column-cache*)
                (if foundp
                    hit
                    ;; own connection, since compilation runs before the
                    ;; query's WITH-CONNECTION; once per table and process
-                   (setf (gethash table *content-column-cache*)
+                   (setf (gethash key *content-column-cache*)
                          (and (postmodern:with-connection *db-spec*
                                 (postmodern:query
                                  "SELECT 1 FROM information_schema.columns
-                                  WHERE table_schema='r4' AND table_name=$1
+                                  WHERE table_schema=$2 AND table_name=$1
                                     AND column_name='content_text'"
-                                 table :single))
+                                 table *schema* :single))
                               t)))))))
     (if has-column
         "r.content_text"
@@ -457,7 +441,7 @@
       (let* ((candidates
                (remove-if-not
                 (lambda (target)
-                  (and (gethash target *r4-types*)
+                  (and (gethash target *resource-types*)
                        (%search-param target chained-code)))
                 (if type-qualifier (list type-qualifier) targets)))
              (frags '()))
@@ -478,8 +462,9 @@
                                  (format nil "jsonb_path_query_array(~a, '$.~a.reference') ? ('~a/' || t.id::text)"
                                          col path target)))
                            ref-paths))))
-            (push (format nil "EXISTS (SELECT 1 FROM r4.\"~a\" t WHERE ~a AND ~a)"
-                          (gethash target *r4-types*) ref-match inner)
+            (push (format nil "EXISTS (SELECT 1 FROM ~a t WHERE ~a AND ~a)"
+                          (%qtable (gethash target *resource-types*))
+                          ref-match inner)
                   frags)))
         (format nil "(~{~a~^ OR ~})" frags)))))
 
@@ -509,7 +494,7 @@
           using (hash-value v)
         when (and (eq (first v) :reference)
                   (member rtype (third v) :test #'equal)
-                  (gethash (car k) *r4-types*))
+                  (gethash (car k) *resource-types*))
           collect (list (car k) (cdr k) (second v))))
 
 (defun %select-expr (elements)
@@ -575,10 +560,10 @@
       (dolist (path paths (remove-duplicates refs :test #'equal))
         (dolist (row (%dynamic-query
                       (format nil "SELECT DISTINCT v #>> '{}' ~
-                                   FROM r4.\"~a\" r, LATERAL ~
+                                   FROM ~a r, LATERAL ~
                                    jsonb_path_query(r.j, '$.~a.reference'::jsonpath) v ~
                                    WHERE r.id = ANY($1::uuid[])"
-                              table path)
+                              (%qtable table) path)
                       (list (coerce ids 'vector))))
           (push (first row) refs))))))
 
@@ -597,10 +582,11 @@
                          ;; scope params
                          (format nil select-sql (1+ (%qb-count qb)))))
              (rows (%dynamic-query
-                    (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
+                    (format nil "SELECT ~a, id::text FROM ~a r ~
                                  WHERE r.id = ANY(~a)~@[ AND ~a~] ~
                                  LIMIT ~d"
-                            select (gethash rtype *r4-types*)
+                            select
+                            (%qtable (gethash rtype *resource-types*))
                             ids-ph scope *include-cap*)
                     (append (nreverse (%qb-params qb))
                             (unless mask select-params)))))
@@ -638,14 +624,14 @@
                               (second spec)))
                      specs))))
           (dolist (spec specs)
-            (dolist (ref (%collect-references (gethash rtype *r4-types*)
+            (dolist (ref (%collect-references (gethash rtype *resource-types*)
                                               match-ids (second spec)))
               (let ((slash (position #\/ ref)))
                 (when (and slash
                            (= slash (position #\/ ref :from-end t)))
                   (let ((rt (subseq ref 0 slash))
                         (id (subseq ref (1+ slash))))
-                    (when (and (gethash rt *r4-types*)
+                    (when (and (gethash rt *resource-types*)
                                (%uuid-string-p id)
                                (or (null target) (equal target rt)))
                       (pushnew (cons rt id) wanted :test #'equal))))))))))
@@ -672,7 +658,7 @@
                                            not match ~a" target rtype))
                         (let ((entry (%search-param source param)))
                           (unless (and entry (eq (first entry) :reference)
-                                       (gethash source *r4-types*))
+                                       (gethash source *resource-types*))
                             (fhir-error 400 "~a is not a reference ~
                                              parameter of ~a" param source))
                           (list (list source param (second entry))))))))
@@ -709,10 +695,12 @@
                                        (format nil select-sql
                                                (1+ (%qb-count qb))))))
                       (dolist (row (%dynamic-query
-                                    (format nil "SELECT ~a, id::text FROM r4.\"~a\" r ~
+                                    (format nil "SELECT ~a, id::text FROM ~a r ~
                                                  WHERE ~a~@[ AND ~a~] LIMIT ~d"
                                             select
-                                            (gethash src *r4-types*)
+                                            (%qtable
+                                             (gethash src
+                                                      *resource-types*))
                                             match-frag scope
                                             *include-cap*)
                                     (append (nreverse (%qb-params qb))
@@ -727,7 +715,7 @@
     rows))
 
 (defun %rest-search (rtype query-string)
-  (let ((table (gethash rtype *r4-types*))
+  (let ((table (gethash rtype *resource-types*))
         (plan (%rbac-plan rtype)))
     (unless table
       (fhir-error 404 "unknown resource type ~a" rtype))
@@ -878,16 +866,16 @@
             (let* ((matches
                      (unless (zerop limit)
                        (%dynamic-query
-                        (format nil "SELECT ~a, id::text~@[, ~a~] FROM r4.\"~a\" r ~a ~a LIMIT ~d"
+                        (format nil "SELECT ~a, id::text~@[, ~a~] FROM ~a r ~a ~a LIMIT ~d"
                                 (format nil select-sql
                                         (1+ (length where-params)))
                                 score-expr
-                                table where order limit)
+                                (%qtable table) where order limit)
                         (append where-params select-params))))
                    (total (unless (equal total-mode "none")
                             (caar (%dynamic-query
-                                   (format nil "SELECT count(*) FROM r4.\"~a\" r ~a"
-                                           table where)
+                                   (format nil "SELECT count(*) FROM ~a r ~a"
+                                           (%qtable table) where)
                                    where-params))))
                    (match-ids (mapcar #'second matches))
                    (match-rows (mapcar (lambda (row)
@@ -962,7 +950,7 @@
 ;;; state, one entry per resource, newest received first.
 
 (defun %rest-history (rtype id query-string)
-  (let ((table (gethash rtype *r4-types*))
+  (let ((table (gethash rtype *resource-types*))
         (plan (%rbac-plan rtype)))
     (unless table
       (fhir-error 404 "unknown resource type ~a" rtype))
@@ -993,16 +981,16 @@
         (postmodern:with-connection *db-spec*
           (let ((rows (%dynamic-query
                        (format nil "SELECT ~a, id::text, version ~
-                                    FROM r4.\"~a\" r ~a ~
+                                    FROM ~a r ~a ~
                                     ORDER BY received DESC, id LIMIT ~d"
                                (if (%plan-masked-p plan)
                                    "binary_jsonb_out(r.j)"
                                    "j::text")
-                               table where page-size)
+                               (%qtable table) where page-size)
                        params))
                 (total (caar (%dynamic-query
-                              (format nil "SELECT count(*) FROM r4.\"~a\" r ~a"
-                                      table where)
+                              (format nil "SELECT count(*) FROM ~a r ~a"
+                                      (%qtable table) where)
                               params))))
             (when (and id (zerop total))
               (fhir-error 404 "~a/~a not found" rtype id))

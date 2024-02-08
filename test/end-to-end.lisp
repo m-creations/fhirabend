@@ -183,7 +183,7 @@
         (multiple-value-bind (status body)
             (post-string "{\"resourceType\":\"NotAThing\",\"x\":1}")
           (is (= 400 status))
-          (is (search "unknown FHIR R4 resource type" body)))
+          (is (search "unknown FHIR resource type" body)))
         ;; GET -> 405
         (let ((out (with-output-to-string (s)
                      (uiop:run-program
@@ -1031,7 +1031,7 @@
                  {\"type\":\"Patient\",\"ops\":[\"read\"]}]'),
               ('test-nolink',
                '[{\"type\":\"Observation\",\"ops\":[\"read\",\"search\"]}]')
-            ON CONFLICT (name) DO UPDATE SET grants = EXCLUDED.grants")
+            ON CONFLICT (tenant, name) DO UPDATE SET grants = EXCLUDED.grants")
           (postmodern:query
            "INSERT INTO auth.token (token, roles) VALUES
               ('tok-reader', '{test-reader}'),
@@ -1043,7 +1043,7 @@
               ('tok-linked', '{test-linked}'),
               ('tok-nolink', '{test-nolink}'),
               ('tok-consent', '{consent-reader}')
-            ON CONFLICT (token) DO UPDATE SET roles = EXCLUDED.roles"))
+            ON CONFLICT (tenant, token) DO UPDATE SET roles = EXCLUDED.roles"))
         (let ((in-id (create-patient "Rbacscope"))
               (out-id (create-patient "Rbacother"))
               (rich-id (multiple-value-bind (status body)
@@ -1209,3 +1209,127 @@
             (setf fhirabend:*rbac* nil
                   fhirabend:*scope-miss-status* 404
                   fhirabend:*write-denial-mode* :collect))))))
+
+(defparameter *tenancy-port* 18890)
+(defvar *tenancy-server* nil)
+
+(defun %fhir-cache (name)
+  (probe-file (merge-pathnames
+               (format nil ".fhir/packages/~a/" name)
+               (user-homedir-pathname))))
+
+(deftest test-end-to-end-tenancy ()
+  (cond
+    ((not (db-available-p))
+     (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable"))
+    ((not (%fhir-cache "hl7.fhir.r5.core#5.0.0"))
+     (warn "tenancy test SKIPPED — no hl7.fhir.r5.core#5.0.0 in ~~/.fhir/packages"))
+    (t
+     (let* ((dir (merge-pathnames "fhirabend-test-tenants/"
+                                  (uiop:temporary-directory)))
+            (labortest (merge-pathnames "labortest/" dir))
+            (ig (merge-pathnames "mini-ig/" labortest))
+            (old-tenants-dir fhirabend:*tenants-dir*))
+       (ensure-directories-exist (merge-pathnames "r4/" dir))
+       (ensure-directories-exist ig)
+       (flet ((ln (target link)
+                (uiop:run-program (list "ln" "-sfn" (namestring target)
+                                        (namestring link))))
+              (put (file content)
+                (with-open-file (s (merge-pathnames file ig)
+                                   :direction :output
+                                   :if-exists :supersede)
+                  (write-string content s))))
+         (ln (%fhir-cache "hl7.fhir.r4.core#4.0.1")
+             (merge-pathnames "r4/fhir-4.0.1" dir))
+         (ln (%fhir-cache "hl7.fhir.r5.core#5.0.0")
+             (merge-pathnames "fhir-5.0.0" labortest))
+         (put "package.json"
+              "{\"name\":\"test.mini.ig\",\"version\":\"0.1.0\",\"fhirVersions\":[\"5.0.0\"]}")
+         (put "ObservationDefinition-mini.json"
+              "{\"resourceType\":\"ObservationDefinition\",\"id\":\"mini\",\"url\":\"http://example.org/OD/mini\",\"status\":\"active\",\"title\":\"Miniprofil\",\"code\":{\"text\":\"Mini\"}}")
+         (put "SearchParameter-od-mini.json"
+              "{\"resourceType\":\"SearchParameter\",\"id\":\"od-mini\",\"url\":\"http://example.org/SearchParameter/od-mini\",\"status\":\"active\",\"code\":\"minicode\",\"base\":[\"ObservationDefinition\"],\"type\":\"string\",\"expression\":\"ObservationDefinition.title\"}"))
+       (unwind-protect
+            (progn
+              (setf fhirabend:*tenants-dir* dir)
+              (if *tenancy-server*
+                  ;; same-image re-run: routes exist, re-wire structs
+                  (fhirabend::%wire-tenants *tenancy-port*)
+                  (progn
+                    (setf *tenancy-server*
+                          (fhirabend:start :port *tenancy-port*))
+                    (sleep 0.2)))
+              (let ((*test-port* *tenancy-port*))
+                ;; per-tenant capability statements
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/labortest/metadata")
+                  (is (= 200 status))
+                  (is (search "\"fhirVersion\":\"5.0.0\"" body))
+                  (is (search "test.mini.ig#0.1.0" body)))
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/fhir/metadata")
+                  (is (= 200 status))
+                  (is (search "\"fhirVersion\":\"4.0.1\"" body)))
+                ;; IG content was loaded at provisioning and the IG's
+                ;; SearchParameter compiled into the tenant registry
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/labortest/ObservationDefinition?minicode=Miniprofil")
+                  (is (= 200 status))
+                  (is (search "\"total\":1" body))
+                  (is (search "Miniprofil" body)))
+                ;; ... and only into that tenant's registry
+                (is (= 400 (curl-rest "GET" "/fhir/ObservationDefinition?minicode=x")))
+                ;; an R5-only resource type exists on the R5 endpoint
+                (is (= 201 (curl-rest "POST" "/labortest/Ingredient"
+                                      "{\"resourceType\":\"Ingredient\",\"status\":\"active\"}")))
+                (is (= 404 (curl-rest "GET" "/fhir/Ingredient")))
+                ;; row isolation: a labortest Patient is invisible on r4
+                (multiple-value-bind (status body)
+                    (curl-rest "POST" "/labortest/Patient"
+                               "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Tenantprobe\"}]}")
+                  (is (= 201 status))
+                  (let ((id (fetch-json-string "id" body)))
+                    (is (= 200 (curl-rest
+                                "GET" (format nil "/labortest/Patient/~a"
+                                              id))))
+                    (is (= 404 (curl-rest
+                                "GET" (format nil "/fhir/Patient/~a"
+                                              id))))))
+                ;; tenant-scoped auth: a token registered for one
+                ;; tenant is unknown on the other's endpoint
+                (postmodern:with-connection fhirabend:*db-spec*
+                  (postmodern:query
+                   "INSERT INTO auth.role (tenant, name, grants) VALUES
+                      ('r4', 'tenancy-role',
+                       '[{\"type\":\"*\",\"ops\":[\"read\",\"search\"]}]'),
+                      ('labortest', 'tenancy-role',
+                       '[{\"type\":\"*\",\"ops\":[\"read\",\"search\"]}]')
+                    ON CONFLICT (tenant, name) DO UPDATE
+                      SET grants = EXCLUDED.grants")
+                  (postmodern:query
+                   "INSERT INTO auth.token (tenant, token, roles) VALUES
+                      ('r4', 'tok-r4-only', '{tenancy-role}'),
+                      ('labortest', 'tok-labortest', '{tenancy-role}')
+                    ON CONFLICT (tenant, token) DO UPDATE
+                      SET roles = EXCLUDED.roles"))
+                (setf fhirabend:*rbac* t)
+                (fhirabend:rbac-reload)
+                (unwind-protect
+                     (progn
+                       (is (= 401 (curl-rest "GET" "/labortest/Patient" nil
+                                             '("Authorization: Bearer tok-r4-only"))))
+                       (is (= 200 (curl-rest "GET" "/labortest/Patient" nil
+                                             '("Authorization: Bearer tok-labortest"))))
+                       (is (= 200 (curl-rest "GET" "/fhir/Patient" nil
+                                             '("Authorization: Bearer tok-r4-only"))))
+                       (is (= 401 (curl-rest "GET" "/fhir/Patient" nil
+                                             '("Authorization: Bearer tok-labortest")))))
+                  (setf fhirabend:*rbac* nil))))
+         ;; cleanup: restore the config dir, drop the tenant
+         (setf fhirabend:*tenants-dir* old-tenants-dir)
+         (postmodern:with-connection fhirabend:*db-spec*
+           (postmodern:query "DROP SCHEMA IF EXISTS labortest CASCADE")
+           (postmodern:query "DELETE FROM auth.role WHERE name = 'tenancy-role'")
+           (postmodern:query "DELETE FROM auth.token WHERE token IN ('tok-r4-only', 'tok-labortest')"))
+         (remhash "labortest" fhirabend::*tenants*))))))

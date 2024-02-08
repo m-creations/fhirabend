@@ -4,6 +4,10 @@
 
 (defvar *term-index* nil)
 
+(defun %current-term-index ()
+  (let ((tenant (%effective-tenant)))
+    (if tenant (tenant-term-index tenant) *term-index*)))
+
 (defstruct (term-index (:constructor %make-term-index))
   (uris nil :type simple-vector :read-only t)       ; system-id -> uri
   (uri-names nil :type simple-vector :read-only t)  ; system-id -> name
@@ -36,9 +40,11 @@
 
 (defun %ensure-uri (uri name)
   (caar (%dynamic-query
-         "INSERT INTO term.uri (uri, name) VALUES ($1, $2)
-          ON CONFLICT (uri) DO UPDATE SET name = EXCLUDED.name
-          RETURNING id"
+         (format nil "INSERT INTO ~a.term_uri (uri, name) ~
+                      VALUES ($1, $2) ~
+                      ON CONFLICT (uri) DO UPDATE ~
+                        SET name = EXCLUDED.name ~
+                      RETURNING id" *schema*)
          (list uri (or name :null)))))
 
 (defun compile-terminology ()
@@ -49,7 +55,10 @@
   (postmodern:with-connection *db-spec*
     ;; received ASC: of duplicate CodeSystem urls the latest row wins
     (dolist (row (%dynamic-query
-                  "SELECT j::text FROM r4.codesystem r ORDER BY received"
+                  (format nil "SELECT j::text FROM ~a r ~
+                               ORDER BY received"
+                          (%qtable (gethash "CodeSystem"
+                                            *resource-types*)))
                   '()))
       (let* ((doc (jaysimd:parse-document (first row)))
              (root (jaysimd:document-root doc))
@@ -61,25 +70,28 @@
                    (eq :array (jaysimd:json-type concepts)))
           (let ((system-id (%ensure-uri url name)))
             (%dynamic-query
-             "DELETE FROM term.concept WHERE system_id = $1"
+             (format nil "DELETE FROM ~a.term_concept ~
+                          WHERE system_id = $1" *schema*)
              (list system-id))
             (%walk-cs-concepts
              concepts nil
              (lambda (code display parent)
                (%dynamic-query
-                "INSERT INTO term.concept
-                   (system_id, code, display, parent_code)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (system_id, code) DO UPDATE
-                   SET display = EXCLUDED.display,
-                       parent_code = EXCLUDED.parent_code"
+                (format nil "INSERT INTO ~a.term_concept ~
+                               (system_id, code, display, parent_code) ~
+                             VALUES ($1, $2, $3, $4) ~
+                             ON CONFLICT (system_id, code) DO UPDATE ~
+                               SET display = EXCLUDED.display, ~
+                                   parent_code = EXCLUDED.parent_code"
+                        *schema*)
                 (list system-id code (or display :null)
                       (or parent :null)))))))))
     (%compile-terminology)))
 
 (defun %compile-terminology ()
   (let* ((uri-rows (%dynamic-query
-                    "SELECT id, uri, COALESCE(name,'') FROM term.uri"
+                    (format nil "SELECT id, uri, COALESCE(name,'') ~
+                                 FROM ~a.term_uri" *schema*)
                     '()))
          (max-id (reduce #'max uri-rows :key #'first
                                         :initial-value 0))
@@ -91,9 +103,11 @@
                    (aref uri-names id) name
                    (gethash uri uri-ids) id))
     (let* ((rows (%dynamic-query
-                  "SELECT system_id, code, COALESCE(display,''),
-                          COALESCE(parent_code,'')
-                   FROM term.concept ORDER BY system_id, code"
+                  (format nil "SELECT system_id, code, ~
+                                      COALESCE(display,''), ~
+                                      COALESCE(parent_code,'') ~
+                               FROM ~a.term_concept ~
+                               ORDER BY system_id, code" *schema*)
                   '()))
            (n (length rows))
            (keys (mapcar (lambda (row)
@@ -145,13 +159,16 @@
                                    (setf (aref exits s) counter))))))))
           (dolist (root roots)
             (visit root))))
-      (setf *term-index*
-            (%make-term-index :uris uris :uri-names uri-names
-                              :uri-ids uri-ids :phash phash
-                              :systems systems :codes codes
-                              :displays displays
-                              :entries entries :exits exits
-                              :count n))
+      (let ((index (%make-term-index :uris uris :uri-names uri-names
+                                     :uri-ids uri-ids :phash phash
+                                     :systems systems :codes codes
+                                     :displays displays
+                                     :entries entries :exits exits
+                                     :count n))
+            (tenant (%effective-tenant)))
+        (if tenant
+            (setf (tenant-term-index tenant) index)
+            (setf *term-index* index)))
       n)))
 
 (defun %term-slot (index system-uri code)
@@ -175,7 +192,7 @@
       (fhir-error 400 "missing parameter ~a" name)))
 
 (defun %require-index ()
-  (or *term-index*
+  (or (%current-term-index)
       (fhir-error 404 "no terminology loaded")))
 
 (defun %parameters-json (&rest pairs)
@@ -245,8 +262,10 @@
 (defun %valueset-compose (url)
   (let ((row (postmodern:with-connection *db-spec*
                (%dynamic-query
-                "SELECT j::text FROM r4.valueset r
-                 WHERE r.j->>'url' = $1 LIMIT 1"
+                (format nil "SELECT j::text FROM ~a r ~
+                             WHERE r.j->>'url' = $1 LIMIT 1"
+                        (%qtable (gethash "ValueSet"
+                                          *resource-types*)))
                 (list url)))))
     (unless row
       (fhir-error 404 "unknown ValueSet ~a" url))

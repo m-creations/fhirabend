@@ -63,7 +63,7 @@
                  (fhir-error 400 "patient-context scope ~a without ~
                                   a launch patient" scope))
                 ((equal rtype "*")
-                 (loop for rt being the hash-keys of *r4-types*
+                 (loop for rt being the hash-keys of *resource-types*
                        do (let ((c (%compartment-criteria rt patient)))
                             (when c (add rt ops query c)))))
                 (t
@@ -86,19 +86,28 @@
       (paths "write" (%grant-write g)))
     (write-string "}" s)))
 
-(defun install-smart-token (token scopes &key patient)
-  (let ((role (format nil "smart:~a" token))
-        (grants (smart-scope-grants scopes :patient patient)))
+(defun install-smart-token (token scopes &key patient
+                                              (tenant *default-tenant-name*))
+  (let* ((struct (or (gethash tenant *tenants*)
+                     (error "unknown tenant ~a" tenant)))
+         (role (format nil "smart:~a" token))
+         (grants (with-tenant (struct)
+                   (smart-scope-grants scopes :patient patient))))
     (postmodern:with-connection *db-spec*
       (postmodern:query
-       "INSERT INTO auth.role (name, grants) VALUES ($1, $2::jsonb)
-        ON CONFLICT (name) DO UPDATE SET grants = EXCLUDED.grants"
+       "INSERT INTO auth.role (tenant, name, grants)
+        VALUES ($3, $1, $2::jsonb)
+        ON CONFLICT (tenant, name) DO UPDATE
+          SET grants = EXCLUDED.grants"
        role
-       (format nil "[~{~a~^,~}]" (mapcar #'%grant-json grants)))
+       (format nil "[~{~a~^,~}]" (mapcar #'%grant-json grants))
+       tenant)
       (postmodern:query
-       "INSERT INTO auth.token (token, roles) VALUES ($1, ARRAY[$2])
-        ON CONFLICT (token) DO UPDATE SET roles = EXCLUDED.roles"
-       token role))
+       "INSERT INTO auth.token (tenant, token, roles)
+        VALUES ($3, $1, ARRAY[$2])
+        ON CONFLICT (tenant, token) DO UPDATE
+          SET roles = EXCLUDED.roles"
+       token role tenant))
     (rbac-reload)
     role))
 
@@ -120,7 +129,7 @@
                      (push (str ident "value") roles))))
         (loop for class across (or (gethash "class" provision) #())
               do (let ((code (str class "code")))
-                   (when (and code (gethash code *r4-types*))
+                   (when (and code (gethash code *resource-types*))
                      (push code types))))
         (loop for action across (or (gethash "action" provision) #())
               do (loop for coding across (or (gethash "coding" action)
@@ -152,8 +161,10 @@
   (let ((by-role (make-hash-table :test #'equal)))
     (dolist (row (ignore-errors
                   (postmodern:query
-                   "SELECT j::text FROM r4.consent
-                    WHERE j->>'status' = 'active'")))
+                   (format nil "SELECT j::text FROM ~a ~
+                                WHERE j->>'status' = 'active'"
+                           (%qtable (gethash "Consent"
+                                             *resource-types*))))))
       (let* ((consent (jaysimd:parse (first row)))
              (patient-ref (let ((p (gethash "patient" consent)))
                             (and (hash-table-p p)

@@ -4,19 +4,6 @@
 
 (defvar *export-spool-dir* nil)
 
-(defparameter *patient-compartment*
-  (let ((table (make-hash-table :test #'equal)))
-    (with-open-file (s (asdf:system-relative-pathname
-                        "fhirabend" "db/r4-patient-compartment.txt"))
-      (loop for line = (read-line s nil)
-            while line
-            do (destructuring-bind (rtype params)
-                   (%split-string (string-right-trim '(#\Return) line)
-                                  #\|)
-                 (setf (gethash rtype table)
-                       (%split-string params #\;)))))
-    table))
-
 (defvar *export-jobs* (make-hash-table :test #'equal))
 (defvar *export-jobs-lock* (sb-thread:make-mutex :name "export-jobs"))
 
@@ -71,7 +58,7 @@
                  (member rtype type-filter :test #'equal))))
       (ecase kind
         (:system
-         (loop for rtype being the hash-keys of *r4-types*
+         (loop for rtype being the hash-keys of *resource-types*
                when (want rtype)
                  do (push (cons rtype nil) types)))
         (:patient
@@ -80,7 +67,7 @@
          (loop for rtype being the hash-keys of *patient-compartment*
                do (when (and (want rtype)
                              (not (equal rtype "Patient"))
-                             (gethash rtype *r4-types*))
+                             (gethash rtype *resource-types*))
                     (let ((where (%compartment-where rtype)))
                       (when where
                         (push (cons rtype where) types))))))))
@@ -105,8 +92,9 @@
                                (when where (list where))))
                      ;; CSV mode with unreachable quote and delimiter bytes emits the rows
                      ;; verbatim; text format would double every backslash
-                     (sql (format nil "COPY (SELECT j::text FROM r4.\"~a\" ~@[WHERE ~{~a~^ AND ~}~]) TO STDOUT WITH (FORMAT csv, QUOTE E'\\x01', DELIMITER E'\\x02')"
-                                  (gethash rtype *r4-types*)
+                     (sql (format nil "COPY (SELECT j::text FROM ~a ~@[WHERE ~{~a~^ AND ~}~]) TO STDOUT WITH (FORMAT csv, QUOTE E'\\x01', DELIMITER E'\\x02')"
+                                  (%qtable (gethash rtype
+                                                    *resource-types*))
                                   conditions))
                      (file (merge-pathnames
                             (format nil "~a.ndjson" rtype) dir))
@@ -139,7 +127,7 @@
         (cond
           ((equal name "_type")
            (dolist (rtype (%split-string value #\,))
-             (unless (gethash rtype *r4-types*)
+             (unless (gethash rtype *resource-types*)
                (fhir-error 400 "unknown resource type in _type: ~a"
                            rtype))
              (push rtype type-filter)))
@@ -163,7 +151,13 @@
                     :types-total (length types)
                     :outputs '())))
       (sb-thread:make-thread
-       (lambda () (%export-run-job job-id types since))
+       ;; the job outlives the request: capture its tenant
+       (let ((tenant *tenant*))
+         (lambda ()
+           (if tenant
+               (with-tenant (tenant)
+                 (%export-run-job job-id types since))
+               (%export-run-job job-id types since))))
        :name (format nil "fhirabend-export-~a" job-id))
       (list :status 202 :reason "Accepted"
             :headers (list (cons "Content-Location"

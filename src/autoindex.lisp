@@ -7,12 +7,17 @@
 (defvar *auto-index-min-rows* 1000)
 
 (defstruct (index-candidate (:constructor %make-index-candidate))
-  (name nil :type string :read-only t)   ; index + counter key
+  (name nil :type string :read-only t)   ; index name (unique per schema)
+  (schema nil :type string :read-only t) ; tenant schema
   (table nil :type string :read-only t)
   (ddl nil :type string :read-only t)    ; CREATE INDEX CONCURRENTLY …
   ;; core expression as PostgreSQL renders it in pg_get_indexdef, used
   ;; to detect an equivalent index under a different name
   (signature nil :type (or null string) :read-only t))
+
+(defun %candidate-key (candidate)
+  (format nil "~a.~a" (index-candidate-schema candidate)
+          (index-candidate-name candidate)))
 
 (defvar *auto-analyze* t)
 (defvar *auto-analyze-rows* 1000)
@@ -28,15 +33,16 @@
   (string-downcase (remove-if-not #'alphanumericp element)))
 
 (defun %index-candidate (rtype ptype path)
-  (let ((table (gethash rtype *r4-types*)))
+  (let ((table (gethash rtype *resource-types*)))
     (when (and table (%single-segment-p path))
       (flet ((cand (suffix ddl-body signature)
                (let ((name (format nil "~a_~a_~a" table (%ident path)
                                    suffix)))
                  (%make-index-candidate
-                  :name name :table table :signature signature
-                  :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON r4.\"~a\" ~a"
-                               name table ddl-body)))))
+                  :name name :schema *schema* :table table
+                  :signature signature
+                  :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" ~a"
+                               name *schema* table ddl-body)))))
         (ecase ptype
           (:token
            (cand "gin"
@@ -54,7 +60,7 @@
            ;; no signature: the name check suffices. The f_unaccent wrapper
            ;; must match the compiler's predicate.
            (cand "trgm"
-                 (format nil "USING gin ((r4.f_unaccent(jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text)) gin_trgm_ops)"
+                 (format nil "USING gin ((fhirabend.f_unaccent(jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text)) gin_trgm_ops)"
                          path)
                  nil))
           (:number
@@ -63,12 +69,13 @@
                  (format nil "(j->>'~a'::text)" path))))))))
 
 (defun %content-candidate (rtype)
-  (let ((table (gethash rtype *r4-types*)))
+  (let ((table (gethash rtype *resource-types*)))
     (when table
       (%make-index-candidate
-       :name (format nil "~a_content_tsv" table) :table table
-       :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a_content_tsv ON r4.\"~a\" USING gin (to_tsvector('~a', ~a))"
-                    table table *text-search-config*
+       :name (format nil "~a_content_tsv" table) :schema *schema*
+       :table table
+       :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a_content_tsv ON ~a.\"~a\" USING gin (to_tsvector('~a', ~a))"
+                    table *schema* table *text-search-config*
                     (if (equal "r.content_text" (%content-expression rtype))
                         "content_text"
                         "jsonb_path_query_array(j, '$.** ? (@.type() == \"string\")')::text"))))))
@@ -84,7 +91,7 @@
       (let ((conn (%maintenance-connection)))
         (unwind-protect
              (cl-postgres:exec-query
-              conn (format nil "ANALYZE r4.\"~a\"" table))
+              conn (format nil "ANALYZE ~a" table))
           (cl-postgres:close-database conn)))
     (error (c)
       (format t "~&[autoanalyze] failed ~a: ~a~%" table c)))
@@ -107,13 +114,13 @@
                                :name (format nil "autoanalyze-~a" table))))))
 
 (defun %fts-path-candidate (rtype path)
-  (let ((table (gethash rtype *r4-types*)))
+  (let ((table (gethash rtype *resource-types*)))
     (when table
       (let ((name (format nil "~a_~a_tsv" table (%ident path))))
         (%make-index-candidate
-         :name name :table table
-         :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON r4.\"~a\" USING gin (to_tsvector('~a', jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text))"
-                      name table *text-search-config* path))))))
+         :name name :schema *schema* :table table
+         :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" USING gin (to_tsvector('~a', jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text))"
+                      name *schema* table *text-search-config* path))))))
 
 (defun %build-index (candidate)
   (handler-case
@@ -123,10 +130,11 @@
                (cl-postgres:exec-query conn (index-candidate-ddl candidate))
                ;; ANALYZE, so that the planner has statistics for the new index
                (cl-postgres:exec-query
-                conn (format nil "ANALYZE r4.\"~a\""
+                conn (format nil "ANALYZE ~a.\"~a\""
+                             (index-candidate-schema candidate)
                              (index-candidate-table candidate)))
                (sb-thread:with-mutex (*index-lock*)
-                 (pushnew (index-candidate-name candidate) *index-created*
+                 (pushnew (%candidate-key candidate) *index-created*
                           :test #'equal))
                (format t "~&[autoindex] created ~a~%"
                        (index-candidate-name candidate)))
@@ -135,19 +143,20 @@
       (format t "~&[autoindex] failed ~a: ~a~%"
               (index-candidate-name candidate) c)
       (sb-thread:with-mutex (*index-lock*)
-        (remhash (index-candidate-name candidate) *index-inflight*)))))
+        (remhash (%candidate-key candidate) *index-inflight*)))))
 
-(defun %table-rows (table)
+(defun %table-rows (candidate)
   (let ((n (postmodern:with-connection *db-spec*
              (postmodern:query
               "SELECT reltuples::bigint FROM pg_class
-               WHERE oid = ('r4.\"' || $1 || '\"')::regclass"
-              table :single))))
+               WHERE oid = ($1 || '.\"' || $2 || '\"')::regclass"
+              (index-candidate-schema candidate)
+              (index-candidate-table candidate) :single))))
     (max 0 (or n 0))))
 
 (defun %note-index-candidate (candidate)
   (when (and *auto-index* candidate)
-    (let ((name (index-candidate-name candidate))
+    (let ((name (%candidate-key candidate))
           (fire nil))
       (sb-thread:with-mutex (*index-lock*)
         (let ((n (1+ (gethash name *index-usage* 0))))
@@ -160,7 +169,7 @@
         (sb-thread:make-thread
          (lambda ()
            (handler-case
-               (if (and (>= (%table-rows (index-candidate-table candidate))
+               (if (and (>= (%table-rows candidate)
                             *auto-index-min-rows*)
                         (not (%equivalent-index-exists-p candidate)))
                    (%build-index candidate)
@@ -173,35 +182,38 @@
                  (remhash name *index-inflight*)))))
          :name (format nil "autoindex-~a" name))))))
 
-(defun %index-exists-p (name)
+(defun %index-exists-p (schema name)
   (postmodern:with-connection *db-spec*
     (postmodern:query
-     "SELECT 1 FROM pg_indexes WHERE schemaname='r4' AND indexname=$1"
-     name :single)))
+     "SELECT 1 FROM pg_indexes WHERE schemaname=$2 AND indexname=$1"
+     name schema :single)))
 
 (defun %equivalent-index-exists-p (candidate)
-  (or (%index-exists-p (index-candidate-name candidate))
+  (or (%index-exists-p (index-candidate-schema candidate)
+                       (index-candidate-name candidate))
       (let ((sig (index-candidate-signature candidate)))
         (and sig
              (postmodern:with-connection *db-spec*
                (postmodern:query
                 "SELECT 1 FROM pg_indexes
-                 WHERE schemaname='r4' AND tablename=$1
+                 WHERE schemaname=$3 AND tablename=$1
                    AND replace(indexdef, ' ', '') LIKE '%' || $2 || '%'
                  LIMIT 1"
                 (index-candidate-table candidate)
                 (remove #\Space sig)
+                (index-candidate-schema candidate)
                 :single))))))
 
 (defun promote-content-column (rtype)
-  (let ((table (or (gethash rtype *r4-types*)
+  (let ((table (or (gethash rtype *resource-types*)
                    (error "unknown resource type ~a" rtype))))
     (let ((conn (%maintenance-connection)))
       (unwind-protect
            (cl-postgres:exec-query
-            conn (format nil "SELECT r4.promote_content_column('~a')" table))
+            conn (format nil "SELECT fhirabend.promote_content_column('~a', '~a')"
+                         *schema* table))
         (cl-postgres:close-database conn)))
-    (remhash table *content-column-cache*)
+    (remhash (cons *schema* table) *content-column-cache*)
     (format t "~&[content] promoted ~a to content_text~%" table)
     table))
 

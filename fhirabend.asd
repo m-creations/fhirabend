@@ -12,6 +12,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :pathname "src"
   :serial t
   :components ((:file "package")
+               ;; first: defines the per-tenant dynamic variables
+               (:file "tenancy")
                (:file "fhirabend")
                (:file "textquery")
                (:file "search")

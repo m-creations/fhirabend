@@ -21,9 +21,9 @@
     ("system" . :system)))
 
 (defvar *rbac-lock* (sb-thread:make-mutex :name "fhirabend-rbac"))
-(defvar *rbac-roles* (make-hash-table :test #'equal))  ; name -> grants
-(defvar *rbac-tokens* (make-hash-table :test #'equal)) ; token -> sorted roles
-(defvar *rbac-plans* (make-hash-table :test #'equal))  ; (fingerprint rtype) -> plan
+
+;;; Roles, tokens and compiled plans live in the TENANT struct: a
+;;; plan compiled for one tenant must never serve another.
 
 (defun %parse-grant (g)
   (flet ((paths (key)
@@ -39,31 +39,40 @@
                  (paths "read")
                  (paths "write"))))
 
-(defun rbac-reload ()
+(defun %rbac-reload-tenant (tenant)
   (postmodern:with-connection *db-spec*
     (let ((roles (postmodern:query
-                  "SELECT name, grants::text FROM auth.role"))
+                  "SELECT name, grants::text FROM auth.role
+                   WHERE tenant = $1" (tenant-name tenant)))
           (tokens (postmodern:query
-                   "SELECT token, roles FROM auth.token"))
+                   "SELECT token, roles FROM auth.token
+                    WHERE tenant = $1" (tenant-name tenant)))
           ;; grants carried by stored Consent resources merge in by role name
-          (consent (%consent-grants)))
+          (consent (%consent-grants))
+          (role-table (tenant-rbac-roles tenant))
+          (token-table (tenant-rbac-tokens tenant)))
       (sb-thread:with-mutex (*rbac-lock*)
-        (clrhash *rbac-roles*)
-        (clrhash *rbac-tokens*)
-        (clrhash *rbac-plans*)
+        (clrhash role-table)
+        (clrhash token-table)
+        (clrhash (tenant-rbac-plans tenant))
         (loop for (name grants) in roles
-              do (setf (gethash name *rbac-roles*)
+              do (setf (gethash name role-table)
                        (map 'list #'%parse-grant
                             (jaysimd:parse grants))))
         (loop for role being the hash-keys of consent
                 using (hash-value grants)
-              do (setf (gethash role *rbac-roles*)
-                       (append (gethash role *rbac-roles*) grants)))
+              do (setf (gethash role role-table)
+                       (append (gethash role role-table) grants)))
         (loop for (token role-names) in tokens
-              do (setf (gethash token *rbac-tokens*)
+              do (setf (gethash token token-table)
                        (sort (coerce role-names 'list) #'string<)))
-        (values (hash-table-count *rbac-roles*)
-                (hash-table-count *rbac-tokens*))))))
+        (values (hash-table-count role-table)
+                (hash-table-count token-table))))))
+
+(defun rbac-reload ()
+  (loop for tenant being the hash-values of *tenants*
+        do (with-tenant (tenant) (%rbac-reload-tenant tenant)))
+  (hash-table-count *tenants*))
 
 (defun %trie-insert (node segments)
   (destructuring-bind (seg . rest) segments
@@ -108,7 +117,8 @@
                               (lambda (g)
                                 (or (equal (%grant-type g) "*")
                                     (equal (%grant-type g) rtype)))
-                              (gethash role *rbac-roles*))))
+                              (gethash role (tenant-rbac-roles
+                                             *tenant*)))))
         (ops (make-hash-table)))
     (loop for (nil . op) in *rbac-ops*
           do (let ((matching (remove-if-not
@@ -132,14 +142,16 @@
 
 (defun %rbac-plan (rtype)
   (when *rbac*
-    (let ((roles (and *request-token*
-                      (gethash *request-token* *rbac-tokens*))))
+    (let ((roles (and *request-token* *tenant*
+                      (gethash *request-token*
+                               (tenant-rbac-tokens *tenant*)))))
       (unless roles
         (fhir-error 401 "authentication required"))
-      (let ((key (list (format nil "~{~a~^,~}" roles) rtype)))
+      (let ((key (list (format nil "~{~a~^,~}" roles) rtype))
+            (plans (tenant-rbac-plans *tenant*)))
         (sb-thread:with-mutex (*rbac-lock*)
-          (or (gethash key *rbac-plans*)
-              (setf (gethash key *rbac-plans*)
+          (or (gethash key plans)
+              (setf (gethash key plans)
                     (%build-plan roles rtype))))))))
 
 (defun %rbac-require (plan op rtype)
@@ -213,9 +225,9 @@
          (clause (%rbac-scope-clause plan op rtype qb "r.j")))
     (when clause
       (unless (%dynamic-query
-               (format nil "SELECT 1 FROM r4.\"~a\" r ~
+               (format nil "SELECT 1 FROM ~a r ~
                             WHERE r.id = ~a AND ~a"
-                       table id-ph clause)
+                       (%qtable table) id-ph clause)
                (nreverse (%qb-params qb)))
         (fhir-error 403 "stored ~a is outside the granted row scope"
                     rtype)))))
@@ -224,7 +236,8 @@
   (declare (ignorable plan))
   (if (and (= *scope-miss-status* 403)
            (postmodern:query
-            (format nil "SELECT 1 FROM r4.\"~a\" WHERE id = $1" table)
+            (format nil "SELECT 1 FROM ~a WHERE id = $1"
+                    (%qtable table))
             id :single))
       (fhir-error 403 "~a/~a is outside the granted row scope"
                   rtype id)
@@ -284,7 +297,7 @@
   (lambda (segments node)
     (eq t (postmodern:query
            (format nil "SELECT (j #> $2::text[]) = binary_jsonb($3) ~
-                        FROM r4.\"~a\" WHERE id = $1" table)
+                        FROM ~a WHERE id = $1" (%qtable table))
            id
            (coerce segments 'vector)
            (jaysimd:serialize-jsonb-node node)

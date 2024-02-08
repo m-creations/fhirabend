@@ -4,8 +4,6 @@
 
 (defparameter *http-port* 8888)
 
-(defvar *public-url* nil)
-
 (defparameter *db-spec*
   (list "fj"                              ; database
         (or (uiop:getenv "USER") "darabi") ; user
@@ -35,23 +33,6 @@
       (unwind-protect
            (migratum:apply-pending driver)
         (migratum:driver-shutdown driver)))))
-
-(defparameter *r4-types*
-  (let ((table (make-hash-table :test #'equal)))
-    (with-open-file (s (asdf:system-relative-pathname
-                        "fhirabend" "db/r4-resource-types.txt"))
-      (loop for line = (read-line s nil)
-            while line
-            do (let ((type (string-trim '(#\Space #\Newline #\Return)
-                                        line)))
-                 (unless (zerop (length type))
-                   (setf (gethash type table)
-                         (string-downcase type))))))
-    table))
-
-(defun %r4-table (resource-type)
-  (or (gethash resource-type *r4-types*)
-      (error "unknown FHIR R4 resource type: ~a" resource-type)))
 
 (defvar *uuid-lock* (sb-thread:make-mutex :name "fhirabend-uuid"))
 
@@ -99,7 +80,7 @@
                (not (find #\: ref))
                (= slash (position #\/ ref :from-end t)))
       (let ((rtype (subseq ref 0 slash)))
-        (when (gethash rtype *r4-types*)
+        (when (gethash rtype *resource-types*)
           (values rtype (subseq ref (1+ slash))))))))
 
 (defun %uuid-string-p (string)
@@ -121,9 +102,10 @@
     (loop for rtype being the hash-keys of by-type
             using (hash-value ids)
           do (let* ((found (postmodern:query
-                            (format nil "SELECT count(*) FROM r4.\"~a\" ~
+                            (format nil "SELECT count(*) FROM ~a ~
                                          WHERE id = ANY($1::uuid[])"
-                                    (gethash rtype *r4-types*))
+                                    (%qtable (gethash rtype
+                                                      *resource-types*)))
                             (coerce (remove-duplicates ids :test #'equal)
                                     'vector)
                             :single))
@@ -148,7 +130,7 @@
          (full-url (%string-member entry "fullUrl")))
     (unless rtype
       (error "bundle entry without resource.resourceType"))
-    (let ((table (%r4-table rtype)))
+    (let ((table (%resource-table rtype)))
       (cond
         ((equal "POST" method)
          ;; create: the server assigns the id; a client id only serves as a
@@ -195,11 +177,11 @@
       (ecase op
         (:create
          (postmodern:query
-          (format nil "INSERT INTO r4.\"~a\" (id, j) ~
-                       VALUES ($1, binary_jsonb($2))" table)
+          (format nil "INSERT INTO ~a (id, j) ~
+                       VALUES ($1, binary_jsonb($2))" (%qtable table))
           id datum)
          (%rbac-check-scope rbac :create rtype table id)
-         (%note-writes table 1)
+         (%note-writes (%qtable table) 1)
          "201 Created")
         (:update
          (let* ((qb (make-%query-builder))
@@ -208,26 +190,27 @@
                 (scope (%rbac-scope-clause rbac :update rtype qb "r.j"))
                 (rows (%dynamic-query
                        (format nil
-                               "UPDATE r4.\"~a\" r ~
+                               "UPDATE ~a r ~
                                 SET j = binary_jsonb(~a), ~
                                     version = version + 1 ~
                                 WHERE r.id = ~a ~
                                 ~@[AND r.version = ~d ~]~@[AND ~a ~]~
                                 RETURNING r.version"
-                               table datum-ph id-ph if-match scope)
+                               (%qtable table) datum-ph id-ph if-match
+                               scope)
                        (nreverse (%qb-params qb)))))
            (unless rows
              (if (and if-match
                       (postmodern:query
-                       (format nil "SELECT 1 FROM r4.\"~a\" WHERE id = $1"
-                               table)
+                       (format nil "SELECT 1 FROM ~a WHERE id = $1"
+                               (%qtable table))
                        id :single))
                  (error "version conflict updating ~a/~a ~
                          (If-Match ~d)" table id if-match)
                  (error "update target ~a/~a not found ~
                          (update-as-create is disabled)" table id)))
            (%rbac-check-scope rbac :update rtype table id)
-           (%note-writes table 1)
+           (%note-writes (%qtable table) 1)
            "200 OK"))))))
 
 (defun %ingest-bundle (root)
@@ -264,7 +247,7 @@
               collect (cons (%store-plan p) (fifth p)))))))
 
 (defun %ingest-resource (doc root rtype)
-  (let ((table (%r4-table rtype))
+  (let ((table (%resource-table rtype))
         (plan (%rbac-plan rtype))
         (id (%v4-uuid))
         (idmap (make-hash-table :test #'equal))
@@ -283,12 +266,12 @@
       (postmodern:with-transaction ()
         (%check-external-references unresolved)
         (postmodern:query
-         (format nil "INSERT INTO r4.\"~a\" (id, j) ~
-                      VALUES ($1, binary_jsonb($2))" table)
+         (format nil "INSERT INTO ~a (id, j) ~
+                      VALUES ($1, binary_jsonb($2))" (%qtable table))
          id (jaysimd:serialize-jsonb doc))
         ;; a scoped create grant only covers rows inside its scope
         (%rbac-check-scope plan :create rtype table id)))
-    (%note-writes table 1)
+    (%note-writes (%qtable table) 1)
     id))
 
 (defun ingest (body-string)
@@ -346,7 +329,7 @@
       (:resource (%created-response a b)))))
 
 (defun %rest-create (rtype body)
-  (%r4-table rtype)
+  (%resource-table rtype)
   (let* ((doc (jaysimd:parse-document body))
          (root (jaysimd:document-root doc))
          (body-type (%resource-type root)))
@@ -356,7 +339,7 @@
     (%created-response rtype (%ingest-resource doc root rtype))))
 
 (defun %checked-target (rtype id)
-  (let ((table (gethash rtype *r4-types*)))
+  (let ((table (gethash rtype *resource-types*)))
     (unless table
       (fhir-error 404 "unknown resource type ~a" rtype))
     (unless (%uuid-string-p id)
@@ -374,12 +357,12 @@
              (scope (%rbac-scope-clause plan :read rtype qb "r.j"))
              (row (first (%dynamic-query
                           (format nil "SELECT ~a, r.version ~
-                                       FROM r4.\"~a\" r ~
+                                       FROM ~a r ~
                                        WHERE r.id = ~a~@[ AND ~a~]"
                                   (if mask
                                       "binary_jsonb_out(r.j)"
                                       "r.j::text")
-                                  table id-ph scope)
+                                  (%qtable table) id-ph scope)
                           (nreverse (%qb-params qb))))))
         (cond (row
                (list :status 200 :reason "OK"
@@ -420,19 +403,20 @@
                ;; the scope gates the row as stored (pre-update state)
                (scope (%rbac-scope-clause plan :update rtype qb "r.j"))
                (rows (%dynamic-query
-                      (format nil "UPDATE r4.\"~a\" r ~
+                      (format nil "UPDATE ~a r ~
                                    SET j = binary_jsonb(~a), ~
                                        version = version + 1 ~
                                    WHERE r.id = ~a ~
                                    ~@[AND r.version = ~d ~]~@[AND ~a ~]~
                                    RETURNING r.version"
-                              table datum-ph id-ph expected scope)
+                              (%qtable table) datum-ph id-ph expected
+                              scope)
                       (nreverse (%qb-params qb)))))
           (unless rows
             (if (and expected
                      (postmodern:query
-                      (format nil "SELECT 1 FROM r4.\"~a\" WHERE id = $1"
-                              table)
+                      (format nil "SELECT 1 FROM ~a WHERE id = $1"
+                              (%qtable table))
                       id :single))
                 (fhir-error 409 "version conflict updating ~a/~a ~
                                  (If-Match ~d)" rtype id expected)
@@ -459,9 +443,10 @@
              (id-ph (%qp qb id "uuid"))
              (scope (%rbac-scope-clause plan :delete rtype qb "r.j"))
              (rows (%dynamic-query
-                    (format nil "DELETE FROM r4.\"~a\" r ~
+                    (format nil "DELETE FROM ~a r ~
                                  WHERE r.id = ~a~@[ AND ~a~] ~
-                                 RETURNING r.id" table id-ph scope)
+                                 RETURNING r.id"
+                            (%qtable table) id-ph scope)
                     (nreverse (%qb-params qb)))))
         (unless rows
           (if scope
@@ -492,8 +477,8 @@
                         \"location\":\"~a\"}}" status location))
     (write-string "]}" s)))
 
-(defun %parse-fhir-path (path)
-  (let* ((rest (string-trim "/" (subseq path (min (length "/fhir")
+(defun %parse-fhir-path (path prefix)
+  (let* ((rest (string-trim "/" (subseq path (min (length prefix)
                                                   (length path)))))
          (segments (if (zerop (length rest))
                        '()
@@ -586,7 +571,7 @@
         :headers '(("Content-Type" . "application/json"))
         :body (format nil "{\"error\":\"~a\"}" (%json-escape message))))
 
-(defun fhir-handler (pool)
+(defun fhir-handler (pool tenant-name prefix)
   (lambda (req)
     (let ((method (hclo:request-method req))
           (path (hclo:request-path req))
@@ -601,11 +586,13 @@
        (lambda ()
          ;; worker thread: parse path, run the interaction
          (handler-case
-             (multiple-value-bind (rtype id sub) (%parse-fhir-path path)
+             (multiple-value-bind (rtype id sub)
+                 (%parse-fhir-path path prefix)
                (let ((*request-if-match* if-match)
                      (*request-prefer* prefer)
                      (*request-token* (%bearer-token authorization)))
-                 (%dispatch-rest method rtype id sub body query)))
+                 (with-tenant ((gethash tenant-name *tenants*))
+                   (%dispatch-rest method rtype id sub body query))))
            (fhir-error (c)
              (%error-plist (fhir-error-status c) (princ-to-string c)))
            (jaysimd:json-parse-error (c)
@@ -625,39 +612,19 @@
                 :headers (getf value :headers)
                 :body (getf value :body)))))))))
 
-(defparameter *capability-statement*
-  (with-output-to-string (s)
-    (write-string
-     "{\"resourceType\":\"CapabilityStatement\",\"status\":\"active\",\
-\"date\":\"2026-07-25\",\"kind\":\"instance\",\
-\"software\":{\"name\":\"FHIRAbend\"},\"fhirVersion\":\"4.0.1\",\
-\"format\":[\"application/fhir+json\"],\
-\"rest\":[{\"mode\":\"server\",\
-\"interaction\":[{\"code\":\"transaction\"}],\"resource\":[" s)
-    (let ((types (sort (loop for k being the hash-keys of *r4-types*
-                             collect k)
-                       #'string<)))
-      (loop for rtype in types
-            for i from 0
-            do (when (plusp i) (write-char #\, s))
-               (format s "{\"type\":\"~a\",\"interaction\":[~
-                          {\"code\":\"read\"},{\"code\":\"create\"},~
-                          {\"code\":\"update\"},{\"code\":\"delete\"},~
-                          {\"code\":\"search-type\"}]}"
-                       rtype)))
-    (write-string "]}]}" s)))
-
-(defun metadata-handler (req)
-  (if (equal "GET" (hclo:request-method req))
-      (hclo:respond req 200 "OK"
-                    :headers '(("Content-Type" . "application/fhir+json"))
-                    :body *capability-statement*)
-      (hclo:respond req 405 "Method Not Allowed" :body "")))
+(defun metadata-handler (tenant-name)
+  (lambda (req)
+    (if (equal "GET" (hclo:request-method req))
+        (hclo:respond req 200 "OK"
+                      :headers '(("Content-Type" . "application/fhir+json"))
+                      :body (tenant-capability
+                             (gethash tenant-name *tenants*)))
+        (hclo:respond req 405 "Method Not Allowed" :body ""))))
 
 (defun start (&key (port *http-port*) (workers 4))
   (migrate)
-  (unless *public-url*
-    (setf *public-url* (format nil "http://localhost:~d/fhir" port)))
+  (%bootstrap-tenants-dir)
+  (%wire-tenants port)
   (unless *export-spool-dir*
     (setf *export-spool-dir*
           (asdf:system-relative-pathname "fhirabend" "var/export/")))
@@ -665,17 +632,34 @@
   (%sweep-export-spool)
   ;; compile the already-extracted terminology; full extraction only
   ;; on $load-terminology
-  (compile-terminology)
+  (loop for tenant being the hash-values of *tenants*
+        do (with-tenant (tenant) (compile-terminology)))
   ;; pick up roles and tokens when access control is on
   (when *rbac* (rbac-reload))
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))
-    (hclo:register-handler host "/fhir/metadata" #'metadata-handler)
-    (hclo:register-handler host "/fhir" (fhir-handler pool))
+    (loop for tenant being the hash-values of *tenants*
+          do (let ((name (tenant-name tenant))
+                   (prefix (tenant-prefix tenant)))
+               (hclo:register-handler
+                host (concatenate 'string prefix "/metadata")
+                (metadata-handler name))
+               (hclo:register-handler host prefix
+                                      (fhir-handler pool name prefix))
+               (when (equal name *default-tenant-name*)
+                 ;; legacy alias: the default tenant is also /fhir
+                 (hclo:register-handler host "/fhir/metadata"
+                                        (metadata-handler name))
+                 (hclo:register-handler host "/fhir"
+                                        (fhir-handler pool name
+                                                      "/fhir")))))
     (unless (zerop (hclo:listen-on server "127.0.0.1" port))
       (error "could not listen on port ~d" port))
-    (format t "~&FHIRAbend listening on http://127.0.0.1:~d/fhir~%" port)
+    (format t "~&FHIRAbend listening on http://127.0.0.1:~d (~{~a~^, ~})~%"
+            port
+            (loop for tenant being the hash-values of *tenants*
+                  collect (tenant-prefix tenant)))
     (sb-thread:make-thread (lambda () (hclo:run server))
                            :name "fhirabend-evloop")))
 
