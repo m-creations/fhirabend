@@ -26,5 +26,6 @@
            #:*tenants-dir*
            #:*default-tenant-name*
            #:tenant-reload
+           #:install-tenant
            #:load-tenants
            #:*db-spec*))

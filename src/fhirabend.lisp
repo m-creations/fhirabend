@@ -291,6 +291,8 @@
 (defvar *request-prefer* nil)
 (defvar *request-token* nil)
 
+(defvar *request-upload* nil)
+
 (defun %lenient-p ()
   (and *request-prefer*
        (search "handling=lenient" *request-prefer*)
@@ -486,6 +488,22 @@
                                :test #'equal))))
     (values (first segments) (second segments) (third segments))))
 
+(defun %resolve-tenant-prefix (path)
+  (flet ((under-p (prefix)
+           (or (string= path prefix)
+               (and (> (length path) (length prefix))
+                    (string= prefix path :end2 (length prefix))
+                    (char= #\/ (char path (length prefix)))))))
+    (if (under-p "/fhir")
+        (values (gethash *default-tenant-name* *tenants*) "/fhir")
+        (let* ((end (position #\/ path :start 1))
+               (name (subseq path 1 end))
+               (tenant (gethash name *tenants*)))
+          (when tenant
+            (let ((prefix (tenant-prefix tenant)))
+              (when (under-p prefix)
+                (values tenant prefix))))))))
+
 (defun %dispatch-rest (method rtype id sub body query)
   (cond
     ;; bulk export: protocol paths first; they need the system operation
@@ -504,7 +522,40 @@
     ((and (equal method "GET") (equal rtype "$export-files") id sub)
      (%rbac-require-system)
      (%rest-export-file id sub))
-    ;; terminology operations
+    ;; per-tenant capability statement
+    ((and (equal method "GET") (equal rtype "metadata") (null id))
+     (list :status 200 :reason "OK"
+           :headers *fhir-content-type*
+           :body (tenant-capability *tenant*)))
+    ;; tenant administration (hot add)
+    ((and (equal method "POST") (equal rtype "$reload-tenants")
+          (null id))
+     (%rbac-require-system)
+     (list :status 200 :reason "OK"
+           :headers '(("Content-Type" . "application/json"))
+           :body (format nil "{\"tenants\":~d}" (tenant-reload))))
+    ((and (equal method "POST") (equal rtype "$install-tenant")
+          (null id))
+     (%rbac-require-system)
+     (let* ((params (%parse-query-string query))
+            (name (or (cdr (assoc "name" params :test #'equal))
+                      (fhir-error 400 "missing name parameter")))
+            (core (cdr (assoc "core" params :test #'equal))))
+       (unless *request-upload*
+         (fhir-error 400 "empty body (expected a gzipped tarball ~
+                          of FHIR packages)"))
+       (let ((tenant (install-tenant name *request-upload*
+                                     :core core)))
+         (list :status 201 :reason "Created"
+               :headers '(("Content-Type" . "application/json"))
+               :body (format nil "{\"tenant\":\"~a\",~
+                                  \"fhirVersion\":\"~a\",~
+                                  \"baseUrl\":\"~a\"}"
+                             (%json-escape (tenant-name tenant))
+                             (%json-escape
+                              (tenant-fhir-version tenant))
+                             (%json-escape
+                              (tenant-base-url tenant)))))))
     ((and (equal method "GET") (equal rtype "$auto-index-status")
           (null id))
      (%rbac-require-system)
@@ -571,12 +622,15 @@
         :headers '(("Content-Type" . "application/json"))
         :body (format nil "{\"error\":\"~a\"}" (%json-escape message))))
 
-(defun fhir-handler (pool tenant-name prefix)
+(defun fhir-handler (pool)
   (lambda (req)
-    (let ((method (hclo:request-method req))
-          (path (hclo:request-path req))
-          (query (hclo:request-query req))
-          (body (hclo:request-body req))
+    (let* ((method (hclo:request-method req))
+           (path (hclo:request-path req))
+           (query (hclo:request-query req))
+           ;; a binary upload body bypasses the UTF-8 decode
+           (upload-p (search "$install-tenant" path))
+           (body (unless upload-p (hclo:request-body req)))
+           (upload (when upload-p (hclo:request-body-octets req)))
           ;; headers must be copied out on the event-loop thread
           (if-match (hclo:request-header req "If-Match"))
           (prefer (hclo:request-header req "Prefer"))
@@ -584,15 +638,21 @@
       (hclo:defer-async
        pool req
        (lambda ()
-         ;; worker thread: parse path, run the interaction
+         ;; worker thread: resolve tenant, parse path, run the interaction
          (handler-case
-             (multiple-value-bind (rtype id sub)
-                 (%parse-fhir-path path prefix)
-               (let ((*request-if-match* if-match)
-                     (*request-prefer* prefer)
-                     (*request-token* (%bearer-token authorization)))
-                 (with-tenant ((gethash tenant-name *tenants*))
-                   (%dispatch-rest method rtype id sub body query))))
+             (multiple-value-bind (tenant prefix)
+                 (%resolve-tenant-prefix path)
+               (unless tenant
+                 (fhir-error 404 "no such endpoint"))
+               (multiple-value-bind (rtype id sub)
+                   (%parse-fhir-path path prefix)
+                 (let ((*request-if-match* if-match)
+                       (*request-prefer* prefer)
+                       (*request-upload* upload)
+                       (*request-token* (%bearer-token authorization)))
+                   (with-tenant (tenant)
+                     (%dispatch-rest method rtype id sub body
+                                     query)))))
            (fhir-error (c)
              (%error-plist (fhir-error-status c) (princ-to-string c)))
            (jaysimd:json-parse-error (c)
@@ -612,15 +672,6 @@
                 :headers (getf value :headers)
                 :body (getf value :body)))))))))
 
-(defun metadata-handler (tenant-name)
-  (lambda (req)
-    (if (equal "GET" (hclo:request-method req))
-        (hclo:respond req 200 "OK"
-                      :headers '(("Content-Type" . "application/fhir+json"))
-                      :body (tenant-capability
-                             (gethash tenant-name *tenants*)))
-        (hclo:respond req 405 "Method Not Allowed" :body ""))))
-
 (defun start (&key (port *http-port*) (workers 4))
   (migrate)
   (%bootstrap-tenants-dir)
@@ -639,21 +690,9 @@
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))
-    (loop for tenant being the hash-values of *tenants*
-          do (let ((name (tenant-name tenant))
-                   (prefix (tenant-prefix tenant)))
-               (hclo:register-handler
-                host (concatenate 'string prefix "/metadata")
-                (metadata-handler name))
-               (hclo:register-handler host prefix
-                                      (fhir-handler pool name prefix))
-               (when (equal name *default-tenant-name*)
-                 ;; legacy alias: the default tenant is also /fhir
-                 (hclo:register-handler host "/fhir/metadata"
-                                        (metadata-handler name))
-                 (hclo:register-handler host "/fhir"
-                                        (fhir-handler pool name
-                                                      "/fhir")))))
+    ;; one catch-all route: the tenant is resolved per request, so
+    ;; hot-added tenants are served without a restart
+    (hclo:register-handler host "/" (fhir-handler pool))
     (unless (zerop (hclo:listen-on server "127.0.0.1" port))
       (error "could not listen on port ~d" port))
     (format t "~&FHIRAbend listening on http://127.0.0.1:~d (~{~a~^, ~})~%"

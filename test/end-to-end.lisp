@@ -1250,6 +1250,12 @@
               "{\"resourceType\":\"ObservationDefinition\",\"id\":\"mini\",\"url\":\"http://example.org/OD/mini\",\"status\":\"active\",\"title\":\"Miniprofil\",\"code\":{\"text\":\"Mini\"}}")
          (put "SearchParameter-od-mini.json"
               "{\"resourceType\":\"SearchParameter\",\"id\":\"od-mini\",\"url\":\"http://example.org/SearchParameter/od-mini\",\"status\":\"active\",\"code\":\"minicode\",\"base\":[\"ObservationDefinition\"],\"type\":\"string\",\"expression\":\"ObservationDefinition.title\"}"))
+       ;; leftovers from an aborted earlier run must not pre-exist
+       (uiop:run-program
+        (list "rm" "-rf"
+              (namestring (merge-pathnames "hotdir/" dir))
+              (namestring (merge-pathnames "hotdir.staging/" dir))
+              (namestring (merge-pathnames "hotpost/" dir))))
        (unwind-protect
             (progn
               (setf fhirabend:*tenants-dir* dir)
@@ -1263,7 +1269,7 @@
               (let ((*test-port* *tenancy-port*))
                 ;; per-tenant capability statements
                 (multiple-value-bind (status body)
-                    (curl-rest "GET" "/labortest/metadata")
+                    (curl-rest "GET" "/labortest/fhir/metadata")
                   (is (= 200 status))
                   (is (search "\"fhirVersion\":\"5.0.0\"" body))
                   (is (search "test.mini.ig#0.1.0" body)))
@@ -1271,31 +1277,78 @@
                     (curl-rest "GET" "/fhir/metadata")
                   (is (= 200 status))
                   (is (search "\"fhirVersion\":\"4.0.1\"" body)))
+                ;; the default tenant's canonical prefix works too
+                (is (= 200 (curl-rest "GET" "/r4/fhir/metadata")))
+                ;; unknown endpoints 404
+                (is (= 404 (curl-rest "GET" "/nosuch/fhir/Patient")))
+                (is (= 404 (curl-rest "GET" "/labortest/Patient")))
                 ;; IG content was loaded at provisioning and the IG's
                 ;; SearchParameter compiled into the tenant registry
                 (multiple-value-bind (status body)
-                    (curl-rest "GET" "/labortest/ObservationDefinition?minicode=Miniprofil")
+                    (curl-rest "GET" "/labortest/fhir/ObservationDefinition?minicode=Miniprofil")
                   (is (= 200 status))
                   (is (search "\"total\":1" body))
                   (is (search "Miniprofil" body)))
                 ;; ... and only into that tenant's registry
                 (is (= 400 (curl-rest "GET" "/fhir/ObservationDefinition?minicode=x")))
                 ;; an R5-only resource type exists on the R5 endpoint
-                (is (= 201 (curl-rest "POST" "/labortest/Ingredient"
+                (is (= 201 (curl-rest "POST" "/labortest/fhir/Ingredient"
                                       "{\"resourceType\":\"Ingredient\",\"status\":\"active\"}")))
                 (is (= 404 (curl-rest "GET" "/fhir/Ingredient")))
                 ;; row isolation: a labortest Patient is invisible on r4
                 (multiple-value-bind (status body)
-                    (curl-rest "POST" "/labortest/Patient"
+                    (curl-rest "POST" "/labortest/fhir/Patient"
                                "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Tenantprobe\"}]}")
                   (is (= 201 status))
                   (let ((id (fetch-json-string "id" body)))
                     (is (= 200 (curl-rest
-                                "GET" (format nil "/labortest/Patient/~a"
+                                "GET" (format nil "/labortest/fhir/Patient/~a"
                                               id))))
                     (is (= 404 (curl-rest
                                 "GET" (format nil "/fhir/Patient/~a"
                                               id))))))
+                ;; hot add via staged directory + rename: wired by $reload-tenants
+                ;; after the atomic rename
+                (let ((staging (merge-pathnames "hotdir.staging/" dir))
+                      (final (merge-pathnames "hotdir/" dir)))
+                  (ensure-directories-exist staging)
+                  (uiop:run-program
+                   (list "ln" "-sfn"
+                         (namestring (%fhir-cache
+                                      "hl7.fhir.r4.core#4.0.1"))
+                         (namestring (merge-pathnames "fhir-4.0.1"
+                                                      staging))))
+                  (is (= 200 (curl-rest "POST" "/fhir/$reload-tenants")))
+                  (is (= 404 (curl-rest "GET" "/hotdir/fhir/metadata")))
+                  (uiop:run-program (list "mv" (namestring staging)
+                                          (namestring final)))
+                  (is (= 200 (curl-rest "POST" "/fhir/$reload-tenants")))
+                  (is (= 200 (curl-rest "GET" "/hotdir/fhir/metadata"))))
+                ;; hot add via POSTed package tarball: the mini IG
+                ;; plus a core reference from the local store
+                (let ((tgz (merge-pathnames
+                            "fhirabend-mini-ig.tgz"
+                            (uiop:temporary-directory))))
+                  (uiop:run-program
+                   (list "tar" "czf" (namestring tgz)
+                         "-C" (namestring labortest) "mini-ig"))
+                  (multiple-value-bind (status body)
+                      (curl-rest "POST"
+                                 "/fhir/$install-tenant?name=hotpost&core=hl7.fhir.r5.core%235.0.0"
+                                 (format nil "@~a" (namestring tgz)))
+                    (is (= 201 status))
+                    (is (search "\"tenant\":\"hotpost\"" body))
+                    (is (search "\"fhirVersion\":\"5.0.0\"" body)))
+                  ;; serves immediately: registry, content, IG param
+                  (multiple-value-bind (status body)
+                      (curl-rest "GET" "/hotpost/fhir/ObservationDefinition?minicode=Miniprofil")
+                    (is (= 200 status))
+                    (is (search "\"total\":1" body)))
+                  ;; installing over an existing tenant is refused
+                  (is (= 409 (curl-rest "POST"
+                                        "/fhir/$install-tenant?name=hotpost&core=hl7.fhir.r5.core%235.0.0"
+                                        (format nil "@~a"
+                                                (namestring tgz))))))
                 ;; tenant-scoped auth: a token registered for one
                 ;; tenant is unknown on the other's endpoint
                 (postmodern:with-connection fhirabend:*db-spec*
@@ -1317,19 +1370,26 @@
                 (fhirabend:rbac-reload)
                 (unwind-protect
                      (progn
-                       (is (= 401 (curl-rest "GET" "/labortest/Patient" nil
+                       (is (= 401 (curl-rest "GET" "/labortest/fhir/Patient" nil
                                              '("Authorization: Bearer tok-r4-only"))))
-                       (is (= 200 (curl-rest "GET" "/labortest/Patient" nil
+                       (is (= 200 (curl-rest "GET" "/labortest/fhir/Patient" nil
                                              '("Authorization: Bearer tok-labortest"))))
                        (is (= 200 (curl-rest "GET" "/fhir/Patient" nil
                                              '("Authorization: Bearer tok-r4-only"))))
                        (is (= 401 (curl-rest "GET" "/fhir/Patient" nil
                                              '("Authorization: Bearer tok-labortest")))))
                   (setf fhirabend:*rbac* nil))))
-         ;; cleanup: restore the config dir, drop the tenant
+         ;; cleanup: restore the config dir, drop the tenants
          (setf fhirabend:*tenants-dir* old-tenants-dir)
          (postmodern:with-connection fhirabend:*db-spec*
            (postmodern:query "DROP SCHEMA IF EXISTS labortest CASCADE")
+           (postmodern:query "DROP SCHEMA IF EXISTS hotdir CASCADE")
+           (postmodern:query "DROP SCHEMA IF EXISTS hotpost CASCADE")
            (postmodern:query "DELETE FROM auth.role WHERE name = 'tenancy-role'")
            (postmodern:query "DELETE FROM auth.token WHERE token IN ('tok-r4-only', 'tok-labortest')"))
-         (remhash "labortest" fhirabend::*tenants*))))))
+         (uiop:run-program
+          (list "rm" "-rf"
+                (namestring (merge-pathnames "hotdir/" dir))
+                (namestring (merge-pathnames "hotpost/" dir))))
+         (dolist (name '("labortest" "hotdir" "hotpost"))
+           (remhash name fhirabend::*tenants*)))))))
