@@ -5,11 +5,13 @@
 (defparameter *http-port* 8888)
 
 (defparameter *db-spec*
-  (list "fj"                              ; database
-        (or (uiop:getenv "USER") "darabi") ; user
+  (list "fhirabend"                       ; database
+        (uiop:getenv "USER")              ; user (dev: trust auth, same name)
         nil                               ; password
         (or (uiop:getenv "PGHOST")
-            "/tmp/pgrun")
+            (string-right-trim
+             "/" (namestring (asdf:system-relative-pathname
+                              "fhirabend" "dev/run/"))))
         :port (or (and (uiop:getenv "PGPORT")
                        (parse-integer (uiop:getenv "PGPORT")))
                   5444)

@@ -2,3 +2,5 @@
 /.qlot/
 var/
 config/tenants/*/
+dev/data/
+dev/run/

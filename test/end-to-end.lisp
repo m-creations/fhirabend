@@ -982,6 +982,15 @@
                (sb-thread:with-mutex (fhirabend::*index-lock*)
                  (remhash idx fhirabend::*index-usage*)
                  (remhash idx fhirabend::*index-inflight*))
+               ;; the min-rows gate reads planner stats: seed past the bar and
+               ;; ANALYZE
+               (postmodern:with-connection fhirabend:*db-spec*
+                 (postmodern:query
+                  "INSERT INTO r4.observation (id, j)
+                   SELECT gen_random_uuid(),
+                          '{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"autoindex-seed\"}}'::jsonb
+                   FROM generate_series(1, 1200)")
+                 (postmodern:query "ANALYZE r4.observation"))
                (dotimes (i 8)
                  (curl-rest "GET" "/fhir/Observation?_content=blood&_count=1"))
                ;; the CONCURRENTLY build runs off-thread; the audit endpoint
@@ -998,7 +1007,12 @@
                         "SELECT 1 FROM pg_indexes WHERE schemaname='r4' AND indexname=$1"
                         idx :single)))))
           (setf fhirabend::*auto-index-threshold* saved-t
-                fhirabend::*auto-index-min-rows* saved-r)))))
+                fhirabend::*auto-index-min-rows* saved-r)
+          (postmodern:with-connection fhirabend:*db-spec*
+            (postmodern:query
+             "DELETE FROM r4.observation
+              WHERE j->'code'->>'text' = 'autoindex-seed'")
+            (postmodern:query "ANALYZE r4.observation"))))))
 
 (defun rbac-auth (token)
   (list (format nil "Authorization: Bearer ~a" token)))
