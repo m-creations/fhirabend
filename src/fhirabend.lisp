@@ -459,6 +459,44 @@
         ;; no reverse-reference check: a delete may leave dangling references
         (list :status 204 :reason "No Content" :headers '() :body "")))))
 
+(defun %guard-terminology-write (rtype body)
+  (when (and (equal rtype "ValueSet") (%current-term-index))
+    (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
+      (when (jaysimd:json-get root "compose")
+        (%compose-bitset (%current-term-index) root
+                         (or (%string-member root "url") "<new>"))))))
+
+(defun %stored-canonical (rtype id)
+  (when (and (equal rtype "CodeSystem") (%uuid-string-p id))
+    (let ((row (postmodern:with-connection *db-spec*
+                 (first (%dynamic-query
+                         (format nil "SELECT j->>'url', ~
+                                             COALESCE(j->>'version','') ~
+                                      FROM ~a WHERE id = $1"
+                                 (%qtable (gethash rtype *resource-types*)))
+                         (list id))))))
+      (when (and row (stringp (first row)))
+        (cons (first row) (second row))))))
+
+(defun %after-terminology-write (rtype body old-canonical)
+  (when (equal rtype "CodeSystem")
+    (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
+      (postmodern:with-connection *db-spec*
+        (let ((new (cons (%string-member root "url")
+                         (or (%string-member root "version") ""))))
+          (when (and old-canonical (car old-canonical)
+                     (not (equal old-canonical new)))
+            (%remove-term-system (car old-canonical)
+                                 (cdr old-canonical)))
+          (%extract-codesystem root))
+        (%compile-terminology)))))
+
+(defun %after-terminology-delete (rtype old-canonical)
+  (when (and (equal rtype "CodeSystem") old-canonical)
+    (postmodern:with-connection *db-spec*
+      (%remove-term-system (car old-canonical) (cdr old-canonical))
+      (%compile-terminology))))
+
 (defun %json-escape (string)
   (with-output-to-string (s)
     (loop for ch across string
@@ -526,9 +564,14 @@
      (%rest-export-file id sub))
     ;; per-tenant capability statement
     ((and (equal method "GET") (equal rtype "metadata") (null id))
-     (list :status 200 :reason "OK"
-           :headers *fhir-content-type*
-           :body (tenant-capability *tenant*)))
+     (if (equal "terminology"
+                (cdr (assoc "mode" (%parse-query-string query)
+                            :test #'equal)))
+         ;; declare the loaded code systems and their default versions
+         (%terminology-capabilities)
+         (list :status 200 :reason "OK"
+               :headers *fhir-content-type*
+               :body (tenant-capability *tenant*))))
     ;; tenant administration (hot add)
     ((and (equal method "POST") (equal rtype "$reload-tenants")
           (null id))
@@ -602,15 +645,22 @@
     (sub
      (fhir-error 404 "no such path"))
     ((and (equal method "POST") rtype (null id))
-     (%rest-create rtype body))
+     (%guard-terminology-write rtype body)
+     (prog1 (%rest-create rtype body)
+       (%after-terminology-write rtype body nil)))
     ((and (equal method "GET") rtype id)
      (%rest-read rtype id))
     ((and (equal method "GET") rtype)
      (%rest-search rtype query))
     ((and (equal method "PUT") rtype id)
-     (%rest-update rtype id body))
+     (%guard-terminology-write rtype body)
+     (let ((old (%stored-canonical rtype id)))
+       (prog1 (%rest-update rtype id body)
+         (%after-terminology-write rtype body old))))
     ((and (equal method "DELETE") rtype id)
-     (%rest-delete rtype id))
+     (let ((old (%stored-canonical rtype id)))
+       (prog1 (%rest-delete rtype id)
+         (%after-terminology-delete rtype old))))
     (t
      (fhir-error 405 "method ~a not supported on this path" method))))
 
@@ -659,6 +709,14 @@
              (%error-plist (fhir-error-status c) (princ-to-string c)))
            (jaysimd:json-parse-error (c)
              (%error-plist 400 (princ-to-string c)))
+           (cl-postgres-error:unique-violation (c)
+             ;; the unique index on (url, version) answers a duplicate canonical
+             ;; with a 409
+             (let ((message (princ-to-string c)))
+               (if (search "_canonical_uniq" message)
+                   (%error-plist 409 "a resource with this canonical ~
+                                      url and version already exists")
+                   (%error-plist 400 message))))
            (error (c)
              (%error-plist 400 (princ-to-string c)))))
        (lambda (pending result)

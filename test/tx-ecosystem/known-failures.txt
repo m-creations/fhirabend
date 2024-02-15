@@ -1,0 +1,24 @@
+# Wildcard-edge semantics beyond ADR 16 scope (terminology v2):
+# 1.x-pattern ValueSets expected to error on ambiguity, and
+# check/force interactions with wildcard composes + versionless
+# codings. A test listed here failing is expected; one NOT listed
+# failing is a regression (run.py exits non-zero).
+coding-v10-vs1w
+coding-v10-vs1w-default
+coding-v10-vs1w-check
+coding-vnn-vs1w-check
+coding-v10-vs1w-force
+coding-v10-vs1wb-force
+coding-v10-vs20-force
+coding-v10-vsnn-force
+coding-vnn-vs1wb-force
+vs-expand-v-wb
+vs-expand-v-wb-default
+vs-expand-v-n-check-request
+vs-expand-v-wb-check
+indirect-expand-one
+indirect-expand-two
+indirect-expand-zero
+indirect-expand-zero-pinned
+indirect-validation-two
+indirect-validation-zero

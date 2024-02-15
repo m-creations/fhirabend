@@ -961,6 +961,144 @@
         (is (postmodern:with-connection fhirabend:*db-spec*
               (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL" :single))))))
 
+(defun %body-id (body)
+  (let ((pos (search "\"id\":\"" body)))
+    (when pos
+      (subseq body (+ pos 6) (position #\" body :start (+ pos 6))))))
+
+(deftest test-end-to-end-canonical-versioning ()
+  ;; (url, version) identity, version-aware resolution, $expand
+  ;; version parameters, terminology write hooks
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (cs-url (format nil "http://example.org/vcs~d" stamp))
+             (pre-url (format nil "http://example.org/vpre~d" stamp))
+             (mix-url (format nil "http://example.org/vmix~d" stamp))
+             (vs-url (format nil "http://example.org/vvs~d" stamp))
+             (vs2-url (format nil "http://example.org/vvs2~d" stamp))
+             (created '()))
+        (ensure-server)
+        (labels ((post (type body)
+                   (multiple-value-bind (status rbody)
+                       (curl-rest "POST" (format nil "/fhir/~a" type)
+                                  body)
+                     (when (= 201 status)
+                       (push (cons type (%body-id rbody)) created))
+                     status))
+                 (cs (version concepts)
+                   (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"version\":\"~a\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[~a]}"
+                           cs-url version concepts)))
+          (unwind-protect
+               (progn
+                 ;; two versions of one url coexist; duplicate is 409
+                 (is (= 201 (post "CodeSystem"
+                                  (cs "1.0.0" "{\"code\":\"a\",\"display\":\"Alpha\"}"))))
+                 (is (= 201 (post "CodeSystem"
+                                  (cs "2.0.0" "{\"code\":\"a\",\"display\":\"Alpha2\"},{\"code\":\"b\",\"display\":\"Beta\"}"))))
+                 (is (= 409 (post "CodeSystem"
+                                  (cs "2.0.0" "{\"code\":\"a\"}"))))
+                 ;; versionless resolution picks the semver-latest
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a&code=a" cs-url))
+                   (is (= 200 status))
+                   (is (search "\"valueString\":\"Alpha2\"" body)))
+                 ;; piped pin reaches the older version
+                 (is (= 404 (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a%7C1.0.0&code=b" cs-url))))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a%7C1.0.0&code=a" cs-url))
+                   (is (= 200 status))
+                   (is (search "\"valueString\":\"Alpha\"" body)))
+                 ;; semver pre-release orders below its release
+                 (is (= 201 (post "CodeSystem"
+                                  (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"version\":\"0.6.6-rc1\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"p\",\"display\":\"PreRC\"}]}" pre-url))))
+                 (is (= 201 (post "CodeSystem"
+                                  (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"version\":\"0.6.6\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"p\",\"display\":\"PreRel\"}]}" pre-url))))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a&code=p" pre-url))
+                   (is (= 200 status))
+                   (is (search "\"valueString\":\"PreRel\"" body)))
+                 ;; mixed version formats refuse to guess (412)
+                 (is (= 201 (post "CodeSystem"
+                                  (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"version\":\"1.0.0\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"m\"}]}" mix-url))))
+                 (is (= 201 (post "CodeSystem"
+                                  (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"version\":\"2026-01-01\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"m\"}]}" mix-url))))
+                 (is (= 412 (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a&code=m" mix-url))))
+                 ;; TerminologyCapabilities: versions listed,
+                 ;; isDefault on the resolution winner
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" "/fhir/metadata?mode=terminology")
+                   (is (= 200 status))
+                   (is (search "TerminologyCapabilities" body))
+                   (is (search (format nil "{\"code\":\"2.0.0\",\"isDefault\":true}") body)))
+                 ;; $expand: versionless compose uses the latest and
+                 ;; reports it; system-version pins; check errors
+                 (is (= 201 (post "ValueSet"
+                                  (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\"}]}}" vs-url cs-url))))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a" vs-url))
+                   (is (= 200 status))
+                   (is (search "\"total\":2" body))
+                   (is (search (format nil "used-codesystem\",\"valueUri\":\"~a|2.0.0\"" cs-url) body)))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a&system-version=~a%7C1.0.0" vs-url cs-url))
+                   (is (= 200 status))
+                   (is (search "\"total\":1" body))
+                   (is (search (format nil "used-codesystem\",\"valueUri\":\"~a|1.0.0\"" cs-url) body)))
+                 (is (= 400 (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a&check-system-version=~a%7C1.0.0" vs-url cs-url))))
+                 ;; force-system-version overrides an explicit compose version
+                 (is (= 201 (post "ValueSet"
+                                  (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\",\"version\":\"1.0.0\"}]}}" vs2-url cs-url))))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a" vs2-url))
+                   (is (= 200 status))
+                   (is (search "\"total\":1" body)))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a&force-system-version=~a%7C2.0.0" vs2-url cs-url))
+                   (is (= 200 status))
+                   (is (search "\"total\":2" body)))
+                 ;; write-time guard: unsupported filter rejected at POST
+                 (is (= 400 (post "ValueSet"
+                                  (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a-bad\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\",\"filter\":[{\"property\":\"concept\",\"op\":\"regex\",\"value\":\"x\"}]}]}}" vs-url cs-url))))
+                 ;; PUT renaming the version drops the old term rows
+                 (let ((cs2-id (cdr (nth 1 (reverse created))))) ; 2nd created = cs 2.0.0
+                   (is (= 200 (curl-rest "PUT" (format nil "/fhir/CodeSystem/~a" cs2-id)
+                                         (cs "3.0.0" "{\"code\":\"a\",\"display\":\"Alpha3\"},{\"code\":\"b\",\"display\":\"Beta\"}"))))
+                   (is (= 404 (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a%7C2.0.0&code=b" cs-url))))
+                   (multiple-value-bind (status body)
+                       (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a&code=a" cs-url))
+                     (is (= 200 status))
+                     (is (search "\"valueString\":\"Alpha3\"" body))))
+                 ;; DELETE drops the version from the index
+                 (let ((cs1-id (cdr (nth 0 (reverse created))))) ; 1st created = cs 1.0.0
+                   (is (= 204 (curl-rest "DELETE" (format nil "/fhir/CodeSystem/~a" cs1-id))))
+                   (setf created (remove cs1-id created :key #'cdr :test #'equal))
+                   (is (= 404 (curl-rest "GET" (format nil "/fhir/CodeSystem/$lookup?system=~a%7C1.0.0&code=a" cs-url))))))
+            ;; cleanup: DELETE everything created
+            (dolist (entry created)
+              (curl-rest "DELETE" (format nil "/fhir/~a/~a"
+                                          (car entry) (cdr entry)))))))))
+
+(deftest test-end-to-end-tx-ecosystem ()
+  ;; the HL7 tx-ecosystem version suites (test/tx-ecosystem/), run by
+  ;; run.py; only failures outside known-failures.txt fail the test
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (multiple-value-bind (out err code)
+            (uiop:run-program
+             (list "python3"
+                   (namestring (asdf:system-relative-pathname
+                                "fhirabend" "test/tx-ecosystem/run.py"))
+                   (format nil "http://127.0.0.1:~d/fhir" *test-port*))
+             :output :string :error-output :string
+             :ignore-error-status t)
+          (declare (ignore err))
+          (is (zerop code)
+              "tx-ecosystem runner reported new failures: ~a" out)
+          (is (search "\"pass\":" out))))))
+
 (deftest test-end-to-end-auto-index ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")

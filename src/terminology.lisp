@@ -11,7 +11,11 @@
 (defstruct (term-index (:constructor %make-term-index))
   (uris nil :type simple-vector :read-only t)       ; system-id -> uri
   (uri-names nil :type simple-vector :read-only t)  ; system-id -> name
-  (uri-ids nil :type hash-table :read-only t)       ; uri -> system-id
+  ;; a system-id identifies one (uri, version) pair
+  (uri-versions nil :type simple-vector :read-only t) ; system-id -> version ("" = none)
+  (uri-statuses nil :type simple-vector :read-only t) ; system-id -> status or NIL
+  (uri-ids nil :type hash-table :read-only t)       ; (uri . version) -> system-id
+  (uri-index nil :type hash-table :read-only t)     ; uri -> (system-id ...)
   (phash nil :read-only t)
   ;; 32 bits, matching term.uri.id
   (systems nil :type (simple-array (unsigned-byte 32) (*)) :read-only t)
@@ -38,14 +42,15 @@
                (%walk-cs-concepts children code collect)))))))
    array))
 
-(defun %ensure-uri (uri name)
+(defun %ensure-uri (uri version name status)
   (caar (%dynamic-query
-         (format nil "INSERT INTO ~a.term_uri (uri, name) ~
-                      VALUES ($1, $2) ~
-                      ON CONFLICT (uri) DO UPDATE ~
-                        SET name = EXCLUDED.name ~
+         (format nil "INSERT INTO ~a.term_uri (uri, version, name, status) ~
+                      VALUES ($1, $2, $3, $4) ~
+                      ON CONFLICT (uri, version) DO UPDATE ~
+                        SET name = EXCLUDED.name, ~
+                            status = EXCLUDED.status ~
                       RETURNING id" *schema*)
-         (list uri (or name :null)))))
+         (list uri (or version "") (or name :null) (or status :null)))))
 
 (defun compile-terminology ()
   (postmodern:with-connection *db-spec*
@@ -53,55 +58,79 @@
 
 (defun load-terminology ()
   (postmodern:with-connection *db-spec*
-    ;; received ASC: of duplicate CodeSystem urls the latest row wins
+    ;; received ASC: of duplicate url|version rows the latest wins;
+    ;; distinct versions each get their own system id
     (dolist (row (%dynamic-query
                   (format nil "SELECT j::text FROM ~a r ~
                                ORDER BY received"
                           (%qtable (gethash "CodeSystem"
                                             *resource-types*)))
                   '()))
-      (let* ((doc (jaysimd:parse-document (first row)))
-             (root (jaysimd:document-root doc))
-             (url (%string-member root "url"))
-             (name (or (%string-member root "name")
-                       (%string-member root "title")))
-             (concepts (jaysimd:json-get root "concept")))
-        (when (and url concepts
-                   (eq :array (jaysimd:json-type concepts)))
-          (let ((system-id (%ensure-uri url name)))
-            (%dynamic-query
-             (format nil "DELETE FROM ~a.term_concept ~
-                          WHERE system_id = $1" *schema*)
-             (list system-id))
-            (%walk-cs-concepts
-             concepts nil
-             (lambda (code display parent)
-               (%dynamic-query
-                (format nil "INSERT INTO ~a.term_concept ~
-                               (system_id, code, display, parent_code) ~
-                             VALUES ($1, $2, $3, $4) ~
-                             ON CONFLICT (system_id, code) DO UPDATE ~
-                               SET display = EXCLUDED.display, ~
-                                   parent_code = EXCLUDED.parent_code"
-                        *schema*)
-                (list system-id code (or display :null)
-                      (or parent :null)))))))))
+      (%extract-codesystem
+       (jaysimd:document-root (jaysimd:parse-document (first row)))))
     (%compile-terminology)))
+
+(defun %extract-codesystem (root)
+  (let ((url (%string-member root "url"))
+        (version (%string-member root "version"))
+        (status (%string-member root "status"))
+        (name (or (%string-member root "name")
+                  (%string-member root "title")))
+        (concepts (jaysimd:json-get root "concept")))
+    (when (and url concepts
+               (eq :array (jaysimd:json-type concepts)))
+      (let ((system-id (%ensure-uri url version name status)))
+        (%dynamic-query
+         (format nil "DELETE FROM ~a.term_concept ~
+                      WHERE system_id = $1" *schema*)
+         (list system-id))
+        (%walk-cs-concepts
+         concepts nil
+         (lambda (code display parent)
+           (%dynamic-query
+            (format nil "INSERT INTO ~a.term_concept ~
+                           (system_id, code, display, parent_code) ~
+                         VALUES ($1, $2, $3, $4) ~
+                         ON CONFLICT (system_id, code) DO UPDATE ~
+                           SET display = EXCLUDED.display, ~
+                               parent_code = EXCLUDED.parent_code"
+                    *schema*)
+            (list system-id code (or display :null)
+                  (or parent :null)))))
+        system-id))))
+
+(defun %remove-term-system (url version)
+  (%dynamic-query
+   (format nil "DELETE FROM ~a.term_concept c USING ~a.term_uri u ~
+                WHERE c.system_id = u.id ~
+                  AND u.uri = $1 AND u.version = $2" *schema* *schema*)
+   (list url (or version "")))
+  (%dynamic-query
+   (format nil "DELETE FROM ~a.term_uri ~
+                WHERE uri = $1 AND version = $2" *schema*)
+   (list url (or version ""))))
 
 (defun %compile-terminology ()
   (let* ((uri-rows (%dynamic-query
-                    (format nil "SELECT id, uri, COALESCE(name,'') ~
+                    (format nil "SELECT id, uri, COALESCE(name,''), ~
+                                        COALESCE(version,''), status ~
                                  FROM ~a.term_uri" *schema*)
                     '()))
          (max-id (reduce #'max uri-rows :key #'first
                                         :initial-value 0))
          (uris (make-array (1+ max-id) :initial-element nil))
          (uri-names (make-array (1+ max-id) :initial-element nil))
-         (uri-ids (make-hash-table :test #'equal)))
-    (loop for (id uri name) in uri-rows
+         (uri-versions (make-array (1+ max-id) :initial-element nil))
+         (uri-statuses (make-array (1+ max-id) :initial-element nil))
+         (uri-ids (make-hash-table :test #'equal))
+         (uri-index (make-hash-table :test #'equal)))
+    (loop for (id uri name version status) in uri-rows
           do (setf (aref uris id) uri
                    (aref uri-names id) name
-                   (gethash uri uri-ids) id))
+                   (aref uri-versions id) version
+                   (aref uri-statuses id) (if (eq status :null) nil status)
+                   (gethash (cons uri version) uri-ids) id)
+             (push id (gethash uri uri-index)))
     (let* ((rows (%dynamic-query
                   (format nil "SELECT system_id, code, ~
                                       COALESCE(display,''), ~
@@ -160,7 +189,10 @@
           (dolist (root roots)
             (visit root))))
       (let ((index (%make-term-index :uris uris :uri-names uri-names
-                                     :uri-ids uri-ids :phash phash
+                                     :uri-versions uri-versions
+                                     :uri-statuses uri-statuses
+                                     :uri-ids uri-ids
+                                     :uri-index uri-index :phash phash
                                      :systems systems :codes codes
                                      :displays displays
                                      :entries entries :exits exits
@@ -171,15 +203,75 @@
             (setf *term-index* index)))
       n)))
 
-(defun %term-slot (index system-uri code)
-  (let ((system-id (gethash system-uri (term-index-uri-ids index))))
+(defun %terminology-capabilities ()
+  (let ((index (%current-term-index)))
+    (list
+     :status 200 :reason "OK"
+     :headers *fhir-content-type*
+     :body
+     (with-output-to-string (s)
+       (format s "{\"resourceType\":\"TerminologyCapabilities\",~
+                  \"status\":\"active\",\"date\":\"~a\",~
+                  \"kind\":\"instance\",\"codeSystem\":[" (%iso-now))
+       (when index
+         (let ((first-system t))
+           (loop for uri being the hash-keys
+                   of (term-index-uri-index index)
+                     using (hash-value ids)
+                 do (let ((default-id
+                            (handler-case (%term-system-id index uri)
+                              (fhir-error () nil))))
+                      (unless first-system (write-char #\, s))
+                      (setf first-system nil)
+                      (format s "{\"uri\":\"~a\",\"version\":[~{~a~^,~}]}"
+                              (%json-escape uri)
+                              (loop for id in ids
+                                    collect (format nil "{\"code\":\"~a\"~@[,\"isDefault\":~a~]}"
+                                                    (%json-escape
+                                                     (aref (term-index-uri-versions index) id))
+                                                    (when (eql id default-id)
+                                                      "true"))))))))
+       (write-string "]}" s)))))
+
+(defun %term-system-id (index system-uri &optional version)
+  (multiple-value-bind (uri piped) (%parse-canonical system-uri)
+    (let ((version (or version piped)))
+      (if (and version (not (%version-pattern-p version)))
+          (gethash (cons uri version) (term-index-uri-ids index))
+          (let ((ids (gethash uri (term-index-uri-index index))))
+            ;; a version pattern ("*", "1.0.x") narrows the loaded
+            ;; versions first; versionless keeps them all
+            (when version
+              (setf ids (remove-if-not
+                         (lambda (id)
+                           (%version-matches-p
+                            (aref (term-index-uri-versions index) id)
+                            version))
+                         ids)))
+            (cond ((null ids) nil)
+                  ((null (rest ids)) (first ids))
+                  (t (canonical-candidate-payload
+                      (%pick-latest
+                       uri
+                       (loop for id in ids
+                             collect (make-canonical-candidate
+                                      :version (let ((v (aref (term-index-uri-versions index) id)))
+                                                 (if (zerop (length v)) nil v))
+                                      :status (aref (term-index-uri-statuses index) id)
+                                      :payload id)))))))))))
+
+(defun %slot-of (index system-id code)
+  (let ((slot (perfect-hash:lookup (term-index-phash index)
+                                   (%term-key system-id code))))
+    (when (and slot
+               (= system-id (aref (term-index-systems index) slot))
+               (equal code (aref (term-index-codes index) slot)))
+      slot)))
+
+(defun %term-slot (index system-uri code &optional version)
+  (let ((system-id (%term-system-id index system-uri version)))
     (when system-id
-      (let ((slot (perfect-hash:lookup (term-index-phash index)
-                                       (%term-key system-id code))))
-        (when (and slot
-                   (= system-id (aref (term-index-systems index) slot))
-                   (equal code (aref (term-index-codes index) slot)))
-          slot)))))
+      (%slot-of index system-id code))))
 
 (defun %term-subsumes-p (index ancestor descendant)
   (let ((entries (term-index-entries index)))
@@ -213,8 +305,9 @@
   (let* ((index (%require-index))
          (params (%parse-query-string query))
          (system (%term-required params "system"))
+         (version (cdr (assoc "version" params :test #'equal)))
          (code (%term-required params "code"))
-         (slot (%term-slot index system code)))
+         (slot (%term-slot index system code version)))
     (unless slot
       (fhir-error 404 "code ~a not found in system ~a" code system))
     (list :status 200 :reason "OK"
@@ -232,25 +325,37 @@
   (let* ((index (%require-index))
          (params (%parse-query-string query))
          (url (%term-required params "url"))
+         (version (cdr (assoc "version" params :test #'equal)))
          (code (%term-required params "code")))
     (multiple-value-bind (result display)
         (if (equal rtype "CodeSystem")
-            (let ((slot (%term-slot index url code)))
+            (let ((slot (%term-slot index url code version)))
               (values (and slot t)
                       (and slot (aref (term-index-displays index) slot))))
-            ;; ValueSet: membership in the computed expansion, dense bits
-            ;; plus the literal pass-through concepts
-            (let ((system (%term-required params "system")))
+            ;; ValueSet: membership in the computed expansion. A versionless
+            ;; coding matches under any loaded version of its system.
+            (let ((system (%term-required params "system"))
+                  (sys-version (cdr (assoc "systemVersion" params
+                                           :test #'equal))))
               (multiple-value-bind (bits literals)
-                  (%valueset-bitset index url)
-                (let ((slot (%term-slot index system code)))
-                  (values (or (and slot (plusp (sbit bits slot)))
-                              (and (find (list system code) literals
-                                         :test #'equal)
-                                   t))
-                          (and slot
-                               (aref (term-index-displays index)
-                                     slot)))))))
+                  (%valueset-bitset index url :version version)
+                (multiple-value-bind (uri piped) (%parse-canonical system)
+                  (let* ((pin (or piped sys-version))
+                         (slot
+                           (if pin
+                               (%term-slot index uri code pin)
+                               (loop for id in (gethash uri (term-index-uri-index index))
+                                     for s = (%slot-of index id code)
+                                     when (and s (plusp (sbit bits s)))
+                                       return s
+                                     finally (return (%term-slot index uri code))))))
+                    (values (or (and slot (plusp (sbit bits slot)))
+                                (and (find (list uri code) literals
+                                           :test #'equal)
+                                     t))
+                            (and slot
+                                 (aref (term-index-displays index)
+                                       slot))))))))
       (list :status 200 :reason "OK"
             :headers *fhir-content-type*
             :body (if result
@@ -259,25 +364,64 @@
                                                         (or display "")))
                       (%parameters-json "result" '(:boolean . nil)))))))
 
-(defun %valueset-compose (url)
-  (let ((row (postmodern:with-connection *db-spec*
-               (%dynamic-query
-                (format nil "SELECT j::text FROM ~a r ~
-                             WHERE r.j->>'url' = $1 LIMIT 1"
-                        (%qtable (gethash "ValueSet"
-                                          *resource-types*)))
-                (list url)))))
-    (unless row
-      (fhir-error 404 "unknown ValueSet ~a" url))
-    (jaysimd:document-root (jaysimd:parse-document (caar row)))))
+(defun %valueset-compose (url &key version)
+  (multiple-value-bind (url piped) (%parse-canonical url)
+    (let ((json (postmodern:with-connection *db-spec*
+                  (%resolve-canonical "ValueSet" url
+                                      :version (or version piped)))))
+      (jaysimd:document-root (jaysimd:parse-document json)))))
 
-(defun %apply-include (index include bits set literals unloaded)
-  (let* ((system (%string-member include "system"))
-         (system-id (and system
-                         (gethash system (term-index-uri-ids index))))
-         (concepts (jaysimd:json-get include "concept"))
-         (filters (jaysimd:json-get include "filter")))
-    (unless system-id
+(defstruct expand-versions
+  (force (make-hash-table :test #'equal))
+  (system (make-hash-table :test #'equal))
+  (check (make-hash-table :test #'equal))
+  (used '()))
+
+(defun %expand-versions-from-params (params)
+  (let ((ev (make-expand-versions)))
+    (loop for (key . value) in params
+          do (multiple-value-bind (uri version) (%parse-canonical value)
+               (cond ((equal key "force-system-version")
+                      (setf (gethash uri (expand-versions-force ev))
+                            version))
+                     ((equal key "system-version")
+                      (setf (gethash uri (expand-versions-system ev))
+                            version))
+                     ((equal key "check-system-version")
+                      (setf (gethash uri (expand-versions-check ev))
+                            version)))))
+    ev))
+
+(defun %include-system-id (index include ev)
+  (let ((uri (%string-member include "system")))
+    (unless uri
+      (return-from %include-system-id (values nil nil)))
+    (multiple-value-bind (uri piped) (%parse-canonical uri)
+      (let* ((explicit (or piped (%string-member include "version")))
+             (version (or (and ev (gethash uri (expand-versions-force ev)))
+                          explicit
+                          (and ev (gethash uri (expand-versions-system ev)))))
+             (system-id (%term-system-id index uri version)))
+        (when (and system-id ev)
+          (let ((actual (aref (term-index-uri-versions index) system-id))
+                (checked (gethash uri (expand-versions-check ev))))
+            (when (and checked
+                       (not (%version-matches-p actual checked)))
+              (fhir-error 400 "check-system-version ~a|~a failed: ~
+                               the expansion uses version ~a"
+                          uri checked
+                          (if (zerop (length actual)) "<none>" actual)))
+            (pushnew (cons uri actual) (expand-versions-used ev)
+                     :test #'equal)))
+        (values system-id uri)))))
+
+(defun %apply-include (index include bits set literals unloaded
+                       &optional ev)
+  (multiple-value-bind (system-id system)
+      (%include-system-id index include ev)
+    (let* ((concepts (jaysimd:json-get include "concept"))
+           (filters (jaysimd:json-get include "filter")))
+      (unless system-id
       (if (and concepts (eq :array (jaysimd:json-type concepts)))
           (when (plusp set)
             (jaysimd:map-json-array
@@ -286,45 +430,45 @@
                  (when code
                    (vector-push-extend (list system code) literals))))
              concepts))
-          (vector-push-extend system unloaded))
-      (return-from %apply-include))
-    (cond
-      ((and concepts (eq :array (jaysimd:json-type concepts)))
-       (jaysimd:map-json-array
-        (lambda (concept)
-          (let* ((code (%string-member concept "code"))
-                 (slot (and code (%term-slot index system code))))
-            (when slot (setf (sbit bits slot) set))))
-        concepts))
-      ((and filters (eq :array (jaysimd:json-type filters)))
-       (jaysimd:map-json-array
-        (lambda (filter)
-          (let ((property (%string-member filter "property"))
-                (op (%string-member filter "op"))
-                (value (%string-member filter "value")))
-            (unless (and (equal property "concept")
-                         (member op '("is-a" "descendent-of")
-                                 :test #'equal))
-              (fhir-error 400 "unsupported ValueSet filter ~a ~a"
-                          property op))
-            (let ((ancestor (%term-slot index system value)))
-              (when ancestor
-                (dotimes (slot (term-index-count index))
-                  (when (and (= system-id
-                                (aref (term-index-systems index) slot))
-                             (%term-subsumes-p index ancestor slot)
-                             (or (equal op "is-a")
-                                 (/= slot ancestor)))
-                    (setf (sbit bits slot) set)))))))
-        filters))
-      (t                                ; whole system
-       (dotimes (slot (term-index-count index))
-         (when (= system-id (aref (term-index-systems index) slot))
-           (setf (sbit bits slot) set)))))))
+            (vector-push-extend system unloaded))
+        (return-from %apply-include))
+      (cond
+        ((and concepts (eq :array (jaysimd:json-type concepts)))
+         (jaysimd:map-json-array
+          (lambda (concept)
+            (let* ((code (%string-member concept "code"))
+                   ;; by resolved system-id: a uri could re-resolve to another version
+                   (slot (and code (%slot-of index system-id code))))
+              (when slot (setf (sbit bits slot) set))))
+          concepts))
+        ((and filters (eq :array (jaysimd:json-type filters)))
+         (jaysimd:map-json-array
+          (lambda (filter)
+            (let ((property (%string-member filter "property"))
+                  (op (%string-member filter "op"))
+                  (value (%string-member filter "value")))
+              (unless (and (equal property "concept")
+                           (member op '("is-a" "descendent-of")
+                                   :test #'equal))
+                (fhir-error 400 "unsupported ValueSet filter ~a ~a"
+                            property op))
+              (let ((ancestor (%slot-of index system-id value)))
+                (when ancestor
+                  (dotimes (slot (term-index-count index))
+                    (when (and (= system-id
+                                  (aref (term-index-systems index) slot))
+                               (%term-subsumes-p index ancestor slot)
+                               (or (equal op "is-a")
+                                   (/= slot ancestor)))
+                      (setf (sbit bits slot) set)))))))
+          filters))
+        (t                              ; whole system
+         (dotimes (slot (term-index-count index))
+           (when (= system-id (aref (term-index-systems index) slot))
+             (setf (sbit bits slot) set))))))))
 
-(defun %valueset-bitset (index url)
-  (let ((root (%valueset-compose url))
-        (bits (make-array (term-index-count index)
+(defun %compose-bitset (index root url &optional ev)
+  (let ((bits (make-array (term-index-count index)
                           :element-type 'bit :initial-element 0))
         (literals (make-array 0 :adjustable t :fill-pointer t))
         (unloaded (make-array 0 :adjustable t :fill-pointer t)))
@@ -335,20 +479,27 @@
         (when (and includes (eq :array (jaysimd:json-type includes)))
           (jaysimd:map-json-array
            (lambda (include)
-             (%apply-include index include bits 1 literals unloaded))
+             (%apply-include index include bits 1 literals unloaded ev))
            includes)))
       (let ((excludes (jaysimd:json-get compose "exclude")))
         (when (and excludes (eq :array (jaysimd:json-type excludes)))
           (jaysimd:map-json-array
            (lambda (exclude)
-             (%apply-include index exclude bits 0 literals unloaded))
+             (%apply-include index exclude bits 0 literals unloaded ev))
            excludes))))
     (values bits literals unloaded)))
+
+(defun %valueset-bitset (index url &key version ev)
+  (%compose-bitset index (%valueset-compose url :version version)
+                   url ev))
 
 (defun %term-expand (query)
   (let* ((index (%require-index))
          (params (%parse-query-string query))
          (url (%term-required params "url"))
+         (vs-version (cdr (assoc "valueSetVersion" params
+                                 :test #'equal)))
+         (ev (%expand-versions-from-params params))
          (count-param (cdr (assoc "count" params :test #'equal)))
          (limit (if count-param
                     (or (parse-integer count-param :junk-allowed t)
@@ -356,7 +507,7 @@
                     1000))
          (limit limit))
     (multiple-value-bind (bits literals unloaded)
-        (%valueset-bitset index url)
+        (%valueset-bitset index url :version vs-version :ev ev)
       (let ((total (+ (count 1 bits) (length literals))))
         (list
          :status 200 :reason "OK"
@@ -370,11 +521,23 @@
            (when (plusp (length unloaded))
              ;; partial expansion: includes over systems with no loaded
              ;; concepts were skipped; mark it unclosed and name the systems
-             (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],~
-                        \"parameter\":[~{{\"name\":\"excluded-system\",\"valueUri\":\"~a\"}~^,~}],"
-                     (map 'list #'%json-escape
-                          (remove-duplicates (coerce unloaded 'list)
-                                             :test #'equal))))
+             (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],"))
+           (let ((entries
+                   (append
+                    (loop for system in (remove-duplicates
+                                         (coerce unloaded 'list)
+                                         :test #'equal)
+                          collect (format nil "{\"name\":\"excluded-system\",\"valueUri\":\"~a\"}"
+                                          (%json-escape system)))
+                    ;; report the system versions the expansion drew from
+                    (loop for (uri . version) in (expand-versions-used ev)
+                          collect (format nil "{\"name\":\"used-codesystem\",\"valueUri\":\"~a\"}"
+                                          (%json-escape
+                                           (if (plusp (length version))
+                                               (format nil "~a|~a" uri version)
+                                               uri)))))))
+             (when entries
+               (format s "\"parameter\":[~{~a~^,~}]," entries)))
            (write-string "\"contains\":[" s)
            (let ((emitted 0))
              (dotimes (slot (term-index-count index))

@@ -14,6 +14,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :components ((:file "package")
                ;; first: defines the per-tenant dynamic variables
                (:file "tenancy")
+               ;; canonical identity and version resolution
+               (:file "canonical")
                (:file "fhirabend")
                (:file "textquery")
                (:file "search")
