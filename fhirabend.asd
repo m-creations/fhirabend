@@ -34,6 +34,14 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :serial t
   :components ((:file "package")
                (:file "main")
-               (:file "end-to-end"))
+               ;; first: shared server and curl helpers
+               (:file "harness")
+               (:file "ingest")
+               (:file "rest")
+               (:file "search")
+               (:file "export")
+               (:file "terminology")
+               (:file "rbac")
+               (:file "tenancy"))
   :perform (test-op (op c)
              (uiop:symbol-call '#:fhirabend/test '#:run-tests)))

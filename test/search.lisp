@@ -1,0 +1,409 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:fhirabend/test)
+
+(in-suite fhirabend-tests)
+(defun match-count (body)
+  (count-substring "\"mode\":\"match\"" body))
+
+(deftest test-end-to-end-search ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Fam~d" (get-universal-time))))
+        (ensure-server)
+        ;; seed: two patients same family, different gender; one
+        ;; observation referencing the female patient
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",\"gender\":\"female\",\"birthDate\":\"1980-05-12\",\"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                                  (format nil "{\"resourceType\":\"Patient\",\"gender\":\"male\",\"birthDate\":\"1990-11-30\",\"name\":[{\"family\":\"~a\"}]}" fam))))
+            (is (= 200 (curl-rest "POST" "/fhir"
+                                  (format nil "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8867-4\"}]},\"subject\":{\"reference\":\"Patient/~a\"}},\"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}" pid))))
+            ;; multi-criteria AND: family + gender
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&gender=female" fam))
+              (is (= 200 status))
+              (is (search "\"type\":\"searchset\"" body))
+              (is (= 1 (fetch-total body)))
+              (is (= 1 (match-count body)))
+              (is (search "\"gender\": \"female\"" body)))
+            ;; case-insensitive prefix (spec): lowercase prefix matches
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a"
+                                         (string-downcase (subseq fam 0 4))))
+              (is (= 200 status))
+              (is (<= 2 (fetch-total body))))
+            ;; token system|code + comma OR
+            (multiple-value-bind (status body)
+                (curl-rest "GET" "/fhir/Observation?code=http://loinc.org|8867-4,http://loinc.org|9999-9&_count=5")
+              (is (= 200 status))
+              (is (<= 1 (fetch-total body))))
+            ;; date range AND on repeated parameter
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&birthdate=ge1979-01-01&birthdate=lt1985-01-01" fam))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; reference search
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?subject=Patient/~a" pid))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; chained: subject.family, then typed chain
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?subject.family=~a&code=8867-4" fam))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?subject:Patient.birthdate=1980-05-12&code=http://loinc.org|8867-4"))
+              (is (= 200 status))
+              (is (<= 1 (fetch-total body))))
+            ;; _id
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?_id=~a" pid))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; _search POST form body
+            (multiple-value-bind (status body)
+                (curl-rest "POST" "/fhir/Patient/_search"
+                           (format nil "family=~a&gender=male" fam))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body))))
+            ;; _count caps matches, total stays accurate
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_count=1" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (= 1 (match-count body))))
+            ;; unknown parameter -> 400 (strict)
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?not-a-param=x")))
+            ;; unsupported modifier -> 400
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?family:below=x"))))))))
+
+(deftest test-end-to-end-search-modifiers ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let* ((fam (format nil "Mod~d" (get-universal-time)))
+             (code (format nil "modc~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",\"gender\":\"female\",\"birthDate\":\"1970-01-01\",\"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                                  (format nil "{\"resourceType\":\"Patient\",\"gender\":\"male\",\"birthDate\":\"1960-06-15\",\"name\":[{\"family\":\"~a\"}]}" fam))))
+            (is (= 200 (curl-rest "POST" "/fhir"
+                                  (format nil "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"coding\":[{\"code\":\"~a\"}]},\"subject\":{\"reference\":\"Patient/~a\"}},\"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}" code pid))))
+            ;; _sort ascending / descending by birthdate
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=birthdate" fam))
+              (is (= 200 status))
+              (is (< (search "1960-06-15" body) (search "1970-01-01" body))))
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=-birthdate" fam))
+              (is (= 200 status))
+              (is (< (search "1970-01-01" body) (search "1960-06-15" body))))
+            ;; _count=0: total only, no entries
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_count=0" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (zerop (match-count body))))
+            ;; _total=none: no total member
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_total=none" fam))
+              (is (= 200 status))
+              (is (null (search "\"total\":" body))))
+            ;; _elements: projection + SUBSETTED, name gone
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_elements=gender" fam))
+              (is (= 200 status))
+              (is (search "SUBSETTED" body))
+              (is (null (search fam (subseq body (search "\"entry\"" body))))))
+            ;; _maxresults: truncation + outcome entry
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_maxresults=1" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (= 1 (match-count body)))
+              (is (search "\"mode\":\"outcome\"" body))
+              (is (search "truncated" body)))
+            ;; _include: observation search pulls the patient in
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Observation?code=~a&_include=Observation:subject" code))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body)))
+              (is (= 1 (count-substring "\"mode\":\"include\"" body)))
+              (is (search fam body)))
+            ;; _revinclude: patient search pulls the observation in
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_revinclude=Observation:subject" fam))
+              (is (= 200 status))
+              (is (= 2 (fetch-total body)))
+              (is (= 1 (count-substring "\"mode\":\"include\"" body)))
+              (is (search code body)))
+            ;; errors
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?_sort=nope")))
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?_include=Observation:subject")))
+            (is (= 400 (curl-rest "GET" "/fhir/Patient?_total=sometimes"))))))))
+
+(deftest test-end-to-end-text-search ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Txt~d" (get-universal-time))))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Johnathan\"]}],\"text\":{\"status\":\"generated\",\"div\":\"<div>narrative for ~a</div>\"}}" fam fam))))
+        ;; _content: whole-resource contains, case-insensitive
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?_content=~a"
+                                     (string-downcase fam)))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; _text: narrative only
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?_text=narrative%20for%20~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; name:text is full-text: a whole word matches, a fragment does not
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name:text=Johnathan&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name:text=ohnathan&family=~a" fam))
+          (is (= 200 status))
+          (is (= 0 (fetch-total body))))
+        ;; token :text — Observation code.text contains
+        (is (= 201 (curl-rest "POST" "/fhir/Observation"
+                              (format nil "{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"~a special assay\"}}" fam)))
+            "seed observation")
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Observation?code:text=~a%20special" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body)))))))
+
+(deftest test-text-query-grammar ()
+  (flet ((q (s) (fhirabend::text-query-to-tsquery s)))
+    (is (equal "'blood'" (q "blood")))
+    ;; juxtaposition is AND (OData's implicit-AND rule)
+    (is (equal (q "blood pressure") (q "blood AND pressure")))
+    (is (equal "('blood' | 'urine')" (q "blood OR urine")))
+    (is (equal "!'glucose'" (q "NOT glucose")))
+    ;; parentheses beat the default left-to-right grouping
+    (is (equal "(('blood' | 'urine') & 'pressure')"
+               (q "(blood OR urine) AND pressure")))
+    ;; quoted phrase becomes the tsquery FOLLOWED BY operator
+    (is (equal "('blood' <-> 'pressure')" (q "\"blood pressure\"")))
+    ;; operator characters inside a value stay literal lexemes
+    (is (equal "('a' & '&')" (q "a &")))
+    (is (equal "''';'" (q "';")))
+    ;; malformed queries signal, so the compiler can answer 400
+    (dolist (bad '("" "(blood" "blood)" "AND blood" "blood AND" "\"x"))
+      (is (handler-case (progn (q bad) nil)
+            (fhirabend::text-query-error () t))
+          "expected a text-query error"))))
+
+(deftest test-end-to-end-fulltext ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((word (format nil "Zephyrine~d" (get-universal-time))))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Quintus\"]}]}" word))))
+        (flet ((total (query)
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/Patient?_content=~a"
+                                              (url-encode query)))
+                   (is (= 200 status))
+                   (fetch-total body))))
+          ;; whole word matches, a prefix of it does not
+          (is (= 1 (total word)))
+          (is (= 0 (total (subseq word 0 6))))
+          ;; booleans
+          (is (= 1 (total (format nil "~a AND Quintus" word))))
+          (is (= 1 (total (format nil "~a OR Nonexistentzzz" word))))
+          (is (= 0 (total (format nil "~a AND Nonexistentzzz" word))))
+          (is (= 0 (total (format nil "~a NOT Quintus" word))))
+          (is (= 1 (total (format nil "(~a OR Nonexistentzzz) AND Quintus" word)))))
+        ;; a malformed query is a 400, not a 500
+        (multiple-value-bind (status body)
+            (curl-rest "GET" "/fhir/Patient?_content=%28unbalanced")
+          (is (= 400 status))
+          (is (search "text search query" body))))))
+
+(deftest test-end-to-end-string-folding ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (fam (format nil "Wüterich~d" stamp))
+             (folded (format nil "Wuterich~d" stamp)))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Zoë\"]}],\"address\":[{\"line\":[\"221B Baker Street\"],\"city\":\"Köln\"}]}" fam))))
+        (flet ((total (query)
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/Patient?~a" query))
+                   (is (= 200 status))
+                   (fetch-total body))))
+          ;; the accented value, queried with and without accents
+          (is (= 1 (total (format nil "family=~a" (url-encode fam)))))
+          (is (= 1 (total (format nil "family=~a" (url-encode folded)))))
+          ;; case-insensitive, and a prefix of the word (plusp: earlier runs
+          ;; leave matching rows in the table)
+          (is (plusp (total (format nil "family=~a"
+                                    (url-encode (string-downcase (subseq fam 0 5)))))))
+          ;; decision 5: a word inside a longer field value
+          (is (plusp (total (format nil "address=~a" (url-encode "Street")))))
+          ;; folded city
+          (is (plusp (total (format nil "address=~a" (url-encode "Koln")))))
+          ;; :exact is accent- and case-sensitive
+          (is (= 1 (total (format nil "family:exact=~a" (url-encode fam)))))
+          (is (= 0 (total (format nil "family:exact=~a"
+                                  (url-encode (string-downcase fam))))))))))
+
+(deftest test-end-to-end-score ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((word (format nil "Scorable~d" (get-universal-time))))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}" word))))
+        ;; FTS query -> a score in [0,1]
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?_content=~a" word))
+          (is (= 200 status))
+          (let ((pos (search "\"score\":" body)))
+            (is pos "FTS search must carry search.score")
+            (when pos
+              ;; read to the JSON delimiter by hand: READ-FROM-STRING would take
+              ;; #\} as part of a symbol
+              (let* ((start (+ pos 8))
+                     (end (position-if-not
+                           (lambda (ch) (or (digit-char-p ch) (char= ch #\.)))
+                           body :start start))
+                     (score (with-standard-io-syntax
+                              (let ((*read-default-float-format* 'double-float))
+                                (read-from-string body nil nil
+                                                  :start start :end end)))))
+                (is (and (numberp score) (<= 0 score 1))
+                    "score must be within [0,1]")))))
+        ;; non-FTS query -> no score at all
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?family=~a" word))
+          (is (= 200 status))
+          (is (not (search "\"score\":" body))
+              "a non-FTS match must not carry an invented score"))
+        ;; _sort=_score needs an FTS parameter
+        (is (= 200 (curl-rest "GET" (format nil "/fhir/Patient?_content=~a&_sort=_score" word))))
+        (is (= 400 (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=_score" word)))))))
+(deftest test-end-to-end-string-search-quoting ()
+  ;; a string search value with an apostrophe must match, not error
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "O'Q~d" (get-universal-time))))
+        (ensure-server)
+        (post-string (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}" fam))
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?family=~a"
+                                     (uiop:run-program
+                                      (list "python3" "-c"
+                                            (format nil "import urllib.parse;print(urllib.parse.quote(~s),end='')" fam))
+                                      :output '(:string :stripped t))))
+          (is (= 200 status))
+          (is (<= 1 (fetch-total body))))
+        ;; injection attempt is inert: table still there, request 200
+        (multiple-value-bind (status body)
+            (curl-rest "GET" "/fhir/Patient?family=x%27%3B%20DROP%20TABLE%20r4.patient%3B--")
+          (declare (ignore body))
+          (is (= 200 status)))
+        (is (postmodern:with-connection fhirabend:*db-spec*
+              (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL"
+                                :single))))))
+
+(deftest test-end-to-end-string-trigram ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Trg~d" (get-universal-time))))
+        (ensure-server)
+        (post-string (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\",\"given\":[\"Winston\"]}]}" fam))
+        ;; prefix (default): matches start of any name value
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; given is a value under name.** too — prefix hits it
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name=Winsto&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; :contains substring
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name:contains=insto&family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body))))
+        ;; a prefix that is not at a value boundary must not match
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?name=insto&family=~a" fam))
+          (is (= 200 status))
+          (is (= 0 (fetch-total body))))
+        ;; apostrophe on the single-seg path: bound param, inert
+        (is (= 200 (curl-rest "GET" "/fhir/Patient?name=O%27Brien")))
+        (is (= 200 (curl-rest "GET" "/fhir/Patient?name=x%27%3B%20DROP%20TABLE%20r4.patient%3B--")))
+        (is (postmodern:with-connection fhirabend:*db-spec*
+              (postmodern:query "SELECT to_regclass('r4.patient') IS NOT NULL" :single))))))
+(deftest test-end-to-end-auto-index ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      ;; the _content candidate is the tsvector GIN
+      (let ((idx "observation_content_tsv")
+            (saved-t fhirabend::*auto-index-threshold*)
+            (saved-r fhirabend::*auto-index-min-rows*))
+        (ensure-server)
+        ;; setf (not let): search worker threads do not inherit a dynamic
+        ;; binding
+        (setf fhirabend::*auto-index-threshold* 5
+              fhirabend::*auto-index-min-rows* 1000)
+        (unwind-protect
+             (progn
+               ;; clean slate for this candidate
+               (postmodern:with-connection fhirabend:*db-spec*
+                 (postmodern:query
+                  (format nil "DROP INDEX IF EXISTS r4.~a" idx)))
+               (sb-thread:with-mutex (fhirabend::*index-lock*)
+                 (remhash idx fhirabend::*index-usage*)
+                 (remhash idx fhirabend::*index-inflight*))
+               ;; the min-rows gate reads planner stats: seed past the bar and
+               ;; ANALYZE
+               (postmodern:with-connection fhirabend:*db-spec*
+                 (postmodern:query
+                  "INSERT INTO r4.observation (id, j)
+                   SELECT gen_random_uuid(),
+                          '{\"resourceType\":\"Observation\",\"status\":\"final\",\"code\":{\"text\":\"autoindex-seed\"}}'::jsonb
+                   FROM generate_series(1, 1200)")
+                 (postmodern:query "ANALYZE r4.observation"))
+               (dotimes (i 8)
+                 (curl-rest "GET" "/fhir/Observation?_content=blood&_count=1"))
+               ;; the CONCURRENTLY build runs off-thread; the audit endpoint
+               ;; records the index only after the build completes
+               (let ((created
+                       (loop repeat 60
+                             for body = (nth-value 1 (curl-rest "GET" "/fhir/$auto-index-status"))
+                             when (search idx body) return t
+                             do (sleep 0.5))))
+                 (is created "auto-index did not build the content FTS index")
+                 ;; and the index really exists in PG
+                 (is (postmodern:with-connection fhirabend:*db-spec*
+                       (postmodern:query
+                        "SELECT 1 FROM pg_indexes WHERE schemaname='r4' AND indexname=$1"
+                        idx :single)))))
+          (setf fhirabend::*auto-index-threshold* saved-t
+                fhirabend::*auto-index-min-rows* saved-r)
+          (postmodern:with-connection fhirabend:*db-spec*
+            (postmodern:query
+             "DELETE FROM r4.observation
+              WHERE j->'code'->>'text' = 'autoindex-seed'")
+            (postmodern:query "ANALYZE r4.observation"))))))

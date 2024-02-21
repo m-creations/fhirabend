@@ -4,3 +4,4 @@ var/
 config/tenants/*/
 dev/data/
 dev/run/
+data/snomed/
