@@ -23,6 +23,9 @@
   (displays nil :type simple-vector :read-only t)
   (entries nil :type (simple-array (unsigned-byte 32) (*)) :read-only t)
   (exits nil :type (simple-array (unsigned-byte 32) (*)) :read-only t)
+  ;; DAG systems (any concept with more than one parent) get a sorted
+  ;; ancestor-closure array per dense id; tree systems keep NIL here
+  (ancestors nil :type simple-vector :read-only t)
   (count 0 :type fixnum :read-only t))
 
 (defun %term-key (system-id code)
@@ -81,6 +84,10 @@
                (eq :array (jaysimd:json-type concepts)))
       (let ((system-id (%ensure-uri url version name status)))
         (%dynamic-query
+         (format nil "DELETE FROM ~a.term_edge ~
+                      WHERE system_id = $1" *schema*)
+         (list system-id))
+        (%dynamic-query
          (format nil "DELETE FROM ~a.term_concept ~
                       WHERE system_id = $1" *schema*)
          (list system-id))
@@ -89,17 +96,27 @@
          (lambda (code display parent)
            (%dynamic-query
             (format nil "INSERT INTO ~a.term_concept ~
-                           (system_id, code, display, parent_code) ~
-                         VALUES ($1, $2, $3, $4) ~
+                           (system_id, code, display) ~
+                         VALUES ($1, $2, $3) ~
                          ON CONFLICT (system_id, code) DO UPDATE ~
-                           SET display = EXCLUDED.display, ~
-                               parent_code = EXCLUDED.parent_code"
+                           SET display = EXCLUDED.display"
                     *schema*)
-            (list system-id code (or display :null)
-                  (or parent :null)))))
+            (list system-id code (or display :null)))
+           (when parent
+             (%dynamic-query
+              (format nil "INSERT INTO ~a.term_edge ~
+                             (system_id, child_code, parent_code) ~
+                           VALUES ($1, $2, $3) ~
+                           ON CONFLICT DO NOTHING" *schema*)
+              (list system-id code parent)))))
         system-id))))
 
 (defun %remove-term-system (url version)
+  (%dynamic-query
+   (format nil "DELETE FROM ~a.term_edge e USING ~a.term_uri u ~
+                WHERE e.system_id = u.id ~
+                  AND u.uri = $1 AND u.version = $2" *schema* *schema*)
+   (list url (or version "")))
   (%dynamic-query
    (format nil "DELETE FROM ~a.term_concept c USING ~a.term_uri u ~
                 WHERE c.system_id = u.id ~
@@ -133,11 +150,15 @@
              (push id (gethash uri uri-index)))
     (let* ((rows (%dynamic-query
                   (format nil "SELECT system_id, code, ~
-                                      COALESCE(display,''), ~
-                                      COALESCE(parent_code,'') ~
+                                      COALESCE(display,'') ~
                                FROM ~a.term_concept ~
                                ORDER BY system_id, code" *schema*)
                   '()))
+           (edge-rows (%dynamic-query
+                       (format nil "SELECT system_id, child_code, ~
+                                           parent_code ~
+                                    FROM ~a.term_edge" *schema*)
+                       '()))
            (n (length rows))
            (keys (mapcar (lambda (row)
                            (%term-key (first row) (second row)))
@@ -146,31 +167,43 @@
            (systems (make-array n :element-type '(unsigned-byte 32)))
            (codes (make-array n :initial-element nil))
            (displays (make-array n :initial-element nil))
-           (parents (make-array n :initial-element nil))
            (entries (make-array n :element-type '(unsigned-byte 32)))
            (exits (make-array n :element-type '(unsigned-byte 32)))
+           (ancestors (make-array n :initial-element nil))
            (children (make-array n :initial-element '()))
-           (roots '()))
-      (loop for (system-id code display parent) in rows
+           (parent-slots (make-array n :initial-element '()))
+           (dag-systems (make-hash-table)))
+      (loop for (system-id code display) in rows
             for slot = (perfect-hash:lookup
                         phash (%term-key system-id code))
             do (setf (aref systems slot) system-id
                      (aref codes slot) code
-                     (aref displays slot) display
-                     (aref parents slot)
-                     (unless (zerop (length parent)) parent)))
-      ;; adjacency + roots, then preorder interval labels
+                     (aref displays slot) display))
+      (flet ((slot-of (system-id code)
+               (let ((slot (perfect-hash:lookup
+                            phash (%term-key system-id code))))
+                 (when (and slot
+                            (= system-id (aref systems slot))
+                            (equal code (aref codes slot)))
+                   slot))))
+        ;; adjacency from term_edge; edges naming unknown codes are ignored
+        (loop for (system-id child parent) in edge-rows
+              for cslot = (slot-of system-id child)
+              for pslot = (slot-of system-id parent)
+              when (and cslot pslot)
+                do (push pslot (aref parent-slots cslot))
+                   (push cslot (aref children pslot))))
+      ;; a concept with more than one parent makes its system a DAG
       (dotimes (slot n)
-        (let ((parent (aref parents slot)))
-          (if parent
-              (let ((pslot (perfect-hash:lookup
-                            phash (%term-key (aref systems slot)
-                                             parent))))
-                (if pslot
-                    (push slot (aref children pslot))
-                    (push slot roots)))
-              (push slot roots))))
-      (let ((counter 0))
+        (when (rest (aref parent-slots slot))
+          (setf (gethash (aref systems slot) dag-systems) t)))
+      ;; tree systems: preorder interval labels
+      (let ((counter 0)
+            (roots '()))
+        (dotimes (slot n)
+          (unless (or (gethash (aref systems slot) dag-systems)
+                      (aref parent-slots slot))
+            (push slot roots)))
         (labels ((visit (slot)
                    ;; iterative DFS to survive deep hierarchies
                    (let ((stack (list (cons slot :enter))))
@@ -188,6 +221,44 @@
                                    (setf (aref exits s) counter))))))))
           (dolist (root roots)
             (visit root))))
+      ;; DAG systems: per-concept sorted ancestor closure, memoised
+      ;; iterative post-order over the parent relation
+      (let ((done (make-array n :element-type 'bit :initial-element 0)))
+        (flet ((closure (start)
+                 (let ((stack (list start)))
+                   (loop while stack
+                         do (let* ((s (first stack))
+                                   (pending
+                                     (remove-if
+                                      (lambda (p)
+                                        (or (plusp (sbit done p))
+                                            ;; cycle guard: a parent already on the stack
+                                            (member p stack)))
+                                      (aref parent-slots s))))
+                              (cond
+                                ((plusp (sbit done s)) (pop stack))
+                                (pending
+                                 (dolist (p pending) (push p stack)))
+                                (t
+                                 (let ((set '()))
+                                   (dolist (p (aref parent-slots s))
+                                     (push p set)
+                                     (loop for a across
+                                               (or (aref ancestors p) #())
+                                           do (push a set)))
+                                   (let ((v (sort (delete-duplicates set)
+                                                  #'<)))
+                                     (setf (aref ancestors s)
+                                           (make-array
+                                            (length v)
+                                            :element-type '(unsigned-byte 32)
+                                            :initial-contents v))))
+                                 (setf (sbit done s) 1)
+                                 (pop stack))))))))
+          (dotimes (slot n)
+            (when (and (gethash (aref systems slot) dag-systems)
+                       (zerop (sbit done slot)))
+              (closure slot)))))
       (let ((index (%make-term-index :uris uris :uri-names uri-names
                                      :uri-versions uri-versions
                                      :uri-statuses uri-statuses
@@ -196,6 +267,7 @@
                                      :systems systems :codes codes
                                      :displays displays
                                      :entries entries :exits exits
+                                     :ancestors ancestors
                                      :count n))
             (tenant (%effective-tenant)))
         (if tenant
@@ -273,11 +345,27 @@
     (when system-id
       (%slot-of index system-id code))))
 
+(defun %sorted-member-p (x array)
+  (declare (type (simple-array (unsigned-byte 32) (*)) array)
+           (type fixnum x))
+  (let ((lo 0) (hi (length array)))
+    (loop while (< lo hi)
+          do (let* ((mid (ash (+ lo hi) -1))
+                    (v (aref array mid)))
+               (cond ((= v x) (return t))
+                     ((< v x) (setf lo (1+ mid)))
+                     (t (setf hi mid)))))))
+
 (defun %term-subsumes-p (index ancestor descendant)
-  (let ((entries (term-index-entries index)))
-    (and (<= (aref entries ancestor) (aref entries descendant))
-         (< (aref entries descendant)
-            (aref (term-index-exits index) ancestor)))))
+  (or (= ancestor descendant)
+      (let ((closure (aref (term-index-ancestors index) descendant)))
+        (if closure
+            (%sorted-member-p ancestor closure)
+            (let ((entries (term-index-entries index)))
+              (and (<= (aref entries ancestor)
+                       (aref entries descendant))
+                   (< (aref entries descendant)
+                      (aref (term-index-exits index) ancestor))))))))
 
 (defun %term-required (query-alist name)
   (or (cdr (assoc name query-alist :test #'equal))
@@ -297,6 +385,8 @@
                (ecase type
                  (:string (format s "{\"name\":\"~a\",\"valueString\":\"~a\"}"
                                   name (%json-escape v)))
+                 (:code (format s "{\"name\":\"~a\",\"valueCode\":\"~a\"}"
+                                name (%json-escape v)))
                  (:boolean (format s "{\"name\":\"~a\",\"valueBoolean\":~a}"
                                    name (if v "true" "false"))))))
     (write-string "]}" s)))
@@ -320,6 +410,34 @@
                                 (if (plusp (length name)) name system)))
                  "display" (cons :string
                                  (aref (term-index-displays index) slot))))))
+
+(defun %term-subsumes (query)
+  (let* ((index (%require-index))
+         (params (%parse-query-string query))
+         (system (%term-required params "system"))
+         (version (cdr (assoc "version" params :test #'equal)))
+         (code-a (%term-required params "codeA"))
+         (code-b (%term-required params "codeB"))
+         (system-id (or (%term-system-id index system version)
+                        (fhir-error 404 "system ~a not loaded"
+                                    system)))
+         (slot-a (or (%slot-of index system-id code-a)
+                     (fhir-error 404 "code ~a not found in system ~a"
+                                 code-a system)))
+         (slot-b (or (%slot-of index system-id code-b)
+                     (fhir-error 404 "code ~a not found in system ~a"
+                                 code-b system))))
+    (list :status 200 :reason "OK"
+          :headers *fhir-content-type*
+          :body (%parameters-json
+                 "outcome"
+                 (cons :code
+                       (cond ((= slot-a slot-b) "equivalent")
+                             ((%term-subsumes-p index slot-a slot-b)
+                              "subsumes")
+                             ((%term-subsumes-p index slot-b slot-a)
+                              "subsumed-by")
+                             (t "not-subsumed")))))))
 
 (defun %term-validate-code (rtype query)
   (let* ((index (%require-index))
