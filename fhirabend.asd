@@ -24,7 +24,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "importers")
                (:file "autoindex")
                (:file "export")
-               (:file "terminology"))
+               (:file "terminology")
+               (:file "snomed"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))
 
 (defsystem "fhirabend/test"

@@ -54,8 +54,26 @@
                (or (null pre) (plusp (length pre))))
       (values (mapcar #'parse-integer parts) pre))))
 
+(defun %sct-version-p (v)
+  (let ((prefix "http://snomed.info/sct/"))
+    (when (and (> (length v) (length prefix))
+               (string= prefix v :end2 (length prefix)))
+      (let* ((tail (subseq v (length prefix)))
+             (slash (position #\/ tail)))
+        (when slash
+          (let ((module (subseq tail 0 slash))
+                (rest (subseq tail slash)))
+            (when (and (> (length rest) 9)
+                       (string= "/version/" rest :end2 9))
+              (let ((date (subseq rest 9)))
+                (when (and (= 8 (length date))
+                           (%all-digits-p date)
+                           (%all-digits-p module))
+                  (values module date))))))))))
+
 (defun %version-scheme (v)
   (cond ((%iso-date-p v) :iso-date)
+        ((%sct-version-p v) (list :sct-uri (%sct-version-p v)))
         ((%parse-dotted v) :dotted)
         (t nil)))
 
@@ -102,10 +120,12 @@
             finally (return (%prerelease< pa pb))))))
 
 (defun %version< (a b scheme)
-  (ecase scheme
+  (ecase (if (consp scheme) (first scheme) scheme)
     (:dotted (%dotted< a b))
     (:iso-date (string< a b))
-    (:alpha (string< a b))))
+    (:alpha (string< a b))
+    (:sct-uri (string< (nth-value 1 (%sct-version-p a))
+                       (nth-value 1 (%sct-version-p b))))))
 
 (defun %algorithm-scheme (algorithm)
   (cond ((null algorithm) nil)
@@ -131,12 +151,13 @@
                  ((eq s :iso-date-or-dotted)
                   (if (every #'%iso-date-p versions) :iso-date :dotted))
                  (s s)
-                 (t ;; auto-detect: one uniform scheme or refuse
+                 (t ;; auto-detect: one uniform scheme or refuse —
+                    ;; EQUAL so (:sct-uri module) separates editions
                   (let ((schemes (mapcar (lambda (v)
                                            (and v (%version-scheme v)))
                                          versions)))
                     (unless (and (first schemes)
-                                 (every (lambda (x) (eq x (first schemes)))
+                                 (every (lambda (x) (equal x (first schemes)))
                                         schemes))
                       (fhir-error 412 "cannot determine the latest ~
                         version of ~a: candidate versions ~{~s~^, ~} ~

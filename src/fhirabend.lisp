@@ -471,24 +471,29 @@
     (let ((row (postmodern:with-connection *db-spec*
                  (first (%dynamic-query
                          (format nil "SELECT j->>'url', ~
-                                             COALESCE(j->>'version','') ~
+                                             COALESCE(j->>'version',''), ~
+                                             j->>'content' ~
                                       FROM ~a WHERE id = $1"
                                  (%qtable (gethash rtype *resource-types*)))
                          (list id))))))
       (when (and row (stringp (first row)))
         (cons (first row) (second row))))))
 
+(defun %not-present-p (root)
+  (equal "not-present" (%string-member root "content")))
+
 (defun %after-terminology-write (rtype body old-canonical)
   (when (equal rtype "CodeSystem")
     (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
       (postmodern:with-connection *db-spec*
-        (let ((new (cons (%string-member root "url")
-                         (or (%string-member root "version") ""))))
-          (when (and old-canonical (car old-canonical)
-                     (not (equal old-canonical new)))
-            (%remove-term-system (car old-canonical)
-                                 (cdr old-canonical)))
-          (%extract-codesystem root))
+        (unless (%not-present-p root)
+          (let ((new (cons (%string-member root "url")
+                           (or (%string-member root "version") ""))))
+            (when (and old-canonical (car old-canonical)
+                       (not (equal old-canonical new)))
+              (%remove-term-system (car old-canonical)
+                                   (cdr old-canonical)))
+            (%extract-codesystem root)))
         (%compile-terminology)))))
 
 (defun %after-terminology-delete (rtype old-canonical)
@@ -620,6 +625,15 @@
      (list :status 200 :reason "OK"
            :headers '(("Content-Type" . "application/json"))
            :body (format nil "{\"concepts\":~d}" (load-terminology))))
+    ((and (equal method "POST") (equal rtype "$compile-terminology")
+          (null id))
+     (%rbac-require-system)
+     ;; compile only: picks up term rows a loader wrote directly, without
+     ;; re-extracting every stored CodeSystem
+     (list :status 200 :reason "OK"
+           :headers '(("Content-Type" . "application/json"))
+           :body (format nil "{\"concepts\":~d}"
+                         (compile-terminology))))
     ((and (equal method "GET") (equal rtype "CodeSystem")
           (equal id "$lookup") (null sub))
      (%rbac-require (%rbac-plan "CodeSystem") :read "CodeSystem")

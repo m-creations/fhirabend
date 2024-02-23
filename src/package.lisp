@@ -10,6 +10,7 @@
            #:*export-spool-dir*
            #:load-terminology
            #:compile-terminology
+           #:load-snomed
            #:auto-index-report
            #:promote-content-column
            #:*auto-index*
