@@ -510,28 +510,31 @@
                             version)))))
     ev))
 
+(defun %resolved-system-id (index uri explicit ev)
+  (let* ((version (or (and ev (gethash uri (expand-versions-force ev)))
+                      explicit
+                      (and ev (gethash uri (expand-versions-system ev)))))
+         (system-id (%term-system-id index uri version)))
+    (when (and system-id ev)
+      (let ((actual (aref (term-index-uri-versions index) system-id))
+            (checked (gethash uri (expand-versions-check ev))))
+        (when (and checked
+                   (not (%version-matches-p actual checked)))
+          (fhir-error 400 "check-system-version ~a|~a failed: ~
+                           the expansion uses version ~a"
+                      uri checked
+                      (if (zerop (length actual)) "<none>" actual)))
+        (pushnew (cons uri actual) (expand-versions-used ev)
+                 :test #'equal)))
+    system-id))
+
 (defun %include-system-id (index include ev)
   (let ((uri (%string-member include "system")))
     (unless uri
       (return-from %include-system-id (values nil nil)))
     (multiple-value-bind (uri piped) (%parse-canonical uri)
-      (let* ((explicit (or piped (%string-member include "version")))
-             (version (or (and ev (gethash uri (expand-versions-force ev)))
-                          explicit
-                          (and ev (gethash uri (expand-versions-system ev)))))
-             (system-id (%term-system-id index uri version)))
-        (when (and system-id ev)
-          (let ((actual (aref (term-index-uri-versions index) system-id))
-                (checked (gethash uri (expand-versions-check ev))))
-            (when (and checked
-                       (not (%version-matches-p actual checked)))
-              (fhir-error 400 "check-system-version ~a|~a failed: ~
-                               the expansion uses version ~a"
-                          uri checked
-                          (if (zerop (length actual)) "<none>" actual)))
-            (pushnew (cons uri actual) (expand-versions-used ev)
-                     :test #'equal)))
-        (values system-id uri)))))
+      (let ((explicit (or piped (%string-member include "version"))))
+        (values (%resolved-system-id index uri explicit ev) uri)))))
 
 (defun %apply-include (index include bits set literals unloaded
                        &optional ev)
@@ -565,20 +568,28 @@
             (let ((property (%string-member filter "property"))
                   (op (%string-member filter "op"))
                   (value (%string-member filter "value")))
-              (unless (and (equal property "concept")
-                           (member op '("is-a" "descendent-of")
-                                   :test #'equal))
-                (fhir-error 400 "unsupported ValueSet filter ~a ~a"
-                            property op))
-              (let ((ancestor (%slot-of index system-id value)))
-                (when ancestor
-                  (dotimes (slot (term-index-count index))
-                    (when (and (= system-id
-                                  (aref (term-index-systems index) slot))
-                               (%term-subsumes-p index ancestor slot)
-                               (or (equal op "is-a")
-                                   (/= slot ancestor)))
-                      (setf (sbit bits slot) set)))))))
+              (cond
+                ((and (equal property "concept")
+                      (member op '("is-a" "descendent-of")
+                              :test #'equal))
+                 (let ((ancestor (%slot-of index system-id value)))
+                   (when ancestor
+                     (dotimes (slot (term-index-count index))
+                       (when (and (= system-id
+                                     (aref (term-index-systems index) slot))
+                                  (%term-subsumes-p index ancestor slot)
+                                  (or (equal op "is-a")
+                                      (/= slot ancestor)))
+                         (setf (sbit bits slot) set))))))
+                ;; ECL constraint filter
+                ((and (equal property "constraint") (equal op "="))
+                 (let ((ecl-bits (%eval-ecl index system-id
+                                            (%parse-ecl value))))
+                   (dotimes (slot (term-index-count index))
+                     (when (plusp (sbit ecl-bits slot))
+                       (setf (sbit bits slot) set)))))
+                (t (fhir-error 400 "unsupported ValueSet filter ~a ~a"
+                               property op)))))
           filters))
         (t                              ; whole system
          (dotimes (slot (term-index-count index))
@@ -608,8 +619,10 @@
     (values bits literals unloaded)))
 
 (defun %valueset-bitset (index url &key version ev)
-  (%compose-bitset index (%valueset-compose url :version version)
-                   url ev))
+  (if (%parse-implicit-valueset url)
+      (%implicit-valueset-bitset index url :version version :ev ev)
+      (%compose-bitset index (%valueset-compose url :version version)
+                       url ev)))
 
 (defun %term-expand (query)
   (let* ((index (%require-index))

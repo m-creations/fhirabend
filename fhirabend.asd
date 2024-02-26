@@ -25,6 +25,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "autoindex")
                (:file "export")
                (:file "terminology")
+               (:file "ecl")
                (:file "snomed"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))
 
