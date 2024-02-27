@@ -23,6 +23,8 @@ if [ "$SRC" = "--from-corpus" ]; then
     python3 "$HERE/gen-loinc-codesystem.py" --from-server "$BASE_URL" \
             > "$WORK/loinc.json"
 else
+    # release version from the file name (Loinc_2.82.zip -> 2.82)
+    VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1)
     case "$SRC" in
         *.zip)
             # a LOINC release zip: use the main table
@@ -31,7 +33,7 @@ else
             ;;
     esac
     python3 "$HERE/gen-loinc-codesystem.py" --from-csv "$SRC" \
-            > "$WORK/loinc.json"
+            ${VERSION:+--version "$VERSION"} > "$WORK/loinc.json"
 fi
 
 SIZE=$(stat -c%s "$WORK/loinc.json")

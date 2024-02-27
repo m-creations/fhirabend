@@ -8,6 +8,22 @@
   (let ((tenant (%effective-tenant)))
     (if tenant (tenant-term-index tenant) *term-index*)))
 
+(defvar *vs-cache-bytes* (* 256 1024 1024))
+
+(defvar *vs-compute* nil)
+
+(defun %vs-provider (key)
+  (declare (ignore key))
+  (let ((data (funcall *vs-compute*)))
+    (values data
+            (etypecase data
+              (simple-bit-vector (ceiling (length data) 8))
+              (string (length data))))))
+
+(defun %vs-fetch (index key compute)
+  (let ((*vs-compute* compute))
+    (cacle:cache-fetch (term-index-vs-cache index) key)))
+
 (defstruct (term-index (:constructor %make-term-index))
   (uris nil :type simple-vector :read-only t)       ; system-id -> uri
   (uri-names nil :type simple-vector :read-only t)  ; system-id -> name
@@ -26,6 +42,11 @@
   ;; DAG systems (any concept with more than one parent) get a sorted
   ;; ancestor-closure array per dense id; tree systems keep NIL here
   (ancestors nil :type simple-vector :read-only t)
+  ;; ValueSet cache: bitsets and rendered $expand bodies, byte-bounded
+  ;; LRU; it dies with the index. Callers never mutate a bitset.
+  (vs-cache (cacle:make-cache *vs-cache-bytes* #'%vs-provider
+                              :policy :lru :test #'equal)
+            :type cacle:cache :read-only t)
   (count 0 :type fixnum :read-only t))
 
 (defun %term-key (system-id code)
@@ -637,43 +658,55 @@
                         (fhir-error 400 "invalid count ~a" count-param))
                     1000))
          (limit limit))
-    (multiple-value-bind (bits literals unloaded)
+    (multiple-value-bind (bits literals unloaded cache-key)
         (%valueset-bitset index url :version vs-version :ev ev)
-      (let ((total (+ (count 1 bits) (length literals))))
-        (list
-         :status 200 :reason "OK"
-         :headers *fhir-content-type*
-         :body
-         (with-output-to-string (s)
-           (format s "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",~
-                      \"expansion\":{\"identifier\":\"urn:uuid:~a\",~
-                      \"timestamp\":\"~a\",\"total\":~d,"
-                   (%json-escape url) (%v4-uuid) (%iso-now) total)
-           (when (plusp (length unloaded))
-             ;; partial expansion: includes over systems with no loaded
-             ;; concepts were skipped; mark it unclosed and name the systems
-             (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],"))
-           (let ((entries
-                   (append
-                    (loop for system in (remove-duplicates
-                                         (coerce unloaded 'list)
-                                         :test #'equal)
-                          collect (format nil "{\"name\":\"excluded-system\",\"valueUri\":\"~a\"}"
-                                          (%json-escape system)))
-                    ;; report the system versions the expansion drew from
-                    (loop for (uri . version) in (expand-versions-used ev)
-                          collect (format nil "{\"name\":\"used-codesystem\",\"valueUri\":\"~a\"}"
-                                          (%json-escape
-                                           (if (plusp (length version))
-                                               (format nil "~a|~a" uri version)
-                                               uri)))))))
-             (when entries
-               (format s "\"parameter\":[~{~a~^,~}]," entries)))
-           (write-string "\"contains\":[" s)
-           (let ((emitted 0))
-             (dotimes (slot (term-index-count index))
-               (when (and (plusp (sbit bits slot)) (< emitted limit))
-                 (when (plusp emitted) (write-char #\, s))
+      (list
+       :status 200 :reason "OK"
+       :headers *fhir-content-type*
+       :body
+       ;; implicit ValueSets: the rendered body is cached on the index
+       ;; under the bitset's key plus the limit
+       (if cache-key
+           (%vs-fetch index (list* :rendered limit cache-key)
+                      (lambda ()
+                        (%render-expansion index url bits literals
+                                           unloaded ev limit)))
+           (%render-expansion index url bits literals unloaded ev
+                              limit))))))
+
+(defun %render-expansion (index url bits literals unloaded ev limit)
+  (let ((total (+ (count 1 bits) (length literals))))
+    (with-output-to-string (s)
+      (format s "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",~
+                 \"expansion\":{\"identifier\":\"urn:uuid:~a\",~
+                 \"timestamp\":\"~a\",\"total\":~d,"
+              (%json-escape url) (%v4-uuid) (%iso-now) total)
+      (when (plusp (length unloaded))
+        ;; partial expansion: includes over systems with no loaded
+        ;; concepts were skipped; mark it unclosed and name the systems
+        (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],"))
+      (let ((entries
+              (append
+               (loop for system in (remove-duplicates
+                                    (coerce unloaded 'list)
+                                    :test #'equal)
+                     collect (format nil "{\"name\":\"excluded-system\",\"valueUri\":\"~a\"}"
+                                     (%json-escape system)))
+               ;; report the system versions the expansion drew from
+               (loop for (uri . version) in (expand-versions-used ev)
+                     collect (format nil "{\"name\":\"used-codesystem\",\"valueUri\":\"~a\"}"
+                                     (%json-escape
+                                      (if (plusp (length version))
+                                          (format nil "~a|~a" uri version)
+                                          uri)))))))
+        (when entries
+          (format s "\"parameter\":[~{~a~^,~}]," entries)))
+      (write-string "\"contains\":[" s)
+      (let ((emitted 0))
+        ;; POSITION skips zero words: the loop is O(set bits)
+        (loop with slot = (position 1 bits)
+              while (and slot (< emitted limit))
+              do (when (plusp emitted) (write-char #\, s))
                  (format s "{\"system\":\"~a\",\"code\":\"~a\"~@[,\"display\":\"~a\"~]}"
                          (%json-escape (aref (term-index-uris index)
                                              (aref (term-index-systems index)
@@ -683,11 +716,12 @@
                                               slot)))
                            (when (plusp (length display))
                              (%json-escape display))))
+                 (incf emitted)
+                 (setf slot (position 1 bits :start (1+ slot))))
+        (loop for (system code) across literals
+              while (< emitted limit)
+              do (when (plusp emitted) (write-char #\, s))
+                 (format s "{\"system\":\"~a\",\"code\":\"~a\"}"
+                         (%json-escape system) (%json-escape code))
                  (incf emitted)))
-             (loop for (system code) across literals
-                   while (< emitted limit)
-                   do (when (plusp emitted) (write-char #\, s))
-                      (format s "{\"system\":\"~a\",\"code\":\"~a\"}"
-                              (%json-escape system) (%json-escape code))
-                      (incf emitted)))
-           (write-string "]}}" s)))))))
+      (write-string "]}}" s))))

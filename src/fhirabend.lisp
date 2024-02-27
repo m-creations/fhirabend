@@ -732,8 +732,7 @@
              ;; with a 409
              (let ((message (princ-to-string c)))
                (if (search "_canonical_uniq" message)
-                   (%error-plist 409 "a resource with this canonical ~
-                                      url and version already exists")
+                   (%error-plist 409 "a resource with this canonical url and version already exists")
                    (%error-plist 400 message))))
            (error (c)
              (%error-plist 400 (princ-to-string c)))))

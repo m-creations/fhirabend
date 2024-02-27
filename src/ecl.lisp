@@ -167,19 +167,23 @@
         (fhir-error 404 "implicit ValueSet over ~a: system not ~
                          loaded" base))
       (values
-       (ecase kind
-         (:all (%eval-ecl index system-id '(:any)))
-         (:isa
-          (unless argument
-            (fhir-error 400 "fhir_vs=isa/ needs a concept id"))
-          (%eval-ecl index system-id
-                     (list :desc-self (list :concept argument))))
-         (:ecl
-          (unless argument
-            (fhir-error 400 "fhir_vs=ecl/ needs an expression"))
-          (%eval-ecl index system-id (%parse-ecl argument)))
-         (:refset
-          (fhir-error 501 "fhir_vs=refset is not yet supported ~
-                           (phase E2)")))
+       (%vs-fetch
+        index (list system-id kind argument)
+        (lambda ()
+          (ecase kind
+            (:all (%eval-ecl index system-id '(:any)))
+            (:isa
+             (unless argument
+               (fhir-error 400 "fhir_vs=isa/ needs a concept id"))
+             (%eval-ecl index system-id
+                        (list :desc-self (list :concept argument))))
+            (:ecl
+             (unless argument
+               (fhir-error 400 "fhir_vs=ecl/ needs an expression"))
+             (%eval-ecl index system-id (%parse-ecl argument)))
+            (:refset
+             (fhir-error 501 "fhir_vs=refset is not yet supported ~
+                              (phase E2)")))))
        (make-array 0 :adjustable t :fill-pointer t)
-       (make-array 0 :adjustable t :fill-pointer t)))))
+       (make-array 0 :adjustable t :fill-pointer t)
+       (list system-id kind argument)))))

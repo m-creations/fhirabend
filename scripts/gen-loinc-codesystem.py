@@ -52,6 +52,8 @@ def concepts_from_server(base_url):
 
 def main():
     mode, arg = sys.argv[1], sys.argv[2]
+    version = sys.argv[4] if (len(sys.argv) > 4
+                              and sys.argv[3] == "--version") else None
     if mode == "--from-csv":
         concepts = list(concepts_from_csv(arg))
         content = "complete"
@@ -62,7 +64,7 @@ def main():
         sys.exit(f"unknown mode {mode}")
     if not concepts:
         sys.exit("no LOINC concepts found")
-    json.dump({
+    cs = {
         "resourceType": "CodeSystem",
         "url": LOINC,
         "name": "LOINC",
@@ -70,7 +72,10 @@ def main():
         "status": "active",
         "content": content,
         "concept": [{"code": c, "display": d} for c, d in concepts],
-    }, sys.stdout)
+    }
+    if version:
+        cs["version"] = version
+    json.dump(cs, sys.stdout)
     print(f"\n{len(concepts)} LOINC concepts ({content})",
           file=sys.stderr)
 
