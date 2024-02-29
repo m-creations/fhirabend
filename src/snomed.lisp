@@ -60,7 +60,9 @@
                                      directory)))
         (language-file (or (%rf2-file directory "der2_cRefset_Language")
                            (error "no language refset under ~a"
-                                  directory))))
+                                  directory)))
+        ;; optional: simple refsets (ECL memberOf, phase E2)
+        (refset-file (%rf2-file directory "der2_Refset_Simple")))
     (let* ((date (or (%rf2-release-date concept-file)
                      (error "no release date in ~a" concept-file)))
            (version (format nil "~a/~a/version/~a"
@@ -99,14 +101,12 @@
       (postmodern:with-connection *db-spec*
         (let ((system-id (%ensure-uri +snomed-uri+ version
                                       "SNOMED CT" "active")))
-          (%dynamic-query
-           (format nil "DELETE FROM ~a.term_edge ~
-                        WHERE system_id = $1" *schema*)
-           (list system-id))
-          (%dynamic-query
-           (format nil "DELETE FROM ~a.term_concept ~
-                        WHERE system_id = $1" *schema*)
-           (list system-id))
+          (dolist (table '("term_refset" "term_rel" "term_edge"
+                           "term_concept"))
+            (%dynamic-query
+             (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
+                     *schema* table)
+             (list system-id)))
           ;; pass 3: active concepts -> term_concept (COPY)
           (let ((writer (cl-postgres:open-db-writer
                          postmodern:*database*
@@ -127,13 +127,15 @@
                               (gethash code fsns)
                               :null)))))))
             (cl-postgres:close-db-writer writer))
-          ;; pass 4: active inferred is-a rows -> term_edge (COPY); edges
-          ;; naming inactive concepts are dropped, duplicates deduplicated
-          (let ((writer (cl-postgres:open-db-writer
-                         postmodern:*database*
-                         (format nil "~a.term_edge" *schema*)
-                         '("system_id" "child_code" "parent_code")))
-                (seen (make-hash-table :test #'equal)))
+          ;; pass 4: active inferred rows: is-a into term_edge, other
+          ;; attributes into term_rel; inactive and duplicate rows are dropped
+          (let ((edge-writer (cl-postgres:open-db-writer
+                              postmodern:*database*
+                              (format nil "~a.term_edge" *schema*)
+                              '("system_id" "child_code"
+                                "parent_code")))
+                (seen (make-hash-table :test #'equal))
+                (rels '()))
             (%rf2-map-lines
              relationship-file
              (lambda (fields)
@@ -141,17 +143,53 @@
                ;; destinationId relationshipGroup typeId
                ;; characteristicTypeId modifierId
                (when (and (equal "1" (nth 2 fields))
-                          (equal +snomed-is-a+ (nth 7 fields))
                           (equal +snomed-inferred+ (nth 8 fields)))
-                 (let* ((child (nth 4 fields))
-                        (parent (nth 5 fields))
-                        (key (cons child parent)))
-                   (when (and (gethash child concepts)
-                              (gethash parent concepts)
+                 (let* ((source (nth 4 fields))
+                        (target (nth 5 fields))
+                        (group (nth 6 fields))
+                        (type (nth 7 fields))
+                        (key (list source type target group)))
+                   (when (and (gethash source concepts)
+                              (gethash target concepts)
                               (not (gethash key seen)))
                      (setf (gethash key seen) t)
-                     (cl-postgres:db-write-row
-                      writer (list system-id child parent)))))))
-            (cl-postgres:close-db-writer writer))))
+                     (if (equal type +snomed-is-a+)
+                         (cl-postgres:db-write-row
+                          edge-writer (list system-id source target))
+                         (push key rels)))))))
+            (cl-postgres:close-db-writer edge-writer)
+            (let ((writer (cl-postgres:open-db-writer
+                           postmodern:*database*
+                           (format nil "~a.term_rel" *schema*)
+                           '("system_id" "source_code" "type_code"
+                             "target_code" "rel_group"))))
+              (dolist (rel rels)
+                (destructuring-bind (source type target group) rel
+                  (cl-postgres:db-write-row
+                   writer (list system-id source type target
+                                (parse-integer group)))))
+              (cl-postgres:close-db-writer writer)))
+          ;; pass 5: active simple-refset members -> term_refset
+          (when refset-file
+            (let ((writer (cl-postgres:open-db-writer
+                           postmodern:*database*
+                           (format nil "~a.term_refset" *schema*)
+                           '("system_id" "refset_code" "member_code")))
+                  (seen (make-hash-table :test #'equal)))
+              (%rf2-map-lines
+               refset-file
+               (lambda (fields)
+                 ;; id effectiveTime active moduleId refsetId
+                 ;; referencedComponentId
+                 (when (equal "1" (nth 2 fields))
+                   (let* ((refset (nth 4 fields))
+                          (member (nth 5 fields))
+                          (key (cons refset member)))
+                     (when (and (gethash member concepts)
+                                (not (gethash key seen)))
+                       (setf (gethash key seen) t)
+                       (cl-postgres:db-write-row
+                        writer (list system-id refset member)))))))
+              (cl-postgres:close-db-writer writer)))))
       (format t "~&[snomed] ~d concepts loaded~%" count)
       (values count version))))

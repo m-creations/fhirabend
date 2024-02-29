@@ -42,6 +42,18 @@
   ;; DAG systems (any concept with more than one parent) get a sorted
   ;; ancestor-closure array per dense id; tree systems keep NIL here
   (ancestors nil :type simple-vector :read-only t)
+  ;; attribute relationships in CSR layout: slot s's rows are at
+  ;; rel-offsets[s] ..< rel-offsets[s+1] of the three parallel arrays
+  (rel-offsets nil :type (simple-array (unsigned-byte 32) (*))
+               :read-only t)
+  (rel-types nil :type (simple-array (unsigned-byte 32) (*))
+             :read-only t)
+  (rel-targets nil :type (simple-array (unsigned-byte 32) (*))
+               :read-only t)
+  (rel-groups nil :type (simple-array (unsigned-byte 32) (*))
+              :read-only t)
+  ;; refset-slot -> sorted member-slot array
+  (refsets nil :type hash-table :read-only t)
   ;; ValueSet cache: bitsets and rendered $expand bodies, byte-bounded
   ;; LRU; it dies with the index. Callers never mutate a bitset.
   (vs-cache (cacle:make-cache *vs-cache-bytes* #'%vs-provider
@@ -104,14 +116,12 @@
     (when (and url concepts
                (eq :array (jaysimd:json-type concepts)))
       (let ((system-id (%ensure-uri url version name status)))
-        (%dynamic-query
-         (format nil "DELETE FROM ~a.term_edge ~
-                      WHERE system_id = $1" *schema*)
-         (list system-id))
-        (%dynamic-query
-         (format nil "DELETE FROM ~a.term_concept ~
-                      WHERE system_id = $1" *schema*)
-         (list system-id))
+        (dolist (table '("term_refset" "term_rel" "term_edge"
+                         "term_concept"))
+          (%dynamic-query
+           (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
+                   *schema* table)
+           (list system-id)))
         (%walk-cs-concepts
          concepts nil
          (lambda (code display parent)
@@ -133,16 +143,14 @@
         system-id))))
 
 (defun %remove-term-system (url version)
-  (%dynamic-query
-   (format nil "DELETE FROM ~a.term_edge e USING ~a.term_uri u ~
-                WHERE e.system_id = u.id ~
-                  AND u.uri = $1 AND u.version = $2" *schema* *schema*)
-   (list url (or version "")))
-  (%dynamic-query
-   (format nil "DELETE FROM ~a.term_concept c USING ~a.term_uri u ~
-                WHERE c.system_id = u.id ~
-                  AND u.uri = $1 AND u.version = $2" *schema* *schema*)
-   (list url (or version "")))
+  (dolist (table '("term_refset" "term_rel" "term_edge"
+                   "term_concept"))
+    (%dynamic-query
+     (format nil "DELETE FROM ~a.~a t USING ~a.term_uri u ~
+                  WHERE t.system_id = u.id ~
+                    AND u.uri = $1 AND u.version = $2"
+             *schema* table *schema*)
+     (list url (or version ""))))
   (%dynamic-query
    (format nil "DELETE FROM ~a.term_uri ~
                 WHERE uri = $1 AND version = $2" *schema*)
@@ -242,8 +250,12 @@
                                    (setf (aref exits s) counter))))))))
           (dolist (root roots)
             (visit root))))
-      ;; DAG systems: per-concept sorted ancestor closure, memoised
-      ;; iterative post-order over the parent relation
+      ;; attribute relationships (CSR) and refset members
+      (multiple-value-bind (rel-offsets rel-types rel-targets
+                            rel-groups refsets)
+          (%compile-rels-and-refsets phash systems codes n)
+        ;; DAG systems: per-concept sorted ancestor closure, memoised
+        ;; iterative post-order over the parent relation
       (let ((done (make-array n :element-type 'bit :initial-element 0)))
         (flet ((closure (start)
                  (let ((stack (list start)))
@@ -289,12 +301,77 @@
                                      :displays displays
                                      :entries entries :exits exits
                                      :ancestors ancestors
+                                     :rel-offsets rel-offsets
+                                     :rel-types rel-types
+                                     :rel-targets rel-targets
+                                     :rel-groups rel-groups
+                                     :refsets refsets
                                      :count n))
             (tenant (%effective-tenant)))
         (if tenant
             (setf (tenant-term-index tenant) index)
             (setf *term-index* index)))
-      n)))
+      n))))
+
+(defun %compile-rels-and-refsets (phash systems codes n)
+  (flet ((slot-of (system-id code)
+           (let ((slot (perfect-hash:lookup
+                        phash (%term-key system-id code))))
+             (when (and slot
+                        (= system-id (aref systems slot))
+                        (equal code (aref codes slot)))
+               slot))))
+    (let ((rows (%dynamic-query
+                 (format nil "SELECT system_id, source_code, ~
+                                     type_code, target_code, ~
+                                     rel_group ~
+                              FROM ~a.term_rel" *schema*)
+                 '()))
+          (per-slot (make-array n :initial-element '()))
+          (total 0))
+      (loop for (system-id source type target group) in rows
+            for sslot = (slot-of system-id source)
+            for tslot = (slot-of system-id type)
+            for vslot = (slot-of system-id target)
+            when (and sslot tslot vslot)
+              do (push (list tslot vslot group) (aref per-slot sslot))
+                 (incf total))
+      (let ((offsets (make-array (1+ n)
+                                 :element-type '(unsigned-byte 32)))
+            (types (make-array total :element-type '(unsigned-byte 32)))
+            (targets (make-array total
+                                 :element-type '(unsigned-byte 32)))
+            (groups (make-array total
+                                :element-type '(unsigned-byte 32)))
+            (i 0))
+        (dotimes (slot n)
+          (setf (aref offsets slot) i)
+          (dolist (rel (aref per-slot slot))
+            (setf (aref types i) (first rel)
+                  (aref targets i) (second rel)
+                  (aref groups i) (third rel))
+            (incf i)))
+        (setf (aref offsets n) i)
+        (let ((refsets (make-hash-table))
+              (members (make-hash-table)))
+          (loop for (system-id refset member)
+                  in (%dynamic-query
+                      (format nil "SELECT system_id, refset_code, ~
+                                          member_code ~
+                                   FROM ~a.term_refset" *schema*)
+                      '())
+                for rslot = (slot-of system-id refset)
+                for mslot = (slot-of system-id member)
+                when (and rslot mslot)
+                  do (push mslot (gethash rslot members)))
+          (loop for rslot being the hash-keys of members
+                  using (hash-value slots)
+                do (let ((v (sort slots #'<)))
+                     (setf (gethash rslot refsets)
+                           (make-array (length v)
+                                       :element-type '(unsigned-byte 32)
+                                       :initial-contents v))))
+          (values offsets types targets groups refsets))))))
 
 (defun %terminology-capabilities ()
   (let ((index (%current-term-index)))

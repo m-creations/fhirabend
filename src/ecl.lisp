@@ -31,10 +31,20 @@
                         (fhir-error 400 "ECL: unterminated term at ~d"
                                     i))
                       (setf i (1+ close))))
-                   ((member ch '(#\^ #\: #\, #\. #\{ #\}))
+                   ((char= ch #\^) (push :member tokens) (incf i))
+                   ((char= ch #\:) (push :refine tokens) (incf i))
+                   ((char= ch #\,) (push :comma tokens) (incf i))
+                   ((char= ch #\=)
+                    (if (eql (peek 1) #\=)
+                        (fhir-error 501 "ECL: == is not yet supported")
+                        (progn (push :eq tokens) (incf i))))
+                   ((char= ch #\{) (push :open-group tokens) (incf i))
+                   ((char= ch #\}) (push :close-group tokens) (incf i))
+                   ((member ch '(#\. #\[ #\!))
                     (fhir-error 501 "ECL: ~a is not yet supported ~
-                                     (memberOf/refinements are ~
-                                     phase E2)" ch))
+                                     (dotted attributes, cardinality ~
+                                     and exclusion-valued refinements ~
+                                     are beyond phase E2)" ch))
                    ((digit-char-p ch)
                     (let ((end (or (position-if-not #'digit-char-p
                                                     string :start i)
@@ -50,6 +60,10 @@
                       (cond ((equal word "AND") (push :and tokens))
                             ((equal word "OR") (push :or tokens))
                             ((equal word "MINUS") (push :minus tokens))
+                            ((equal word "R")
+                             (fhir-error 501 "ECL: reversed ~
+                                              attributes are not yet ~
+                                              supported"))
                             (t (fhir-error 400 "ECL: unexpected ~a"
                                            word)))
                       (setf i end)))
@@ -67,6 +81,9 @@
                    ((:desc :desc-self :anc :anc-self)
                     (next)
                     (list token (subexpression)))
+                   (:member
+                    (next)
+                    (list :member (subexpression)))
                    (:open
                     (next)
                     (let ((inner (expression)))
@@ -77,8 +94,35 @@
                    (:concept (list :concept (second (next))))
                    (t (fhir-error 400 "ECL: unexpected ~a"
                                   (or token "end of expression"))))))
+             (attribute ()
+               ;; attribute name and value are subexpressions themselves
+               (let ((name (subexpression)))
+                 (unless (eq :eq (next))
+                   (fhir-error 400 "ECL: expected = in refinement"))
+                 (list :attr name (subexpression))))
+             (criterion ()
+               (if (eq :open-group (peek))
+                   (progn
+                     (next)
+                     (let ((attrs (list (attribute))))
+                       (loop while (eq :comma (peek))
+                             do (next) (push (attribute) attrs))
+                       (unless (eq :close-group (next))
+                         (fhir-error 400 "ECL: missing }"))
+                       (list :group (nreverse attrs))))
+                   (attribute)))
+             (refinement (focus)
+               (let ((criteria (list (criterion))))
+                 (loop while (eq :comma (peek))
+                       do (next) (push (criterion) criteria))
+                 (list :refine focus (nreverse criteria))))
+             (refined-subexpression ()
+               (let ((sub (subexpression)))
+                 (if (eq :refine (peek))
+                     (progn (next) (refinement sub))
+                     sub)))
              (expression ()
-               (let ((left (subexpression))
+               (let ((left (refined-subexpression))
                      (op nil))
                  (loop while (member (peek) '(:and :or :minus))
                        do (let ((this (next)))
@@ -88,7 +132,7 @@
                                           op this))
                             (setf op this
                                   left (list this left
-                                             (subexpression)))))
+                                             (refined-subexpression)))))
                  left)))
       (prog1 (expression)
         (when tokens
@@ -133,6 +177,83 @@
                                    (if down
                                        (%term-subsumes-p index f slot)
                                        (%term-subsumes-p index slot f))))))))
+        (:member
+         ;; members of every refset in the operand set (E2)
+         (let ((refset-bits (%eval-ecl index system-id (second ast)))
+               (bits (make-array n :element-type 'bit
+                                   :initial-element 0)))
+           (loop with rslot = (position 1 refset-bits)
+                 while rslot
+                 do (loop for m across (or (gethash rslot
+                                                    (term-index-refsets index))
+                                           #())
+                          do (setf (sbit bits m) 1))
+                    (setf rslot (position 1 refset-bits
+                                          :start (1+ rslot))))
+           bits))
+        (:refine
+         ;; ungrouped criteria may be satisfied by any relationship; a {...}
+         ;; group needs one RF2 relationship group satisfying all its criteria
+         (let* ((focus (%eval-ecl index system-id (second ast)))
+                (criteria
+                  (loop for c in (third ast)
+                        collect
+                        (ecase (first c)
+                          (:attr
+                           (list :attr
+                                 (%eval-ecl index system-id (second c))
+                                 (%eval-ecl index system-id (third c))))
+                          (:group
+                           (list :group
+                                 (loop for a in (second c)
+                                       collect
+                                       (list (%eval-ecl index system-id
+                                                        (second a))
+                                             (%eval-ecl index system-id
+                                                        (third a)))))))))
+                (offsets (term-index-rel-offsets index))
+                (types (term-index-rel-types index))
+                (targets (term-index-rel-targets index))
+                (groups (term-index-rel-groups index))
+                (bits (make-array n :element-type 'bit
+                                    :initial-element 0)))
+           (flet ((attr-holds-p (slot type-bits value-bits
+                                 &optional group)
+                    (loop for i from (aref offsets slot)
+                            below (aref offsets (1+ slot))
+                            thereis (and (plusp (sbit type-bits
+                                                      (aref types i)))
+                                         (plusp (sbit value-bits
+                                                      (aref targets i)))
+                                         (or (null group)
+                                             (= group (aref groups i)))))))
+             (loop with slot = (position 1 focus)
+                   while slot
+                   do (when (loop for c in criteria
+                                  always
+                                  (ecase (first c)
+                                    (:attr
+                                     (attr-holds-p slot (second c)
+                                                   (third c)))
+                                    (:group
+                                     ;; candidate groups: those of the relationships matching the first
+                                     ;; criterion; the rest are tested against each
+                                     (loop for i from (aref offsets slot)
+                                             below (aref offsets (1+ slot))
+                                           thereis
+                                           (let ((g (aref groups i))
+                                                 (first-a (first (second c))))
+                                             (and (plusp g)
+                                                  (plusp (sbit (first first-a)
+                                                               (aref types i)))
+                                                  (plusp (sbit (second first-a)
+                                                               (aref targets i)))
+                                                  (loop for (tb vb) in (rest (second c))
+                                                        always (attr-holds-p
+                                                                slot tb vb g))))))))
+                        (setf (sbit bits slot) 1))
+                      (setf slot (position 1 focus :start (1+ slot)))))
+           bits))
         (:and (bit-and (%eval-ecl index system-id (second ast))
                        (%eval-ecl index system-id (third ast))))
         (:or (bit-ior (%eval-ecl index system-id (second ast))
@@ -182,8 +303,10 @@
                (fhir-error 400 "fhir_vs=ecl/ needs an expression"))
              (%eval-ecl index system-id (%parse-ecl argument)))
             (:refset
-             (fhir-error 501 "fhir_vs=refset is not yet supported ~
-                              (phase E2)")))))
+             (unless argument
+               (fhir-error 400 "fhir_vs=refset/ needs a refset id"))
+             (%eval-ecl index system-id
+                        (list :member (list :concept argument)))))))
        (make-array 0 :adjustable t :fill-pointer t)
        (make-array 0 :adjustable t :fill-pointer t)
        (list system-id kind argument)))))
