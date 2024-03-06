@@ -22,6 +22,13 @@
 
 (defvar *rbac-lock* (sb-thread:make-mutex :name "fhirabend-rbac"))
 
+(defvar *jwt-resolver* nil)
+
+(defun %jwt-expired-p (token)
+  (let ((record (and *tenant*
+                     (gethash token (tenant-jwt-meta *tenant*)))))
+    (and record (< (car record) (get-universal-time)))))
+
 ;;; Roles, tokens and compiled plans live in the TENANT struct: a
 ;;; plan compiled for one tenant must never serve another.
 
@@ -143,8 +150,13 @@
 (defun %rbac-plan (rtype)
   (when *rbac*
     (let ((roles (and *request-token* *tenant*
-                      (gethash *request-token*
-                               (tenant-rbac-tokens *tenant*)))))
+                      (not (%jwt-expired-p *request-token*))
+                      (or (gethash *request-token*
+                                   (tenant-rbac-tokens *tenant*))
+                          ;; the JWT step: validate, compile scopes, cache
+                          (and *jwt-resolver*
+                               (funcall *jwt-resolver*
+                                        *request-token*))))))
       (unless roles
         (fhir-error 401 "authentication required"))
       (let ((key (list (format nil "~{~a~^,~}" roles) rtype))

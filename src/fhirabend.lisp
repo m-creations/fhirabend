@@ -651,6 +651,25 @@
           (equal id "$validate-code") (null sub))
      (%rbac-require (%rbac-plan rtype) :read rtype)
      (%term-validate-code rtype query))
+    ;; SMART discovery, served per tenant
+    ((and (equal method "GET") (equal rtype ".well-known")
+          (equal id "smart-configuration") (null sub))
+     (%smart-configuration))
+    ;; SDC operations (POST-only)
+    ((and (equal method "POST") (equal rtype "Questionnaire")
+          (equal id "$populate") (null sub))
+     (%sdc-populate body))
+    ((and (equal method "POST") (equal rtype "Questionnaire")
+          id (equal sub "$populate"))
+     (%sdc-populate body :id id))
+    ((and (equal method "POST")
+          (equal rtype "QuestionnaireResponse")
+          (equal id "$extract") (null sub))
+     (%sdc-extract body))
+    ((and (equal method "POST")
+          (equal rtype "QuestionnaireResponse")
+          id (equal sub "$extract"))
+     (%sdc-extract body :id id))
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
     ((and (equal method "POST") rtype (equal id "_search") (null sub))
@@ -692,6 +711,14 @@
         :headers '(("Content-Type" . "application/json"))
         :body (format nil "{\"error\":\"~a\"}" (%json-escape message))))
 
+(defun %with-headers (extra plist)
+  (if extra
+      (list* :headers (append (getf plist :headers) extra)
+             (loop for (key value) on plist by #'cddr
+                   unless (eq key :headers)
+                     append (list key value)))
+      plist))
+
 (defun fhir-handler (pool)
   (lambda (req)
     (let* ((method (hclo:request-method req))
@@ -704,38 +731,56 @@
           ;; headers must be copied out on the event-loop thread
           (if-match (hclo:request-header req "If-Match"))
           (prefer (hclo:request-header req "Prefer"))
-          (authorization (hclo:request-header req "Authorization")))
+          (authorization (hclo:request-header req "Authorization"))
+          (origin (hclo:request-header req "Origin")))
       (hclo:defer-async
        pool req
        (lambda ()
-         ;; worker thread: resolve tenant, parse path, run the interaction
-         (handler-case
-             (multiple-value-bind (tenant prefix)
-                 (%resolve-tenant-prefix path)
-               (unless tenant
-                 (fhir-error 404 "no such endpoint"))
-               (multiple-value-bind (rtype id sub)
-                   (%parse-fhir-path path prefix)
-                 (let ((*request-if-match* if-match)
-                       (*request-prefer* prefer)
-                       (*request-upload* upload)
-                       (*request-token* (%bearer-token authorization)))
-                   (with-tenant (tenant)
-                     (%dispatch-rest method rtype id sub body
-                                     query)))))
-           (fhir-error (c)
-             (%error-plist (fhir-error-status c) (princ-to-string c)))
-           (jaysimd:json-parse-error (c)
-             (%error-plist 400 (princ-to-string c)))
-           (cl-postgres-error:unique-violation (c)
-             ;; the unique index on (url, version) answers a duplicate canonical
-             ;; with a 409
-             (let ((message (princ-to-string c)))
-               (if (search "_canonical_uniq" message)
-                   (%error-plist 409 "a resource with this canonical url and version already exists")
-                   (%error-plist 400 message))))
-           (error (c)
-             (%error-plist 400 (princ-to-string c)))))
+         ;; worker thread: resolve tenant, parse path, run the interaction.
+         ;; Tenant and CORS resolve first so error responses carry CORS headers.
+         (multiple-value-bind (tenant prefix)
+             (%resolve-tenant-prefix path)
+           (let ((cors (when tenant
+                         (let ((*tenant* tenant))
+                           (%cors-headers origin)))))
+             (%with-headers
+              cors
+              (handler-case
+                  (cond
+                    ((null tenant)
+                     (fhir-error 404 "no such endpoint"))
+                    ;; CORS preflight, answered before dispatch: no auth, no body
+                    ((equal method "OPTIONS")
+                     (list :status 204 :reason "No Content"
+                           :headers (let ((*tenant* tenant))
+                                      (%cors-headers
+                                       origin :preflight t))
+                           :body ""))
+                    (t
+                     (multiple-value-bind (rtype id sub)
+                         (%parse-fhir-path path prefix)
+                       (let ((*request-if-match* if-match)
+                             (*request-prefer* prefer)
+                             (*request-upload* upload)
+                             (*request-token*
+                               (%bearer-token authorization)))
+                         (with-tenant (tenant)
+                           (%dispatch-rest method rtype id sub
+                                           body query))))))
+                (fhir-error (c)
+                  (%error-plist (fhir-error-status c)
+                                (princ-to-string c)))
+                (jaysimd:json-parse-error (c)
+                  (%error-plist 400 (princ-to-string c)))
+                (cl-postgres-error:unique-violation (c)
+                  ;; the unique index on (url, version) answers a duplicate canonical
+                  ;; with a 409
+                  (let ((message (princ-to-string c)))
+                    (if (search "_canonical_uniq" message)
+                        (%error-plist 409 "a resource with this canonical url and version already exists")
+                        (%error-plist 400 message))))
+                (error (c)
+                  (%error-plist 400 (princ-to-string c))))))))
        (lambda (pending result)
          (destructuring-bind (status . value) result
            (if (not (eq status :ok))

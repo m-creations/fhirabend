@@ -6,7 +6,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :author "m-creations GmbH"
   :licence "AGPL-3.0-or-later"
   :depends-on ("jaysimd" "hclo" "postmodern" "uuid" "perfect-hash"
-               "cacle"
+               "cacle" "ironclad"
                "cl-migratum"
                "cl-migratum.provider.local-path"
                "cl-migratum.driver.postmodern-postgresql")
@@ -27,7 +27,10 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "export")
                (:file "terminology")
                (:file "ecl")
-               (:file "snomed"))
+               (:file "snomed")
+               ;; SMART JWT path and SDC operations, dispatched through hooks
+               (:file "smart")
+               (:file "sdc"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))
 
 (defsystem "fhirabend/test"
@@ -45,6 +48,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "export")
                (:file "terminology")
                (:file "rbac")
+               (:file "smart")
+               (:file "sdc")
                (:file "tenancy"))
   :perform (test-op (op c)
              (uiop:symbol-call '#:fhirabend/test '#:run-tests)))
