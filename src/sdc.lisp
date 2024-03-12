@@ -242,10 +242,58 @@
           (format nil "date=ge~4,'0d-~2,'0d-~2,'0d"
                   year month day))))))
 
-(defun %populate-answer (questionnaire item context)
-  (let* ((init (%ext item "sdc-questionnaire-initialExpression"))
+(defun %fhirpath-env (context)
+  (let ((env (make-hash-table :test #'equal)))
+    (loop for name in '("patient" "user" "encounter")
+          for ref = (gethash name context)
+          do (setf (gethash name env)
+                   (let ((slash (and ref (position #\/ ref))))
+                     (if slash
+                         (handler-case
+                             (list (%stored-resource
+                                    (subseq ref 0 slash)
+                                    (subseq ref (1+ slash))))
+                           (error () '()))
+                         '()))))
+    env))
+
+(defun %internal-resolve (reference)
+  (let ((slash (position #\/ reference)))
+    (if (and slash (not (search "://" reference)))
+        (handler-case
+            (list (%stored-resource (subseq reference 0 slash)
+                                    (subseq reference (1+ slash))))
+          (error () '()))
+        '())))
+
+(defun %fhirpath-answer (item expression env)
+  (let* ((*fhirpath-resolver* #'%internal-resolve)
+         (result (handler-case
+                     (fhirpath-eval expression nil :env env)
+                   (fhirpath-error () '()))))
+    (when result
+      (%scalar-answer item (fp->json (first result))))))
+
+(defun %populate-answer (questionnaire item context env)
+  (let* ((enable (%ext item "sdc-questionnaire-enableWhenExpression"))
+         (enable-expr (and enable (%get enable "valueExpression")))
+         (init (or (%ext item "sdc-questionnaire-initialExpression")
+                   (%ext item
+                         "sdc-questionnaire-calculatedExpression")))
          (expr (and init (%get init "valueExpression"))))
+    (when (and enable-expr
+               (equal "text/fhirpath" (%get enable-expr "language"))
+               (eq :false
+                   (%fp-singleton-boolean
+                    (handler-case
+                        (fhirpath-eval (%get enable-expr "expression")
+                                       nil :env env)
+                      (fhirpath-error () '())
+                      (error () '())))))
+      (return-from %populate-answer nil))
     (cond
+      ((and expr (equal "text/fhirpath" (%get expr "language")))
+       (%fhirpath-answer item (%get expr "expression") env))
       ((and expr (equal "application/x-fhir-query"
                         (%get expr "language")))
        (let ((query (%substitute-context (%get expr "expression")
@@ -270,7 +318,7 @@
                          (%value-x hit)
                        (when value
                          (%answer-for item value suffix))))))))))
-      (expr nil)                        ; FHIRPath etc.: unpopulated
+      (expr nil)                        ; other languages: unpopulated
       ((and (%get item "code") (gethash "patient" context))
        (let* ((coding (aref (%get item "code") 0))
               (period (%observation-period-clause questionnaire item))
@@ -285,17 +333,19 @@
            (multiple-value-bind (value suffix) (%value-x hit)
              (when value (%answer-for item value suffix)))))))))
 
-(defun %populate-items (questionnaire items context)
+(defun %populate-items (questionnaire items context env)
   (coerce
    (loop for item across items
          for children = (%get item "item")
          for answer = (unless children
-                        (%populate-answer questionnaire item context))
+                        (%populate-answer questionnaire item
+                                          context env))
          collect (%obj "linkId" (%get item "linkId")
                        "text" (%get item "text")
                        "item" (when children
                                 (%populate-items questionnaire
-                                                 children context))
+                                                 children context
+                                                 env))
                        "answer" (when answer (vector answer))))
    'simple-vector))
 
@@ -312,7 +362,8 @@
     (when (%ext questionnaire "sdc-questionnaire-sourceStructureMap")
       (fhir-error 501 "StructureMap-based population is not ~
                        implemented"))
-    (let ((response
+    (let* ((env (%fhirpath-env context))
+           (response
             (%obj "resourceType" "QuestionnaireResponse"
                   "questionnaire"
                   (let ((url (%get questionnaire "url")))
@@ -325,7 +376,7 @@
                   "item" (%populate-items
                           questionnaire
                           (or (%get questionnaire "item") #())
-                          context))))
+                          context env))))
       (%resource-response
        (%obj "resourceType" "Parameters"
              "parameter" (vector (%obj "name" "response"
