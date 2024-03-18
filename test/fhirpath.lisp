@@ -90,9 +90,140 @@
   (is (equal '() (fp "@1974-12 = @1974-12-25")))
   (is (equal '(t) (fp "birthDate < today().toString()")))
   (is (equal '(t) (fp "5 'mg' = 5 'mg'")))
-  (is (equal '() (fp "5 'mg' = 5 'kg'")))
+  ;; mg and kg are commensurable: definite inequality, not unknown
+  (is (equal '(nil) (fp "5 'mg' = 5 'kg'")))
+  (is (equal '() (fp "5 'mg' = 5 'mol'")))
   (is (equal '(t) (fp "descendants().count() > 8")))
   ;; errors: unknown function is a named condition, cached compile
   ;; still works after
   (is (null (ignore-errors (fp "name.frobnicate()"))))
   (is (equal '(t) (fp "name.exists()"))))
+
+(defparameter *fhirpath-cases-dir*
+  (asdf:system-relative-pathname "fhirabend"
+                                 "test/fixtures/fhirpath-cases/"))
+
+(defvar *fhirpath-spec-skips* (make-hash-table :test #'equal))
+
+(defun %spec-skip (reason &rest keys)
+  (dolist (key keys)
+    (setf (gethash key *fhirpath-spec-skips*) reason)))
+
+(%spec-skip "extensions on valued primitives need wrapper items"
+            "6.3_types :: ** Extension.valueString is string"
+            "6.3_types :: ** Extension.url is System.String")
+(%spec-skip "DSTU2 model typing (untyped engine, R4-only server)"
+            "6.3_types :: ** Check if the nested nodes in the DSTU2 model are of the correct type")
+(%spec-skip "UCUM annum/calendar-year exact conversion factors"
+            "6.6_math :: ** Changing the places of the terms may change the sum because of the year/month conversion factor")
+
+(defun %spec-case-key (file-name test)
+  (format nil "~a :: ~a" file-name (gethash "desc" test)))
+
+(defun %spec-item-equal (g e)
+  (cond
+    ((and (numberp g) (numberp e))
+     (or (= g e)
+         (and (or (floatp g) (floatp e))
+              (< (abs (- g e))
+                 (* 1d-12 (max 1 (abs e)))))))
+    ((and (stringp e) (integerp g))
+     (equal e (format nil "~d" g)))
+    ((and (stringp e) (hash-table-p g)
+          (gethash "unit" g) (gethash "value" g))
+     (let* ((v (gethash "value" g)) (u (gethash "unit" g))
+            (vs (if (floatp v) (format nil "~f" v)
+                    (format nil "~a" v))))
+       (or (equal e (format nil "~a ~a" vs u))
+           (equal e (format nil "~a '~a'" vs u)))))
+    (t (fhirabend::%fp-deep-equal g e))))
+
+(defun %spec-expected-equal (got expected)
+  (and (= (length got) (length expected))
+       (every #'%spec-item-equal got expected)))
+
+(defun run-fhirpath-spec-cases (&key report)
+  (let ((resources (make-hash-table :test #'equal))
+        (passed 0) (failed 0) (skipped 0) (skip-passes 0)
+        (failing '()) (unexpected-skip-passes '()))
+    (flet ((input-for (test subject)
+             (let ((file (gethash "inputfile" test)))
+               (if file
+                   (or (gethash file resources)
+                       (setf (gethash file resources)
+                             (jaysimd:parse
+                              (uiop:read-file-string
+                               (merge-pathnames
+                                (format nil "resources/~a" file)
+                                *fhirpath-cases-dir*)))))
+                   subject))))
+      (dolist (case-file (directory (merge-pathnames
+                                     "*.json" *fhirpath-cases-dir*)))
+        (let* ((doc (jaysimd:parse (uiop:read-file-string case-file)))
+               (name (pathname-name case-file))
+               (subject (gethash "subject" doc)))
+          (loop
+            for test across (or (gethash "tests" doc) #())
+            for expression = (gethash "expression" test)
+            do (when (and expression
+                          ;; expression may be a list of variants; take strings only
+                          (stringp expression)
+                          (not (eq t (gethash "disable" test))))
+                 (let* ((key (%spec-case-key name test))
+                        (skip (gethash key *fhirpath-spec-skips*))
+                        (expect-error (gethash "error" test))
+                        (expected (gethash "result" test))
+                        (outcome
+                          (handler-case
+                              ;; null-valued primitives serialise as nothing, as in fhirpath.js
+                              (loop for item
+                                      in (fhirabend::fhirpath-eval
+                                          expression
+                                          (input-for test subject))
+                                    unless (or (eq item :null)
+                                               (fhirabend::%fp-primitive-shell-p
+                                                item))
+                                      collect (fhirabend::fp->json
+                                               item))
+                            (error () :error)))
+                        (ok (if (eq t expect-error)
+                                (eq outcome :error)
+                                (and (not (eq outcome :error))
+                                     (%spec-expected-equal
+                                      outcome
+                                      (coerce (or expected #())
+                                              'list))))))
+                   (cond
+                     ((and skip ok)
+                      (incf skip-passes)
+                      (push key unexpected-skip-passes))
+                     (skip (incf skipped))
+                     (ok (incf passed))
+                     (t (incf failed)
+                        (push key failing)
+                        (when report
+                          (format t "~&FAILCASE ~a~%  expr: ~s~%  ~
+                                     want: ~s~@[ (error)~*~] ~
+                                     got: ~s~%"
+                                  key expression
+                                  (and expected
+                                       (coerce expected 'list))
+                                  (eq t expect-error)
+                                  outcome)))))))))
+      (when report
+        (dolist (key unexpected-skip-passes)
+          (format t "~&SKIPPASS ~a~%" key))
+        (format t "~&SPEC ~d passed, ~d failed, ~d skipped, ~
+                   ~d skip-passes~%"
+                passed failed skipped skip-passes))
+      (values passed failed skipped skip-passes
+              (nreverse failing)))))
+
+(deftest test-fhirpath-spec-cases ()
+  (multiple-value-bind (passed failed skipped skip-passes)
+      (run-fhirpath-spec-cases)
+    (is (plusp passed))
+    (is (zerop failed))
+    (is (zerop skip-passes))
+    (format t "~&[fhirpath-spec] ~d passed, ~d skipped~%"
+            passed skipped)))
