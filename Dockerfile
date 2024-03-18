@@ -1,0 +1,48 @@
+ARG NEXUS_URL
+# SBCL image with qlot preinstalled; pin the full tag
+# (<sbcl-version>-<qlot-sha7>)
+ARG REGISTRY_MIRROR
+ARG SBCL_IMAGE=${REGISTRY_MIRROR}cl/sbcl:2.6.7-ddd8743
+
+FROM ${SBCL_IMAGE} AS lisp
+ARG NEXUS_URL
+# libhclo from the package repository; the netrc secret doubles as
+# apt auth
+RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
+    echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
+       > /etc/apt/sources.list.d/build.list \
+    && apt-get update && apt-get install -y --no-install-recommends libhclo \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY qlfile qlfile.lock ./
+RUN --mount=type=secret,id=netrc,target=/root/.netrc qlot install
+COPY fhirabend.asd ./
+COPY src/ src/
+COPY db/migrations/ db/migrations/
+COPY config/ config/
+RUN --mount=type=secret,id=netrc,target=/root/.netrc \
+    qlot exec sbcl --dynamic-space-size 8192 --non-interactive \
+      --eval '(ql:quickload "fhirabend")' \
+      --eval '(sb-ext:save-lisp-and-die "fhirabend.bin" :executable t :toplevel (function fhirabend:main) :save-runtime-options t)'
+
+FROM debian:bookworm-slim
+ARG NEXUS_URL
+RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
+    apt-get update && apt-get install -y --no-install-recommends \
+      curl ca-certificates \
+    && echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
+       > /etc/apt/sources.list.d/build.list \
+    && apt-get update && apt-get install -y --no-install-recommends libhclo \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10000 --home /app fhirabend
+# Same libhclo.so path and /app layout as the lisp stage: the core
+# records shared-object and directory paths at build time.
+WORKDIR /app
+COPY --from=lisp /app/fhirabend.bin /usr/local/bin/fhirabend
+COPY --from=lisp /app/db/migrations/ db/migrations/
+COPY --from=lisp /app/config/ config/
+RUN chown -R fhirabend:fhirabend /app
+USER fhirabend
+ENV FHIRABEND_ADDRESS=0.0.0.0
+EXPOSE 8888
+ENTRYPOINT ["fhirabend"]
