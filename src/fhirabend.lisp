@@ -4,10 +4,13 @@
 
 (defparameter *http-port* 8888)
 
-(defparameter *db-spec*
-  (list "fhirabend"                       ; database
-        (uiop:getenv "USER")              ; user (dev: trust auth, same name)
-        nil                               ; password
+(defparameter *http-address* "127.0.0.1")
+
+(defun %db-spec-from-environment ()
+  (list (or (uiop:getenv "PGDATABASE") "fhirabend")
+        (or (uiop:getenv "PGUSER")
+            (uiop:getenv "USER"))         ; dev: trust auth, same name
+        (uiop:getenv "PGPASSWORD")
         (or (uiop:getenv "PGHOST")
             (string-right-trim
              "/" (namestring (asdf:system-relative-pathname
@@ -17,6 +20,8 @@
                   5444)
         ;; pooled; the pool is unbounded and settles at the hclo worker count
         :pooled-p t))
+
+(defparameter *db-spec* (%db-spec-from-environment))
 
 (defparameter *migrations-dir*
   (asdf:system-relative-pathname "fhirabend" "db/migrations/"))
@@ -750,7 +755,10 @@
          ;; Tenant and CORS resolve first so error responses carry CORS headers.
          (multiple-value-bind (tenant prefix)
              (%resolve-tenant-prefix path)
-           (let ((cors (when tenant
+           (let ((cors (when (and tenant
+                                  ;; OPTIONS responses carry the full preflight header set already;
+                                  ;; a second Allow-Origin would be rejected by browsers
+                                  (not (equal method "OPTIONS")))
                          (let ((*tenant* tenant))
                            (%cors-headers origin)))))
              (%with-headers
@@ -804,7 +812,8 @@
                 :headers (getf value :headers)
                 :body (getf value :body)))))))))
 
-(defun start (&key (port *http-port*) (workers 4))
+(defun start (&key (port *http-port*) (address *http-address*)
+                   (workers 4))
   (migrate)
   (%bootstrap-tenants-dir)
   (%wire-tenants port)
@@ -825,14 +834,20 @@
     ;; one catch-all route: the tenant is resolved per request, so
     ;; hot-added tenants are served without a restart
     (hclo:register-handler host "/" (fhir-handler pool))
-    (unless (zerop (hclo:listen-on server "127.0.0.1" port))
-      (error "could not listen on port ~d" port))
-    (format t "~&FHIRAbend listening on http://127.0.0.1:~d (~{~a~^, ~})~%"
-            port
+    (unless (zerop (hclo:listen-on server address port))
+      (error "could not listen on ~a:~d" address port))
+    (format t "~&FHIRAbend listening on http://~a:~d (~{~a~^, ~})~%"
+            address port
             (loop for tenant being the hash-values of *tenants*
                   collect (tenant-prefix tenant)))
     (sb-thread:make-thread (lambda () (hclo:run server))
                            :name "fhirabend-evloop")))
 
 (defun main ()
-  (sb-thread:join-thread (start)))
+  (setf *db-spec* (%db-spec-from-environment))
+  (sb-thread:join-thread
+   (start :port (or (and (uiop:getenv "FHIRABEND_PORT")
+                         (parse-integer (uiop:getenv "FHIRABEND_PORT")))
+                    *http-port*)
+          :address (or (uiop:getenv "FHIRABEND_ADDRESS")
+                       *http-address*))))

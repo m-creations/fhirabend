@@ -198,7 +198,14 @@
           (is (search "Access-Control-Allow-Origin: https://app.test.example"
                       headers))
           (is (search "Access-Control-Allow-Headers: Authorization"
-                      headers)))
+                      headers))
+          ;; exactly once: browsers reject a duplicated Allow-Origin header
+          (is (= 1 (let ((count 0) (start 0))
+                     (loop for pos = (search "Access-Control-Allow-Origin"
+                                             headers :start2 start)
+                           while pos
+                           do (incf count) (setf start (1+ pos)))
+                     count))))
         ;; simple request: headers echoed; errors carry them too
         (multiple-value-bind (status body headers)
             (curl-rest "GET" "/fhir/Patient/not-a-uuid" nil
