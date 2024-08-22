@@ -55,6 +55,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "fhirpath")
                (:file "smart")
                (:file "sdc")
-               (:file "tenancy"))
+               (:file "tenancy")
+               (:file "validate"))
   :perform (test-op (op c)
              (uiop:symbol-call '#:fhirabend/test '#:run-tests)))

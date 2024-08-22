@@ -231,6 +231,10 @@
      (lambda (entry) (push (%plan-entry entry idmap) planned))
      entries)
     (setf planned (nreverse planned))
+    ;; the invariant gate covers transaction entries too, before any of
+    ;; them touches the DB
+    (dolist (p planned)
+      (%maybe-validate-parsed (seventh p) (fourth p)))
     ;; gate every entry before any touches the DB; update entries are
     ;; compared with the stored rows, hence the connection
     (when (some (lambda (p) (%rbac-plan (seventh p))) planned)
@@ -845,6 +849,10 @@
 
 (defun main ()
   (setf *db-spec* (%db-spec-from-environment))
+  (when (uiop:getenv "FHIRABEND_VALIDATE_WRITES")
+    (setf *validate-writes* t))
+  (when (uiop:getenv "FHIRABEND_NO_PROFILE_VALIDATION")
+    (setf *validate-profiles* nil))
   (sb-thread:join-thread
    (start :port (or (and (uiop:getenv "FHIRABEND_PORT")
                          (parse-integer (uiop:getenv "FHIRABEND_PORT")))
