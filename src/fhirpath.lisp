@@ -364,14 +364,115 @@
          (%fp-error "~a requires a singleton collection" what))
         (t (first collection))))
 
+(declaim (inline %fp-node-p %fp-objectp %fp-arrayp %fp-member
+                 %fp-element-seq %fp-normal))
+
+(defun %fp-node-p (x)
+  (or (jaysimd:json-node-p x) (jaysimd:lisp-node-p x)))
+
+(defun %fp-objectp (item)
+  (if (%fp-node-p item)
+      (eq (jaysimd:json-type item) :object)
+      (hash-table-p item)))
+
+(defun %fp-arrayp (item)
+  (if (%fp-node-p item)
+      (eq (jaysimd:json-type item) :array)
+      (and (vectorp item) (not (stringp item)))))
+
+(defun %fp-normal (node)
+  (case (jaysimd:json-type node)
+    ((:object :array) node)
+    (:null :null)
+    (:boolean (and (jaysimd:json-value node) t))
+    (t (jaysimd:json-value node))))
+
+(defvar *node-members* nil)
+
+(defvar *node-members-last* nil)
+
+(defun %fp-member-table (item)
+  (if (%fp-node-p item)
+      (flet ((build ()
+               (let ((table (make-hash-table :test #'equal)))
+                 (jaysimd:map-json-object
+                  (lambda (key node)
+                    (setf (gethash key table) (%fp-normal node)))
+                  item)
+                 table)))
+        (if (and *node-members* (jaysimd:json-node-p item))
+            (let ((key (jaysimd:json-node-index item))
+                  (last *node-members-last*))
+              (if (and last (eql (car last) key))
+                  (cdr last)
+                  (let ((table (or (gethash key *node-members*)
+                                   (setf (gethash key *node-members*)
+                                         (build)))))
+                    (setf *node-members-last* (cons key table))
+                    table)))
+            (build)))
+      item))
+
+(defun %fp-member (item name)
+  (if (%fp-node-p item)
+      (if *node-members*
+          (gethash name (%fp-member-table item))
+          (let ((node (jaysimd:json-get item name)))
+            (if node
+                (values (%fp-normal node) t)
+                (values nil nil))))
+      (gethash name item)))
+
+(defun %fp-map-members (function item)
+  (maphash function (%fp-member-table item)))
+
+(defun %fp-elements (value)
+  (cond ((%fp-node-p value)
+         (when (eq (jaysimd:json-type value) :array)
+           (flet ((build ()
+                    (let ((out '()))
+                      (jaysimd:map-json-array
+                       (lambda (node) (push (%fp-normal node) out))
+                       value)
+                      (nreverse out))))
+             (if (and *node-members* (jaysimd:json-node-p value))
+                 (let ((key (jaysimd:json-node-index value)))
+                   (multiple-value-bind (hit found)
+                       (gethash key *node-members*)
+                     (if found
+                         hit
+                         (setf (gethash key *node-members*)
+                               (build)))))
+                 (build)))))
+        ((and (vectorp value) (not (stringp value)))
+         (coerce value 'list))))
+
+(defun %fp-resource-type (item)
+  (and (%fp-objectp item)
+       (let ((v (%fp-member item "resourceType")))
+         (and (stringp v) v))))
+
+(defun %fp-materialize (x)
+  (if (%fp-node-p x) (jaysimd:json-value x) x))
+
+(defun %fp-element-seq (value)
+  (if (%fp-node-p value) (%fp-elements value) value))
+
 (defun %fp-item->collection (value)
   (cond ((null value) '())
         ((eq value :null) '())
-        ((and (vectorp value) (not (stringp value)))
-         (loop for v across value
-               append (cond ((eq v :null) (list :null))
-                            ((null v) (list :false))
-                            (t (%fp-item->collection v)))))
+        ((%fp-arrayp value)
+         (let ((out '()))
+           (map nil
+                (lambda (v)
+                  (setf out
+                        (revappend
+                         (cond ((eq v :null) (list :null))
+                               ((null v) (list :false))
+                               (t (%fp-item->collection v)))
+                         out)))
+                (%fp-element-seq value))
+           (nreverse out)))
         ((eq value t) (list t))
         (t (list value))))
 
@@ -379,15 +480,19 @@
   (if value value :false))
 
 (defun %fp-shelled-collection (value shadow)
-  (if (and (vectorp value) (not (stringp value)) (vectorp shadow))
-      (loop for i from 0 below (max (length value) (length shadow))
-            for v = (if (< i (length value)) (aref value i) :null)
-            append (cond ((and (eq v :null) (< i (length shadow))
-                               (hash-table-p (aref shadow i)))
-                          (list (aref shadow i)))
-                         ((eq v :null) (list :null))
-                         ((null v) (list :false))
-                         (t (%fp-item->collection v))))
+  (if (and (%fp-arrayp value) (%fp-arrayp shadow))
+      (let* ((values (coerce (%fp-element-seq value) 'list))
+             (shells (coerce (%fp-element-seq shadow) 'list)))
+        (loop for vs = values then (cdr vs)
+              for ss = shells then (cdr ss)
+              while (or vs ss)
+              for v = (if vs (car vs) :null)
+              for shell = (car ss)
+              append (cond ((and (eq v :null) (%fp-objectp shell))
+                            (list shell))
+                           ((eq v :null) (list :null))
+                           ((null v) (list :false))
+                           (t (%fp-item->collection v)))))
       (%fp-item->collection value)))
 
 (defun %fp-navigate-item (item name)
@@ -400,35 +505,38 @@
   ;; the length property of strings (fhirpath.js extension)
   (when (and (stringp item) (equal name "length"))
     (return-from %fp-navigate-item (list (length item))))
-  (when (hash-table-p item)
-    (multiple-value-bind (value found) (gethash name item)
+  (when (%fp-objectp item)
+    (multiple-value-bind (value found) (%fp-member item name)
       (if found
           (if (null value)
               (list :false)
               (%fp-shelled-collection
                value
-               (gethash (format nil "_~a" name) item)))
-          (let ((prefix-len (length name)))
-            (or
-             (loop for key being the hash-keys of item
-                     using (hash-value v)
-                   when (and (> (length key) prefix-len)
-                             (string= name key :end2 prefix-len)
-                             (upper-case-p (char key prefix-len)))
-                     ;; a present key holding NIL is JSON false,
-                     ;; not absence
-                     append (if (null v)
-                                (list :false)
-                                (%fp-item->collection v)))
-             ;; a _name shadow without a value twin: null-valued
-             ;; primitive(s), navigable as shells
-             (%fp-item->collection
-              (gethash (format nil "_~a" name) item))))))))
+               (%fp-member item (format nil "_~a" name))))
+          (let ((prefix-len (length name))
+                (choice '()))
+            (%fp-map-members
+             (lambda (key v)
+               (when (and (> (length key) prefix-len)
+                          (string= name key :end2 prefix-len)
+                          (upper-case-p (char key prefix-len)))
+                 ;; a present key holding NIL is JSON false,
+                 ;; not absence
+                 (setf choice
+                       (append choice
+                               (if (null v)
+                                   (list :false)
+                                   (%fp-item->collection v))))))
+             item)
+            (or choice
+                ;; a _name shadow without a value twin: null-valued
+                ;; primitive(s), navigable as shells
+                (%fp-item->collection
+                 (%fp-member item (format nil "_~a" name)))))))))
 
 (defun %fp-navigate (collection name)
   (loop for item in collection
-        append (if (and (hash-table-p item)
-                        (equal name (gethash "resourceType" item)))
+        append (if (equal name (%fp-resource-type item))
                    (list item)
                    (%fp-navigate-item item name))))
 
@@ -453,7 +561,7 @@
      (%fp-temporal-equal (%make-temporal (fp-temporal-kind b) a) b))
     ((and (fp-quantity-p a) (fp-quantity-p b))
      (let ((c (%fp-quantity-compare a b)))
-       (cond ((eq c :empty) :empty)     ; no UCUM conversion
+       (cond ((eq c :empty) :empty)     ; no UCUM conversion (UCUM ADR, future)
              ((zerop c) t)
              (t :false))))
     ((and (fp-quantity-p a) (%fp-number-p b)
@@ -469,7 +577,7 @@
     ((and (or (eq a :null) (%fp-primitive-shell-p a))
           (or (eq b :null) (%fp-primitive-shell-p b)))
      t)
-    ((and (hash-table-p a) (hash-table-p b))
+    ((and (%fp-objectp a) (%fp-objectp b))
      (if (%fp-deep-equal a b) t :false))
     (t :false)))
 
@@ -479,17 +587,23 @@
        (eq t (%fp-item-equal a b))))
 
 (defun %fp-deep-equal (a b)
+  ;; container nodes materialise here
+  (let ((a (%fp-materialize a)) (b (%fp-materialize b)))
+    (%fp-deep-equal-eager a b)))
+
+(defun %fp-deep-equal-eager (a b)
   (cond ((and (hash-table-p a) (hash-table-p b))
          (and (= (hash-table-count a) (hash-table-count b))
               (loop for key being the hash-keys of a
                       using (hash-value av)
                     always (multiple-value-bind (bv found)
                                (gethash key b)
-                             (and found (%fp-deep-equal av bv))))))
+                             (and found
+                                  (%fp-deep-equal-eager av bv))))))
         ((and (vectorp a) (vectorp b) (not (stringp a))
               (not (stringp b)))
          (and (= (length a) (length b))
-              (every #'%fp-deep-equal a b)))
+              (every #'%fp-deep-equal-eager a b)))
         ((and (%fp-number-p a) (%fp-number-p b)) (= a b))
         (t (equal a b))))
 
@@ -677,13 +791,19 @@
     "ParameterDefinition" "RelatedArtifact" "TriggerDefinition"))
 
 (defun %fp-primitive-shell-p (item)
-  (and (hash-table-p item)
-       (plusp (hash-table-count item))
-       (loop for key being the hash-keys of item
-             always (member key '("id" "extension") :test #'equal))))
+  (and (%fp-objectp item)
+       (let ((count 0) (shell t))
+         (%fp-map-members
+          (lambda (key v)
+            (declare (ignore v))
+            (incf count)
+            (unless (member key '("id" "extension") :test #'equal)
+              (setf shell nil)))
+          item)
+         (and shell (plusp count)))))
 
 (defun %fp-resource-p (item)
-  (and (hash-table-p item) (gethash "resourceType" item) t))
+  (and (%fp-resource-type item) t))
 
 (defun %fp-type-test (item type-name)
   (let* ((dot (position #\. type-name))
@@ -720,8 +840,9 @@
                         (t :time)))))
         ((equal name "Quantity")
          (if (equal namespace "FHIR")
-             (and (hash-table-p item) (gethash "value" item)
-                  (or (gethash "unit" item) (gethash "code" item))
+             (and (%fp-objectp item) (%fp-member item "value")
+                  (or (%fp-member item "unit")
+                      (%fp-member item "code"))
                   t)
              (fp-quantity-p item)))
         ((member name '("string" "uri" "url" "canonical" "code" "id"
@@ -739,21 +860,21 @@
         ((equal name "Resource") (%fp-resource-p item))
         ((equal name "DomainResource")
          (and (%fp-resource-p item)
-              (not (member (gethash "resourceType" item)
+              (not (member (%fp-resource-type item)
                            '("Bundle" "Binary" "Parameters")
                            :test #'equal))))
         ((equal name "Element")
          ;; everything below a resource is an Element
          (not (%fp-resource-p item)))
         ((equal name "BackboneElement")
-         (and (hash-table-p item) (not (%fp-resource-p item))))
+         (and (%fp-objectp item) (not (%fp-resource-p item))))
         ((member name +fhir-complex-types+ :test #'equal)
-         (and (hash-table-p item) (not (%fp-resource-p item))))
+         (and (%fp-objectp item) (not (%fp-resource-p item))))
         ((member name '("Object" "object" "Any") :test #'equal)
          ;; not a FHIR or System type: an error, not a silent false
          (%fp-error "unknown type ~a" type-name))
         ((%fp-resource-p item)
-         (equal name (gethash "resourceType" item)))
+         (equal name (%fp-resource-type item)))
         (t nil)))))
 
 (defun %fp-parse-expression ()
@@ -958,7 +1079,7 @@
                            ((equal op "&")
                             (flet ((text (x)
                                      (if (or (null x)
-                                             (hash-table-p x)
+                                             (%fp-objectp x)
                                              (eq x :null))
                                          ""
                                          (%fp-to-string-item x))))
@@ -1071,10 +1192,11 @@
     left))
 
 (defun %fp-coerce-operand (x)
-  (if (and (hash-table-p x) (gethash "value" x)
-           (or (gethash "code" x) (gethash "unit" x)))
-      (%make-quantity (gethash "value" x)
-                      (or (gethash "code" x) (gethash "unit" x)))
+  (if (and (%fp-objectp x) (%fp-member x "value")
+           (or (%fp-member x "code") (%fp-member x "unit")))
+      (%make-quantity (%fp-member x "value")
+                      (or (%fp-member x "code")
+                          (%fp-member x "unit")))
       x))
 
 (defun %fp-quantity-muldiv (op a b)
@@ -1404,22 +1526,29 @@
         (t (%fp-error "unknown coding ~a" scheme))))))
 
 (defun %fp-children (item)
-  (if (hash-table-p item)
-      (loop for key being the hash-keys of item
-              using (hash-value v)
-            unless (or (equal key "resourceType")
-                       (and (plusp (length key))
-                            (char= #\_ (char key 0))
-                            ;; shadow with a value twin: handled there
-                            (nth-value 1 (gethash (subseq key 1)
-                                                  item))))
-              append (if (and (plusp (length key))
-                              (char= #\_ (char key 0)))
-                         ;; shadow without a twin: the child is
-                         ;; only a null-primitive shell
-                         (%fp-item->collection v)
-                         (%fp-shelled-collection
-                          v (gethash (format nil "_~a" key) item))))
+  (if (%fp-objectp item)
+      (let ((table (%fp-member-table item))
+            (out '()))
+        (maphash
+         (lambda (key v)
+           (let ((shadow-p (and (plusp (length key))
+                                (char= #\_ (char key 0)))))
+             (unless (or (equal key "resourceType")
+                         ;; shadow with a value twin: handled there
+                         (and shadow-p
+                              (nth-value 1 (gethash (subseq key 1)
+                                                    table))))
+               (setf out
+                     (append out
+                             (if shadow-p
+                                 ;; shadow without a twin: the child is
+                                 ;; only a null-primitive shell
+                                 (%fp-item->collection v)
+                                 (%fp-shelled-collection
+                                  v (gethash (format nil "_~a" key)
+                                             table))))))))
+         table)
+        out)
       '()))
 
 (defun %fp-compile-function (name left)
@@ -1546,8 +1675,7 @@
                                         (t "Time"))))
                              ((%fp-resource-p item)
                               (values "FHIR"
-                                      (gethash "resourceType"
-                                               item)))
+                                      (%fp-resource-type item)))
                              ((%fp-primitive-shell-p item)
                               (values "FHIR" "string"))
                              (t (values "FHIR" "Element")))
@@ -1737,12 +1865,12 @@
                        (cond ((fp-quantity-p item) item)
                              ((%fp-number-p item)
                               (%make-quantity item "1"))
-                             ((and (hash-table-p item)
-                                   (gethash "value" item))
+                             ((and (%fp-objectp item)
+                                   (%fp-member item "value"))
                               (%make-quantity
-                               (gethash "value" item)
-                               (or (gethash "code" item)
-                                   (gethash "unit" item) "1")))
+                               (%fp-member item "value")
+                               (or (%fp-member item "code")
+                                   (%fp-member item "unit") "1")))
                              (t nil))))
                  (cond ((null quantity) '())
                        ((or (null target)
@@ -1833,7 +1961,7 @@
                        ;; scalar-convertible items only: primitive
                        ;; shells and complexes are not joinable text
                        (parts (loop for item in input
-                                    unless (or (hash-table-p item)
+                                    unless (or (%fp-objectp item)
                                                (eq item :null))
                                       collect (%fp-to-string-item
                                                item))))
@@ -2149,7 +2277,7 @@
           ((equal name "hasValue")
            (deffn ()
              (%fp-bool (and input (not (cdr input))
-                            (not (hash-table-p (first input)))))))
+                            (not (%fp-objectp (first input)))))))
           ((equal name "extension")
            (deffn (url)
              (let ((wanted (arg-single url focus env "extension")))
@@ -2157,9 +2285,9 @@
                      append (loop for ext in (%fp-navigate-item
                                               item "extension")
                                   when (equal wanted
-                                              (and (hash-table-p ext)
-                                                   (gethash "url"
-                                                            ext)))
+                                              (and (%fp-objectp ext)
+                                                   (%fp-member
+                                                    ext "url")))
                                     collect ext)))))
           ((equal name "htmlChecks")
            (deffn () (%fp-bool t)))     ; narrative checks: vacuous
@@ -2168,8 +2296,9 @@
              (if *fhirpath-resolver*
                  (loop for item in input
                        for ref = (cond ((stringp item) item)
-                                       ((hash-table-p item)
-                                        (gethash "reference" item)))
+                                       ((%fp-objectp item)
+                                        (%fp-member item
+                                                    "reference")))
                        when ref
                          append (funcall *fhirpath-resolver* ref))
                  '())))
@@ -2208,7 +2337,14 @@
               (%fp-compile expression)))))
 
 (defun fhirpath-eval (expression resource &key env)
-  (let ((environment (make-hash-table :test #'equal)))
+  (let ((environment (make-hash-table :test #'equal))
+        ;; node input gets a member memo for the evaluation unless
+        ;; the caller already scoped one
+        (*node-members* (or *node-members*
+                            (and (%fp-node-p resource)
+                                 (make-hash-table :test #'eql))))
+        ;; the front cache carries over only with an inherited memo
+        (*node-members-last* (and *node-members* *node-members-last*)))
     (when env
       (maphash (lambda (k v) (setf (gethash k environment) v)) env))
     (unless (gethash "resource" environment)
@@ -2227,6 +2363,8 @@
         ((fp-quantity-p item)
          (%obj "value" (fp->json (fp-quantity-value item))
                "unit" (fp-quantity-unit item)))
+        ;; document handles leave the engine as eager values
+        ((%fp-node-p item) (jaysimd:json-value item))
         (t item)))
 
 (defun fhirpath-true-p (result)

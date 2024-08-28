@@ -227,14 +227,21 @@
         (planned '()))
     (unless (and entries (eq :array (jaysimd:json-type entries)))
       (error "Bundle without entry array"))
+    ;; the gate runs before planning, on the document as the client
+    ;; sent it, without the mutation overlay
+    (jaysimd:map-json-array
+     (lambda (entry)
+       (when (eq :object (jaysimd:json-type entry))
+         (let* ((resource (jaysimd:json-get entry "resource"))
+                (rtype (%resource-type resource)))
+           ;; entries without resourceType fail in %plan-entry
+           (when rtype
+             (%maybe-validate-parsed rtype resource)))))
+     entries)
     (jaysimd:map-json-array
      (lambda (entry) (push (%plan-entry entry idmap) planned))
      entries)
     (setf planned (nreverse planned))
-    ;; the invariant gate covers transaction entries too, before any of
-    ;; them touches the DB
-    (dolist (p planned)
-      (%maybe-validate-parsed (seventh p) (fourth p)))
     ;; gate every entry before any touches the DB; update entries are
     ;; compared with the stored rows, hence the connection
     (when (some (lambda (p) (%rbac-plan (seventh p))) planned)

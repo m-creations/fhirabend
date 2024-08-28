@@ -45,8 +45,11 @@
 
 (defun %get (object &rest keys)
   (loop for key in keys
-        do (setf object (and (hash-table-p object)
-                             (gethash key object))))
+        do (setf object
+                 (cond ((hash-table-p object) (gethash key object))
+                       ((%fp-objectp object)
+                        (nth-value 0 (%fp-member object key)))
+                       (t nil))))
   object)
 
 (defun %ext (element url-suffix)

@@ -24,7 +24,7 @@ if [ "$SRC" = "--from-corpus" ]; then
             > "$WORK/loinc.json"
 else
     # release version from the file name (Loinc_2.82.zip -> 2.82)
-    VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1)
+    VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
     case "$SRC" in
         *.zip)
             # a LOINC release zip: use the main table

@@ -4,19 +4,34 @@
 
 (in-suite fhirabend-tests)
 
-(defparameter *fp-patient*
-  (jaysimd:parse "{\"resourceType\":\"Patient\",
+(defparameter *fp-patient-source*
+  "{\"resourceType\":\"Patient\",
     \"name\":[{\"family\":\"Chalmers\",\"given\":[\"Peter\",\"James\"]},
              {\"family\":\"Windsor\",\"given\":[\"Pete\"]}],
     \"birthDate\":\"1974-12-25\",
     \"active\":true,
     \"deceasedBoolean\":false,
     \"contact\":[{\"name\":{\"family\":\"du Marche\"}}],
-    \"extension\":[{\"url\":\"http://x.org/flavour\",\"valueString\":\"plain\"}]}"))
+    \"extension\":[{\"url\":\"http://x.org/flavour\",\"valueString\":\"plain\"}]}")
+
+(defparameter *fp-patient* (jaysimd:parse *fp-patient-source*))
+
+(defparameter *fp-patient-document*
+  (jaysimd:document-root
+   (jaysimd:parse-document *fp-patient-source*)))
 
 (defun fp (expression)
-  (mapcar #'fhirabend::fp->json
-          (fhirabend::fhirpath-eval expression *fp-patient*)))
+  (let ((eager (mapcar #'fhirabend::fp->json
+                       (fhirabend::fhirpath-eval expression
+                                                 *fp-patient*)))
+        (tape (mapcar #'fhirabend::fp->json
+                      (fhirabend::fhirpath-eval
+                       expression *fp-patient-document*))))
+    (is (and (= (length eager) (length tape))
+             (every #'fhirabend::%fp-deep-equal eager tape))
+        "representation divergence for ~s: eager ~s, tape ~s"
+        expression eager tape)
+    eager))
 
 (deftest test-fhirpath-engine ()
   ;; navigation
@@ -114,7 +129,7 @@
             "6.3_types :: ** Extension.url is System.String")
 (%spec-skip "DSTU2 model typing (untyped engine, R4-only server)"
             "6.3_types :: ** Check if the nested nodes in the DSTU2 model are of the correct type")
-(%spec-skip "UCUM annum/calendar-year exact conversion factors"
+(%spec-skip "UCUM annum/calendar-year exact conversion factors (future UCUM ADR)"
             "6.6_math :: ** Changing the places of the terms may change the sum because of the year/month conversion factor")
 
 (defun %spec-case-key (file-name test)
@@ -142,24 +157,36 @@
   (and (= (length got) (length expected))
        (every #'%spec-item-equal got expected)))
 
-(defun run-fhirpath-spec-cases (&key report)
+(defun run-fhirpath-spec-cases (&key report (representation :eager))
   (let ((resources (make-hash-table :test #'equal))
         (passed 0) (failed 0) (skipped 0) (skip-passes 0)
         (failing '()) (unexpected-skip-passes '()))
-    (flet ((input-for (test subject)
+    (flet ((input-for (test subject document)
              (let ((file (gethash "inputfile" test)))
-               (if file
-                   (or (gethash file resources)
-                       (setf (gethash file resources)
-                             (jaysimd:parse
-                              (uiop:read-file-string
-                               (merge-pathnames
-                                (format nil "resources/~a" file)
-                                *fhirpath-cases-dir*)))))
-                   subject))))
+               (cond
+                 (file
+                  (or (gethash file resources)
+                      (setf (gethash file resources)
+                            (let ((text (uiop:read-file-string
+                                         (merge-pathnames
+                                          (format nil "resources/~a"
+                                                  file)
+                                          *fhirpath-cases-dir*))))
+                              (if (eq representation :document)
+                                  (jaysimd:document-root
+                                   (jaysimd:parse-document text))
+                                  (jaysimd:parse text))))))
+                 ((eq representation :document)
+                  (let ((node (jaysimd:json-get document "subject")))
+                    (and node (fhirabend::%fp-normal node))))
+                 (t subject)))))
       (dolist (case-file (directory (merge-pathnames
                                      "*.json" *fhirpath-cases-dir*)))
         (let* ((doc (jaysimd:parse (uiop:read-file-string case-file)))
+               (document (and (eq representation :document)
+                              (jaysimd:document-root
+                               (jaysimd:parse-document
+                                (uiop:read-file-string case-file)))))
                (name (pathname-name case-file))
                (subject (gethash "subject" doc)))
           (loop
@@ -179,7 +206,8 @@
                               (loop for item
                                       in (fhirabend::fhirpath-eval
                                           expression
-                                          (input-for test subject))
+                                          (input-for test subject
+                                                     document))
                                     unless (or (eq item :null)
                                                (fhirabend::%fp-primitive-shell-p
                                                 item))
@@ -220,10 +248,14 @@
               (nreverse failing)))))
 
 (deftest test-fhirpath-spec-cases ()
-  (multiple-value-bind (passed failed skipped skip-passes)
-      (run-fhirpath-spec-cases)
-    (is (plusp passed))
-    (is (zerop failed))
-    (is (zerop skip-passes))
-    (format t "~&[fhirpath-spec] ~d passed, ~d skipped~%"
-            passed skipped)))
+  ;; the gold standard runs once per representation: eager values
+  ;; and document nodes
+  (dolist (representation '(:eager :document))
+    (multiple-value-bind (passed failed skipped skip-passes)
+        (run-fhirpath-spec-cases :representation representation)
+      (is (plusp passed))
+      (is (zerop failed)
+          "spec failures under the ~s representation" representation)
+      (is (zerop skip-passes))
+      (format t "~&[fhirpath-spec ~a] ~d passed, ~d skipped~%"
+              representation passed skipped))))

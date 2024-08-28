@@ -4,6 +4,8 @@
 
 (defvar *validate-writes* nil)
 
+(defvar *fail-fast* nil)
+
 (defvar *invariant-cache* (make-hash-table :test #'equal))
 
 (defvar *invariant-lock*
@@ -82,28 +84,40 @@
 
 (defun %validate-resource (rtype resource)
   (let ((*fhirpath-resolver* #'%internal-resolve)
+        ;; one member decode per object node for the whole validation
+        (*node-members* (make-hash-table :test #'eql))
+        (*node-members-last* nil)
         (environment (make-hash-table :test #'equal)))
     (setf (gethash "resource" environment) (list resource)
           (gethash "context" environment) (list resource)
           (gethash "rootResource" environment) (list resource))
-    (append
-     (%validate-structure rtype resource)
-     (loop for invariant in (%invariants rtype)
-           append (loop for element in (%elements-at-path
-                                        resource
-                                        (%invariant-path invariant))
-                        when (eq :false
-                                 (%fp-singleton-boolean
-                                  (handler-case
-                                      (funcall
-                                       (%invariant-compiled invariant)
-                                       (list element)
-                                       environment)
-                                    (fhirpath-error () '()))))
-                          collect (list (%invariant-key invariant)
-                                        (%invariant-severity invariant)
-                                        (%invariant-human invariant)
-                                        (%invariant-path invariant)))))))
+    (catch '%fail-fast
+      (append
+       (%validate-structure rtype resource)
+       (loop for invariant in (%invariants rtype)
+             append (loop for element in (%elements-at-path
+                                          resource
+                                          (%invariant-path invariant))
+                          when (eq :false
+                                   (%fp-singleton-boolean
+                                    (handler-case
+                                        (funcall
+                                         (%invariant-compiled invariant)
+                                         (list element)
+                                         environment)
+                                      (fhirpath-error () '()))))
+                            append
+                            (let ((v (list (%invariant-key invariant)
+                                           (%invariant-severity
+                                            invariant)
+                                           (%invariant-human invariant)
+                                           (%invariant-path
+                                            invariant))))
+                              (when (and *fail-fast*
+                                         (not (equal (second v)
+                                                     "warning")))
+                                (throw '%fail-fast (list v)))
+                              (list v))))))))
 
 (defun %operation-outcome (violations)
   (%obj "resourceType" "OperationOutcome"
@@ -172,12 +186,12 @@
 
 (defun %maybe-validate-parsed (rtype resource)
   (when *validate-writes*
-    (let* ((resource
-             ;; the FHIRPath engine navigates the parsed representation, so
-             ;; materialise a lazy document node first
-             (if (hash-table-p resource)
-                 resource
-                 (jaysimd:json-value resource)))
+    ;; both representations validate directly: eager values and lazy
+    ;; document nodes
+    (let* ((*fail-fast* (let ((tenant (%effective-tenant)))
+                          (and tenant
+                               (eq :fail-fast
+                                   (tenant-validation-mode tenant)))))
            (errors (remove "warning"
                            (%validate-resource rtype resource)
                            :key #'second :test #'equal)))
@@ -191,7 +205,9 @@
 
 (defun %maybe-validate-write (rtype body)
   (when *validate-writes*
-    (%maybe-validate-parsed rtype (jaysimd:parse body))))
+    (%maybe-validate-parsed rtype
+                            (jaysimd:document-root
+                             (jaysimd:parse-document body)))))
 
 (defparameter *primitive-regexes*
   '(("date" . "([0-9]([0-9]([0-9][1-9]|[1-9]0)|[1-9]00)|[1-9]000)(-(0[1-9]|1[0-2])(-(0[1-9]|[1-2][0-9]|3[0-1]))?)?")
@@ -325,39 +341,47 @@
                  (format nil "does not match the ~a pattern" code))))))
 
 (defun %json-equal (a b)
+  ;; A is a compiled (eager) definition value; B may be a document node
   (cond
-    ((and (hash-table-p a) (hash-table-p b))
-     (and (= (hash-table-count a) (hash-table-count b))
-          (block walk
-            (maphash (lambda (k v)
-                       (multiple-value-bind (bv found) (gethash k b)
-                         (unless (and found (%json-equal v bv))
-                           (return-from walk nil))))
-                     a)
-            t)))
+    ((hash-table-p a)
+     (and (%fp-objectp b)
+          (let ((bt (%fp-member-table b)))
+            (and (= (hash-table-count a) (hash-table-count bt))
+                 (block walk
+                   (maphash
+                    (lambda (k v)
+                      (multiple-value-bind (bv found) (gethash k bt)
+                        (unless (and found (%json-equal v bv))
+                          (return-from walk nil))))
+                    a)
+                   t)))))
     ((and (vectorp a) (not (stringp a)))
-     (and (vectorp b) (not (stringp b))
-          (= (length a) (length b))
-          (every #'%json-equal a b)))
+     (and (%fp-arrayp b)
+          (let ((be (%fp-element-seq b)))
+            (and (= (length a) (length be))
+                 (every #'%json-equal a be)))))
     ((and (realp a) (realp b)) (= a b))
     (t (equal a b))))
 
 (defun %json-pattern-p (pattern value)
   (cond
     ((hash-table-p pattern)
-     (and (hash-table-p value)
-          (block walk
-            (maphash (lambda (k pv)
-                       (multiple-value-bind (vv found) (gethash k value)
-                         (unless (and found (%json-pattern-p pv vv))
-                           (return-from walk nil))))
-                     pattern)
-            t)))
+     (and (%fp-objectp value)
+          (let ((vt (%fp-member-table value)))
+            (block walk
+              (maphash
+               (lambda (k pv)
+                 (multiple-value-bind (vv found) (gethash k vt)
+                   (unless (and found (%json-pattern-p pv vv))
+                     (return-from walk nil))))
+               pattern)
+              t))))
     ((and (vectorp pattern) (not (stringp pattern)))
-     (and (vectorp value) (not (stringp value))
-          (every (lambda (p)
-                   (some (lambda (v) (%json-pattern-p p v)) value))
-                 pattern)))
+     (and (%fp-arrayp value)
+          (let ((ve (%fp-element-seq value)))
+            (every (lambda (p)
+                     (some (lambda (v) (%json-pattern-p p v)) ve))
+                   pattern))))
     (t (%json-equal pattern value))))
 
 (defstruct (%eldef (:constructor %make-eldef))
@@ -640,36 +664,37 @@
           (cond
             ((and (equal ty "code") (stringp value))
              (check nil value ipath))
-            ((and (equal ty "Coding") (hash-table-p value))
+            ((and (equal ty "Coding") (%fp-objectp value))
              (let ((code (%get value "code")))
                (when (stringp code)
                  (check (%get value "system") code ipath))))
-            ((and (equal ty "CodeableConcept") (hash-table-p value))
+            ((and (equal ty "CodeableConcept") (%fp-objectp value))
              (let ((codings (%get value "coding")))
-               (when (and (vectorp codings) (not (stringp codings))
-                          (plusp (length codings)))
+               (when (%fp-arrayp codings)
                  ;; any coding in the ValueSet satisfies the binding; report only
                  ;; when every checkable coding misses
-                 (let ((checked nil))
-                   (loop for coding across codings
-                         when (hash-table-p coding)
-                           do (let ((code (%get coding "code")))
+                 (let ((checked nil) (hit nil))
+                   (block scan
+                     (map nil
+                          (lambda (coding)
+                            (when (%fp-objectp coding)
+                              (let ((code (%get coding "code")))
                                 (when (stringp code)
                                   (multiple-value-bind (ok c)
-                                      (%vs-membership vs
-                                                      (%get coding "system")
-                                                      code)
+                                      (%vs-membership
+                                       vs (%get coding "system") code)
                                     (when c
                                       (setf checked t)
-                                      (when ok (return nil))))))
-                         finally
-                            (return
-                              (when checked
-                                (list (list "binding" "error"
-                                            (format nil "no coding is in the required ValueSet ~a"
-                                                    vs)
-                                            ipath)))))))))
-            ((and (equal ty "Quantity") (hash-table-p value))
+                                      (when ok
+                                        (setf hit t)
+                                        (return-from scan))))))))
+                          (%fp-element-seq codings)))
+                   (when (and checked (not hit))
+                     (list (list "binding" "error"
+                                 (format nil "no coding is in the required ValueSet ~a"
+                                         vs)
+                                 ipath)))))))
+            ((and (equal ty "Quantity") (%fp-objectp value))
              (let ((code (%get value "code")))
                (when (stringp code)
                  (check (%get value "system") code ipath))))
@@ -698,34 +723,38 @@
                   append
                   (cond
                     ((eq seg :this) (list v))
-                    ((not (hash-table-p v)) '())
+                    ((not (%fp-objectp v)) '())
                     ((and (consp seg) (eq (first seg) :extension))
-                     (let ((exts (gethash "extension" v)))
-                       (when (and (vectorp exts) (not (stringp exts)))
-                         (loop for e across exts
-                               when (and (hash-table-p e)
-                                         (equal (gethash "url" e)
-                                                (second seg)))
-                                 collect e))))
+                     (loop for e in (%fp-elements
+                                     (nth-value
+                                      0 (%fp-member v "extension")))
+                           when (and (%fp-objectp e)
+                                     (equal (%get e "url")
+                                            (second seg)))
+                             collect e))
                     ((stringp seg)
-                     (multiple-value-bind (direct found) (gethash seg v)
+                     (multiple-value-bind (direct found)
+                         (%fp-member v seg)
                        (cond
-                         (found (if (and (vectorp direct)
-                                         (not (stringp direct)))
-                                    (coerce direct 'list)
+                         (found (if (%fp-arrayp direct)
+                                    (%fp-elements direct)
                                     (list direct)))
                          (t ;; choice: valueQuantity for path "value"
-                          (loop for k being the hash-keys of v
-                                  using (hash-value kv)
-                                when (and (> (length k) (length seg))
+                          (let ((hits '()))
+                            (%fp-map-members
+                             (lambda (k kv)
+                               (when (and (> (length k) (length seg))
                                           (string= seg k
                                                    :end2 (length seg))
                                           (upper-case-p
                                            (char k (length seg))))
-                                  append (if (and (vectorp kv)
-                                                  (not (stringp kv)))
-                                             (coerce kv 'list)
-                                             (list kv)))))))
+                                 (setf hits
+                                       (append hits
+                                               (if (%fp-arrayp kv)
+                                                   (%fp-elements kv)
+                                                   (list kv))))))
+                             v)
+                            hits)))))
                     (t '())))))))
 
 (defun %slice-subtree-def (sdt slice-def segments)
@@ -781,7 +810,7 @@
                       (let ((ity (cond
                                    (ty ty)
                                    ((and (= 1 (length values))
-                                         (hash-table-p (first values)))
+                                         (%fp-objectp (first values)))
                                     (%get (first values) "resourceType"))
                                    (t nil))))
                         (and ity
@@ -864,27 +893,29 @@
                         (equal name (%eldef-name d))))
                  defs))
 
-(defun %json-array-p (v) (and (vectorp v) (not (stringp v))))
+(defun %json-array-p (v) (%fp-arrayp v))
 
 (defun %walk-base (resource sdt id rp)
   (let ((violations '())
         (element-sdt (%structure "Element")))
     (labels
         ((bad (human path)
-           (push (list "structure" "error" human path) violations))
-         (companion-ok (object key index)
+           (let ((v (list "structure" "error" human path)))
+             (push v violations)
+             (when *fail-fast* (throw '%fail-fast (list v)))))
+         (companion-ok (members key index)
            (let ((companion (gethash (concatenate 'string "_" key)
-                                     object)))
+                                     members)))
              (and (%json-array-p companion)
-                  (> (length companion) index)
-                  (hash-table-p (aref companion index)))))
+                  (%fp-objectp (nth index
+                                    (%fp-elements companion))))))
          (validate-companion (value rp)
            (let ((element-sdt element-sdt))
              (when element-sdt
                (flet ((one (v rp)
                         (cond
                           ((eq v :null))
-                          ((hash-table-p v)
+                          ((%fp-objectp v)
                            (setf violations
                                  (revappend
                                   (%walk-base v element-sdt "Element" rp)
@@ -893,9 +924,10 @@
                                           (%rp-string rp))
                                   "Element")))))
                  (if (%json-array-p value)
-                     (loop for v across value
-                           for i from 0
-                           do (one v (cons i rp)))
+                     (let ((i -1))
+                       (map nil (lambda (v)
+                                  (one v (cons (incf i) rp)))
+                            (%fp-element-seq value)))
                      (one value rp))))))
          (check-value (value def ty child-id rp)
            (let ((types (if ty (list ty) (%eldef-types def))))
@@ -912,13 +944,15 @@
                       (%eldef-id def))
                  (return-from check-value)))
              (when (%eldef-binding def)
-               (setf violations
-                     (revappend (%binding-violations def value
-                                                     (%rp-string rp))
-                                violations)))
+               (let ((bv (%binding-violations def value
+                                              (%rp-string rp))))
+                 (when bv
+                   (setf violations (revappend bv violations))
+                   (when *fail-fast*
+                     (throw '%fail-fast (list (first bv)))))))
              (cond
                ((%eldef-cref def)
-                (if (hash-table-p value)
+                (if (%fp-objectp value)
                     (setf violations
                           (revappend
                            (%walk-base value sdt
@@ -930,7 +964,7 @@
                ((null types))
                ((member (first types) '("BackboneElement" "Element")
                         :test #'equal)
-                (if (hash-table-p value)
+                (if (%fp-objectp value)
                     (setf violations
                           (revappend (%walk-base value sdt child-id rp)
                                      violations))
@@ -939,7 +973,7 @@
                          (%eldef-id def))))
                ((member (first types) '("Resource" "DomainResource")
                         :test #'equal)
-                (let ((inner-type (and (hash-table-p value)
+                (let ((inner-type (and (%fp-objectp value)
                                        (%get value "resourceType"))))
                   (if inner-type
                       (setf violations
@@ -957,7 +991,7 @@
                     (bad (format nil "~a ~a" (%rp-string rp) problem)
                          (%eldef-id def)))))
                (t
-                (if (hash-table-p value)
+                (if (%fp-objectp value)
                     (let ((inner (%eldef-type-structure def
                                                         (first types))))
                       (when inner
@@ -968,7 +1002,7 @@
                     (bad (format nil "~a must be an object (~a)"
                                  (%rp-string rp) (first types))
                          (%eldef-id def)))))))
-         (check-member (object key value defs rp)
+         (check-member (members key value defs rp)
            (multiple-value-bind (def ty) (%find-def-fast sdt id defs key)
              (cond
                ((null def)
@@ -984,22 +1018,24 @@
                       (child-rp (cons key rp)))
                   (if (%eldef-many-p def)
                       (if (%json-array-p value)
-                          (let ((n 0))
-                            (loop for item across value
-                                  for i from 0
-                                  do (if (eq item :null)
-                                         (unless (companion-ok object
-                                                               key i)
-                                           (bad (format nil "~a[~d] is null without a matching _~a extension entry"
-                                                        (%rp-string
-                                                         child-rp)
-                                                        i key)
-                                                child-id))
-                                         (progn
-                                           (incf n)
-                                           (check-value
-                                            item def ty child-id
-                                            (cons i child-rp)))))
+                          (let ((n 0) (i -1))
+                            (map nil
+                                 (lambda (item)
+                                   (incf i)
+                                   (if (eq item :null)
+                                       (unless (companion-ok members
+                                                             key i)
+                                         (bad (format nil "~a[~d] is null without a matching _~a extension entry"
+                                                      (%rp-string
+                                                       child-rp)
+                                                      i key)
+                                              child-id))
+                                       (progn
+                                         (incf n)
+                                         (check-value
+                                          item def ty child-id
+                                          (cons i child-rp)))))
+                                 (%fp-element-seq value))
                             (when (and (%eldef-max def)
                                        (> n (%eldef-max def)))
                               (bad (format nil "element ~a allows at most ~d item~:p in ~a (found ~d)"
@@ -1021,48 +1057,60 @@
                         (t (check-value value def ty child-id
                                         child-rp))))))))))
       (let ((defs (gethash id (%sdtype-children sdt))))
-        (when (hash-table-p resource)
-          (maphash
-           (lambda (key value)
-             (cond
-               ((equal key "resourceType")
-                (unless (equal id (%sdtype-root sdt))
-                  (bad (format nil "unexpected resourceType member in ~a"
-                               (%rp-string rp))
-                       id)))
-               ((and (plusp (length key)) (char= #\_ (char key 0)))
-                (if (%find-def-fast sdt id defs (subseq key 1))
-                    (validate-companion value (cons key rp))
-                    (bad (format nil "unknown element ~a in ~a" key
+        (when (%fp-objectp resource)
+          (let ((members (%fp-member-table resource)))
+            (maphash
+             (lambda (key value)
+               (cond
+                 ((equal key "resourceType")
+                  (unless (equal id (%sdtype-root sdt))
+                    (bad (format nil "unexpected resourceType member in ~a"
                                  (%rp-string rp))
                          id)))
-               (t (check-member resource key value defs rp))))
-           resource)
-          (dolist (def defs)
-            (unless (%eldef-slice-name def)
-              (when (and (>= (%eldef-min def) 1)
-                         (not (%eldef-forbidden-p def)))
-                (let ((present
-                        (if (%eldef-choice-p def)
-                            (loop for k being the hash-keys of resource
-                                  thereis (nth-value
-                                           1 (%find-choice-def
-                                              (list def) k)))
-                            (or (nth-value 1 (gethash (%eldef-name def)
-                                                      resource))
-                                (nth-value 1 (gethash (%eldef-uname def)
-                                                      resource))))))
-                  (unless present
-                    (bad (format nil "required element ~a missing in ~a"
-                                 (%eldef-name def) (%rp-string rp))
-                         (%eldef-id def))))))))))
+                 ((and (plusp (length key))
+                       (char= #\_ (char key 0)))
+                  (if (%find-def-fast sdt id defs (subseq key 1))
+                      (validate-companion value (cons key rp))
+                      (bad (format nil "unknown element ~a in ~a"
+                                   key (%rp-string rp))
+                           id)))
+                 (t (check-member members key value defs rp))))
+             members)
+            (dolist (def defs)
+              (unless (%eldef-slice-name def)
+                (when (and (>= (%eldef-min def) 1)
+                           (not (%eldef-forbidden-p def)))
+                  (let ((present
+                          (if (%eldef-choice-p def)
+                              (block probe
+                                (maphash
+                                 (lambda (k v)
+                                   (declare (ignore v))
+                                   (when (nth-value
+                                          1 (%find-choice-def
+                                             (list def) k))
+                                     (return-from probe t)))
+                                 members)
+                                nil)
+                              (or (nth-value
+                                   1 (gethash (%eldef-name def)
+                                              members))
+                                  (nth-value
+                                   1 (gethash (%eldef-uname def)
+                                              members))))))
+                    (unless present
+                      (bad (format nil "required element ~a missing in ~a"
+                                   (%eldef-name def) (%rp-string rp))
+                           (%eldef-id def)))))))))))
     (nreverse violations)))
 
 (defun %walk-profile (resource sdt id rp)
   (let ((violations '()))
     (labels
         ((bad (kind human path)
-           (push (list kind "error" human path) violations))
+           (let ((v (list kind "error" human path)))
+             (push v violations)
+             (when *fail-fast* (throw '%fail-fast (list v)))))
          (check-value (value def ty rp)
            (declare (ignorable ty))
            (let ((fixed (%eldef-fixed def)))
@@ -1080,14 +1128,16 @@
                     (%eldef-id def))
                (return-from check-value)))
            (when (%eldef-binding def)
-             (setf violations
-                   (revappend (%binding-violations def value
-                                                   (%rp-string rp))
-                              violations)))
+             (let ((bv (%binding-violations def value
+                                            (%rp-string rp))))
+               (when bv
+                 (setf violations (revappend bv violations))
+                 (when *fail-fast*
+                   (throw '%fail-fast (list (first bv)))))))
            (let ((target (if (%eldef-cref def)
                              (subseq (%eldef-cref def) 1)
                              (%eldef-id def))))
-             (when (and (hash-table-p value)
+             (when (and (%fp-objectp value)
                         (gethash target (%sdtype-children sdt))
                         (not (member (first (%eldef-types def))
                                      '("Resource" "DomainResource")
@@ -1134,13 +1184,15 @@
                                           (%eldef-id head)))
                                    (check-value item def ty rp))))))
                        (if (%json-array-p value)
-                           (let ((n 0))
-                             (loop for item across value
-                                   for i from 0
-                                   unless (eq item :null)
-                                     do (incf n)
-                                        (route-and-check
-                                         item (cons i child-rp)))
+                           (let ((n 0) (i -1))
+                             (map nil
+                                  (lambda (item)
+                                    (incf i)
+                                    (unless (eq item :null)
+                                      (incf n)
+                                      (route-and-check
+                                       item (cons i child-rp))))
+                                  (%fp-element-seq value))
                              (when (and (%eldef-max def)
                                         (> n (%eldef-max def)))
                                (bad "structure"
@@ -1158,33 +1210,42 @@
                              (route-and-check value child-rp))))))))))
       (let ((defs (gethash id (%sdtype-children sdt)))
             (slice-counts (make-hash-table :test #'equal)))
-        (when (and defs (hash-table-p resource))
-          (maphash
-           (lambda (key value)
-             (unless (or (equal key "resourceType")
-                         (and (plusp (length key))
-                              (char= #\_ (char key 0))))
-               (check-member key value defs slice-counts rp)))
-           resource)
-          (dolist (def defs)
-            (unless (%eldef-slice-name def)
-              (when (and (>= (%eldef-min def) 1)
-                         (not (%eldef-forbidden-p def)))
-                (let ((present
-                        (if (%eldef-choice-p def)
-                            (loop for k being the hash-keys of resource
-                                  thereis (nth-value
-                                           1 (%find-choice-def
-                                              (list def) k)))
-                            (or (nth-value 1 (gethash (%eldef-name def)
-                                                      resource))
-                                (nth-value 1 (gethash (%eldef-uname def)
-                                                      resource))))))
-                  (unless present
-                    (bad "structure"
-                         (format nil "required element ~a missing in ~a"
-                                 (%eldef-name def) (%rp-string rp))
-                         (%eldef-id def)))))))
+        (when (and defs (%fp-objectp resource))
+          (let ((members (%fp-member-table resource)))
+            (maphash
+             (lambda (key value)
+               (unless (or (equal key "resourceType")
+                           (and (plusp (length key))
+                                (char= #\_ (char key 0))))
+                 (check-member key value defs slice-counts rp)))
+             members)
+            (dolist (def defs)
+              (unless (%eldef-slice-name def)
+                (when (and (>= (%eldef-min def) 1)
+                           (not (%eldef-forbidden-p def)))
+                  (let ((present
+                          (if (%eldef-choice-p def)
+                              (block probe
+                                (maphash
+                                 (lambda (k v)
+                                   (declare (ignore v))
+                                   (when (nth-value
+                                          1 (%find-choice-def
+                                             (list def) k))
+                                     (return-from probe t)))
+                                 members)
+                                nil)
+                              (or (nth-value
+                                   1 (gethash (%eldef-name def)
+                                              members))
+                                  (nth-value
+                                   1 (gethash (%eldef-uname def)
+                                              members))))))
+                    (unless present
+                      (bad "structure"
+                           (format nil "required element ~a missing in ~a"
+                                   (%eldef-name def) (%rp-string rp))
+                           (%eldef-id def))))))))
           (dolist (def defs)
             (when (%eldef-slice-name def)
               (let ((n (gethash (cons (%eldef-name def)
@@ -1206,8 +1267,11 @@
     (nreverse violations)))
 
 (defun %profile-probe-clean-p (item psdt)
-  (and (null (%walk-profile item psdt (%sdtype-root psdt) nil))
-       t))
+  ;; a probe only needs clean or not: abort on the first finding
+  (let ((*fail-fast* t))
+    (and (null (catch '%fail-fast
+                 (%walk-profile item psdt (%sdtype-root psdt) nil)))
+         t)))
 
 (defvar *validate-profiles* t)
 
@@ -1218,11 +1282,9 @@
         '()
         (append
          (%walk-base resource base rtype rp)
-         (loop for url across (or (and *validate-profiles*
-                                       (let ((p (%get resource "meta"
-                                                      "profile")))
-                                         (and (%json-array-p p) p)))
-                                  #())
+         (loop for url in (and *validate-profiles*
+                               (%fp-elements
+                                (%get resource "meta" "profile")))
                when (stringp url)
                  append
                  (let ((profile (%structure-by-url url)))
@@ -1242,3 +1304,20 @@
 
 (defun %validate-structure (rtype resource)
   (%structure-violations rtype resource))
+
+(defun preseed-validation-caches ()
+  (let ((types 0) (invariants 0) (canonicals 0) (start (get-internal-real-time)))
+    (maphash (lambda (type table)
+               (declare (ignore table))
+               (when (%structure type) (incf types))
+               (incf invariants (length (%invariants type))))
+             (tenant-types *tenant*))
+    (maphash (lambda (url file)
+               (declare (ignore file))
+               (when (%structure-by-url url) (incf canonicals)))
+             (%canonical-index))
+    (format t "~&[validate] ~a: pre-seeded ~d type~:p, ~d canonical~:p, ~
+               ~d invariant~:p in ~,1fs~%"
+            (tenant-name *tenant*) types canonicals invariants
+            (/ (- (get-internal-real-time) start)
+               internal-time-units-per-second))))
