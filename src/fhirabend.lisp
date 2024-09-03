@@ -292,8 +292,8 @@
     (%note-writes (%qtable table) 1)
     id))
 
-(defun ingest (body-string)
-  (let* ((doc (jaysimd:parse-document body-string))
+(defun ingest (body)
+  (let* ((doc (jaysimd:parse-document body))
          (root (jaysimd:document-root doc))
          (rtype (%resource-type root)))
     (unless rtype
@@ -696,8 +696,9 @@
     ((and (equal method "POST") (null rtype))
      (%rest-post-base body))                       ; transaction/create
     ((and (equal method "POST") rtype (equal id "_search") (null sub))
-     ;; form-encoded body, same semantics as the GET query
-     (%rest-search rtype body))
+     ;; form-encoded body, same semantics as the GET query; decoded here
+     (%rest-search rtype (and body (sb-ext:octets-to-string
+                                    body :external-format :utf-8))))
     ((and (equal method "GET") rtype (equal id "_history") (null sub))
      (%rest-history rtype nil query))
     ((and (equal method "GET") rtype id (equal sub "_history"))
@@ -750,10 +751,9 @@
     (let* ((method (hclo:request-method req))
            (path (hclo:request-path req))
            (query (hclo:request-query req))
-           ;; a binary upload body bypasses the UTF-8 decode
-           (upload-p (search "$install-tenant" path))
-           (body (unless upload-p (hclo:request-body req)))
-           (upload (when upload-p (hclo:request-body-octets req)))
+           ;; raw octets, never a string: jaysimd parses and UTF-8-validates
+           ;; octets directly
+           (body (hclo:request-body-octets req))
           ;; headers must be copied out on the event-loop thread
           (if-match (hclo:request-header req "If-Match"))
           (prefer (hclo:request-header req "Prefer"))
@@ -790,7 +790,7 @@
                          (%parse-fhir-path path prefix)
                        (let ((*request-if-match* if-match)
                              (*request-prefer* prefer)
-                             (*request-upload* upload)
+                             (*request-upload* body)
                              (*request-token*
                                (%bearer-token authorization)))
                          (with-tenant (tenant)
