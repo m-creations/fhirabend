@@ -2,6 +2,9 @@
 
 (defpackage #:fhirabend
   (:use #:cl)
+  ;; validation runs through schematicl
+  (:local-nicknames (#:fhirpath #:schematicl-fhirpath)
+                    (#:fhirprofile #:schematicl-fhirprofile))
   (:export #:start
            #:main
            #:migrate

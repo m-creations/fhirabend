@@ -7,6 +7,10 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :licence "AGPL-3.0-or-later"
   :depends-on ("jaysimd" "hclo" "postmodern" "uuid" "perfect-hash"
                "cacle" "ironclad" "cl-ppcre" "cl-ppcre-unicode"
+               ;; validation, with its regex evaluator adapters
+               "schematicl-fhirprofile"
+               "schematicl-evaluator/omrn"
+               "schematicl-evaluator/ppcre"
                "cl-migratum"
                "cl-migratum.provider.local-path"
                "cl-migratum.driver.postmodern-postgresql")
