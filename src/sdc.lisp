@@ -269,13 +269,47 @@
           (error () '()))
         '())))
 
+(defvar *fhirpath-ast-lock*
+  (sb-thread:make-mutex :name "fhirpath-ast-cache"))
+
+(defvar *fhirpath-ast-cache* (make-hash-table :test #'equal))
+
+(defun %fhirpath-ast (expression)
+  (sb-thread:with-mutex (*fhirpath-ast-lock*)
+    (or (gethash expression *fhirpath-ast-cache*)
+        (setf (gethash expression *fhirpath-ast-cache*)
+              (fhirpath:parse expression)))))
+
+(defun %fhirpath-now ()
+  (multiple-value-bind (second minute hour day month year)
+      (decode-universal-time (get-universal-time) 0)
+    (fhirpath::parse-temporal
+     (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ"
+             year month day hour minute second))))
+
+(defun %fhirpath-collection (expression env)
+  (handler-case
+      (let ((fhirpath:*resolver* #'%internal-resolve))
+        (fhirpath:evaluate (%fhirpath-ast expression)
+                           (fhirpath:make-environment
+                            :resource nil
+                            :now (%fhirpath-now)
+                            :vars env)))
+    (error () '())))
+
+(defun %fp-value->json (item)
+  (cond ((fhirpath:fp-decimal-p item)
+         (float (fhirpath:fp-decimal-value item) 1d0))
+        ((fhirpath:temporal-p item) (fhirpath:temporal-text item))
+        ((fhirpath:quantity-p item)
+         (%obj "value" (%fp-value->json (fhirpath:quantity-value item))
+               "unit" (fhirpath:quantity-unit item)))
+        (t item)))
+
 (defun %fhirpath-answer (item expression env)
-  (let* ((*fhirpath-resolver* #'%internal-resolve)
-         (result (handler-case
-                     (fhirpath-eval expression nil :env env)
-                   (fhirpath-error () '()))))
+  (let ((result (%fhirpath-collection expression env)))
     (when result
-      (%scalar-answer item (fp->json (first result))))))
+      (%scalar-answer item (%fp-value->json (first result))))))
 
 (defun %populate-answer (questionnaire item context env)
   (let* ((enable (%ext item "sdc-questionnaire-enableWhenExpression"))
@@ -286,13 +320,13 @@
          (expr (and init (%get init "valueExpression"))))
     (when (and enable-expr
                (equal "text/fhirpath" (%get enable-expr "language"))
-               (eq :false
-                   (%fp-singleton-boolean
-                    (handler-case
-                        (fhirpath-eval (%get enable-expr "expression")
-                                       nil :env env)
-                      (fhirpath-error () '())
-                      (error () '())))))
+               ;; enabled unless decidably false: BOOLEAN-VALUE answers
+               ;; :EMPTY for an empty (or failed) collection
+               (null (handler-case
+                         (fhirpath:boolean-value
+                          (%fhirpath-collection
+                           (%get enable-expr "expression") env))
+                       (error () :empty))))
       (return-from %populate-answer nil))
     (cond
       ((and expr (equal "text/fhirpath" (%get expr "language")))

@@ -51,8 +51,8 @@
                    (code (and sp (%get sp "code"))))
               (when (and expression code)
                 (incf checked)
-                (handler-case (fhirpath-compile expression)
-                  (fhirpath-error (c)
+                (handler-case (fhirpath:parse expression)
+                  (fhirpath:fp-error (c)
                     (incf unparsable)
                     (format t "~&[fidelity] ~a: unparsable ~
                                expression: ~a~%"
@@ -251,6 +251,8 @@
           (t :out))))
 
 (setf fhirprofile:*membership-oracle* #'%schematicl-membership)
+
+(setf fhirpath:*memberof* #'%schematicl-membership)
 
 (setf fhirprofile:*contained-validator*
       (lambda (rtype)
