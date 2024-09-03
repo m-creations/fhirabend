@@ -252,6 +252,10 @@
 
 (setf fhirprofile:*membership-oracle* #'%schematicl-membership)
 
+(setf fhirprofile:*contained-validator*
+      (lambda (rtype)
+        (and *tenant* (%ready-validator rtype))))
+
 (defvar *schematicl-profiles* (make-hash-table :test #'equal))
 
 (defvar *schematicl-validators* (make-hash-table :test #'eq :synchronized t))
