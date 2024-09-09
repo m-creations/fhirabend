@@ -32,8 +32,6 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "terminology")
                (:file "ecl")
                (:file "snomed")
-               ;; FHIRPath engine
-               (:file "fhirpath")
                ;; SMART JWT path and SDC operations, dispatched through hooks
                (:file "smart")
                (:file "sdc")
@@ -56,7 +54,6 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "export")
                (:file "terminology")
                (:file "rbac")
-               (:file "fhirpath")
                (:file "smart")
                (:file "sdc")
                (:file "tenancy")

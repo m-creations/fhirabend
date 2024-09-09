@@ -356,7 +356,7 @@
       validator)))
 
 (defun %declared-profiles (resource)
-  (loop for url in (%fp-elements (%get resource "meta" "profile"))
+  (loop for url in (%elements (%get resource "meta" "profile"))
         when (stringp url) collect url))
 
 (defun %conformant-p (resource rtype)

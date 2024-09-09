@@ -43,14 +43,36 @@
         :headers *fhir-content-type*
         :body (%json-string resource)))
 
+(defun %node-p (x)
+  (or (jaysimd:json-node-p x) (jaysimd:lisp-node-p x)))
+
+(defun %node-value (node)
+  (case (jaysimd:json-type node)
+    ((:object :array) node)
+    (:null :null)
+    (:boolean (and (jaysimd:json-value node) t))
+    (t (jaysimd:json-value node))))
+
 (defun %get (object &rest keys)
   (loop for key in keys
         do (setf object
                  (cond ((hash-table-p object) (gethash key object))
-                       ((%fp-objectp object)
-                        (nth-value 0 (%fp-member object key)))
+                       ((and (%node-p object)
+                             (eq (jaysimd:json-type object) :object))
+                        (let ((node (jaysimd:json-get object key)))
+                          (and node (%node-value node))))
                        (t nil))))
   object)
+
+(defun %elements (value)
+  (cond ((and (vectorp value) (not (stringp value)))
+         (coerce value 'list))
+        ((and (%node-p value) (eq (jaysimd:json-type value) :array))
+         (let ((out '()))
+           (jaysimd:map-json-array
+            (lambda (node) (push (%node-value node) out))
+            value)
+           (nreverse out)))))
 
 (defun %ext (element url-suffix)
   (let ((url (concatenate 'string +sdc-ext+ url-suffix)))
