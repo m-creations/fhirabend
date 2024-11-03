@@ -722,42 +722,89 @@
       (%compose-bitset index (%valueset-compose url :version version)
                        url ev)))
 
-(defun %term-expand (query)
+(defun %expand-integer (params name default)
+  (let ((value (cdr (assoc name params :test #'equal))))
+    (if value
+        (max 0 (or (parse-integer value :junk-allowed t)
+                   (fhir-error 400 "invalid ~a ~a" name value)))
+        default)))
+
+(defun %expand-body-params (body)
+  (let ((root (jaysimd:document-root (jaysimd:parse-document body)))
+        (params '())
+        (inline nil))
+    (unless (equal "Parameters" (%resource-type root))
+      (fhir-error 400 "expected a Parameters resource"))
+    (let ((parameter (jaysimd:json-get root "parameter")))
+      (when (and parameter (eq :array (jaysimd:json-type parameter)))
+        (jaysimd:map-json-array
+         (lambda (param)
+           (let ((name (%string-member param "name")))
+             (cond ((null name))
+                   ((equal name "valueSet")
+                    (setf inline (jaysimd:json-get param "resource")))
+                   (t (let ((value (%param-value-string param)))
+                        (when value
+                          (push (cons name value) params)))))))
+         parameter)))
+    (values (nreverse params) inline)))
+
+(defun %param-value-string (param)
+  (let ((result nil))
+    (jaysimd:map-json-object
+     (lambda (key value)
+       (when (and (null result) (> (length key) 5)
+                  (string= "value" key :end2 5))
+         (setf result
+               (case (jaysimd:json-type value)
+                 (:string (jaysimd:json-value value))
+                 ((:integer :double)
+                  (princ-to-string (jaysimd:json-value value)))
+                 (:boolean (if (jaysimd:json-value value)
+                               "true" "false"))
+                 (t nil)))))
+     param)
+    result))
+
+(defun %term-expand (params &optional inline)
   (let* ((index (%require-index))
-         (params (%parse-query-string query))
-         (url (%term-required params "url"))
+         (url (if inline
+                  (%string-member inline "url")
+                  (%term-required params "url")))
          (vs-version (cdr (assoc "valueSetVersion" params
                                  :test #'equal)))
          (ev (%expand-versions-from-params params))
-         (count-param (cdr (assoc "count" params :test #'equal)))
-         (limit (if count-param
-                    (or (parse-integer count-param :junk-allowed t)
-                        (fhir-error 400 "invalid count ~a" count-param))
-                    1000))
-         (limit limit))
+         (limit (%expand-integer params "count" 1000))
+         (offset (%expand-integer params "offset" 0)))
     (multiple-value-bind (bits literals unloaded cache-key)
-        (%valueset-bitset index url :version vs-version :ev ev)
+        (if inline
+            (%compose-bitset index inline
+                             (or url "the supplied ValueSet") ev)
+            (%valueset-bitset index url :version vs-version :ev ev))
       (list
        :status 200 :reason "OK"
        :headers *fhir-content-type*
        :body
        ;; implicit ValueSets: the rendered body is cached on the index
-       ;; under the bitset's key plus the limit
+       ;; under the bitset's key plus the window
        (if cache-key
-           (%vs-fetch index (list* :rendered limit cache-key)
+           (%vs-fetch index (list* :rendered limit offset cache-key)
                       (lambda ()
                         (%render-expansion index url bits literals
-                                           unloaded ev limit)))
+                                           unloaded ev limit offset)))
            (%render-expansion index url bits literals unloaded ev
-                              limit))))))
+                              limit offset))))))
 
-(defun %render-expansion (index url bits literals unloaded ev limit)
+(defun %render-expansion (index url bits literals unloaded ev limit
+                          &optional (offset 0))
   (let ((total (+ (count 1 bits) (length literals))))
     (with-output-to-string (s)
-      (format s "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",~
+      ;; an inline (POST-supplied) ValueSet need not carry a url
+      (format s "{\"resourceType\":\"ValueSet\",~@[\"url\":\"~a\",~]~
                  \"expansion\":{\"identifier\":\"urn:uuid:~a\",~
-                 \"timestamp\":\"~a\",\"total\":~d,"
-              (%json-escape url) (%v4-uuid) (%iso-now) total)
+                 \"timestamp\":\"~a\",\"total\":~d,~@[\"offset\":~d,~]"
+              (and url (%json-escape url)) (%v4-uuid) (%iso-now)
+              total (and (plusp offset) offset))
       (when (plusp (length unloaded))
         ;; partial expansion: includes over systems with no loaded
         ;; concepts were skipped; mark it unclosed and name the systems
@@ -779,26 +826,31 @@
         (when entries
           (format s "\"parameter\":[~{~a~^,~}]," entries)))
       (write-string "\"contains\":[" s)
-      (let ((emitted 0))
-        ;; POSITION skips zero words: the loop is O(set bits)
+      (let ((emitted 0) (seen 0))
+        ;; POSITION skips zero words: the loop is O(set bits). SEEN counts
+        ;; candidates, so OFFSET pages across bits and literals as one.
         (loop with slot = (position 1 bits)
               while (and slot (< emitted limit))
-              do (when (plusp emitted) (write-char #\, s))
-                 (format s "{\"system\":\"~a\",\"code\":\"~a\"~@[,\"display\":\"~a\"~]}"
-                         (%json-escape (aref (term-index-uris index)
-                                             (aref (term-index-systems index)
-                                                   slot)))
-                         (%json-escape (aref (term-index-codes index) slot))
-                         (let ((display (aref (term-index-displays index)
-                                              slot)))
-                           (when (plusp (length display))
-                             (%json-escape display))))
-                 (incf emitted)
+              do (when (>= seen offset)
+                   (when (plusp emitted) (write-char #\, s))
+                   (format s "{\"system\":\"~a\",\"code\":\"~a\"~@[,\"display\":\"~a\"~]}"
+                           (%json-escape (aref (term-index-uris index)
+                                               (aref (term-index-systems index)
+                                                     slot)))
+                           (%json-escape (aref (term-index-codes index) slot))
+                           (let ((display (aref (term-index-displays index)
+                                                slot)))
+                             (when (plusp (length display))
+                               (%json-escape display))))
+                   (incf emitted))
+                 (incf seen)
                  (setf slot (position 1 bits :start (1+ slot))))
         (loop for (system code) across literals
               while (< emitted limit)
-              do (when (plusp emitted) (write-char #\, s))
-                 (format s "{\"system\":\"~a\",\"code\":\"~a\"}"
-                         (%json-escape system) (%json-escape code))
-                 (incf emitted)))
+              do (when (>= seen offset)
+                   (when (plusp emitted) (write-char #\, s))
+                   (format s "{\"system\":\"~a\",\"code\":\"~a\"}"
+                           (%json-escape system) (%json-escape code))
+                   (incf emitted))
+                 (incf seen)))
       (write-string "]}}" s))))
