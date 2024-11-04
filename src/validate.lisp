@@ -143,8 +143,25 @@
                             (error () nil))))))
                   index))))))
 
-(defvar *binding-caches* (make-hash-table :test #'eq :synchronized t))
+(defvar *binding-caches* (make-hash-table :test #'eq :synchronized t
+                                          :weakness :key))
 (defvar *binding-lock* (sb-thread:make-mutex :name "fhirabend-bindings"))
+
+(defun %invalidate-binding-cache (url)
+  (let ((index (ignore-errors (%current-term-index))))
+    (when index
+      (sb-thread:with-mutex (*binding-lock*)
+        (let ((per-index (gethash index *binding-caches*)))
+          (when per-index
+            (let ((stale '()))
+              (loop for key being the hash-keys of per-index
+                    when (and (stringp key)
+                              (or (equal key url)
+                                  (let ((bar (position #\| key)))
+                                    (and bar (= bar (length url))
+                                         (string= key url :end1 bar)))))
+                      do (push key stale))
+              (dolist (key stale) (remhash key per-index)))))))))
 
 (defparameter *binding-code-set-limit* 20000)
 

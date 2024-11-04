@@ -483,7 +483,8 @@
                          (or (%string-member root "url") "<new>"))))))
 
 (defun %stored-canonical (rtype id)
-  (when (and (equal rtype "CodeSystem") (%uuid-string-p id))
+  (when (and (member rtype '("CodeSystem" "ValueSet") :test #'equal)
+             (%uuid-string-p id))
     (let ((row (postmodern:with-connection *db-spec*
                  (first (%dynamic-query
                          (format nil "SELECT j->>'url', ~
@@ -499,24 +500,36 @@
   (equal "not-present" (%string-member root "content")))
 
 (defun %after-terminology-write (rtype body old-canonical)
-  (when (equal rtype "CodeSystem")
-    (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
-      (postmodern:with-connection *db-spec*
-        (unless (%not-present-p root)
-          (let ((new (cons (%string-member root "url")
-                           (or (%string-member root "version") ""))))
-            (when (and old-canonical (car old-canonical)
-                       (not (equal old-canonical new)))
-              (%remove-term-system (car old-canonical)
-                                   (cdr old-canonical)))
-            (%extract-codesystem root)))
-        (%compile-terminology)))))
+  (cond
+    ((equal rtype "CodeSystem")
+     (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
+       (postmodern:with-connection *db-spec*
+         (unless (%not-present-p root)
+           (let ((new (cons (%string-member root "url")
+                            (or (%string-member root "version") ""))))
+             (when (and old-canonical (car old-canonical)
+                        (not (equal old-canonical new)))
+               (%remove-term-system (car old-canonical)
+                                    (cdr old-canonical)))
+             (%extract-codesystem root)))
+         (%compile-terminology))))
+    ((equal rtype "ValueSet")
+     (let* ((root (jaysimd:document-root (jaysimd:parse-document body)))
+            (url (%string-member root "url")))
+       (when url (%invalidate-binding-cache url))
+       (when (and old-canonical (car old-canonical)
+                  (not (equal (car old-canonical) url)))
+         (%invalidate-binding-cache (car old-canonical)))))))
 
 (defun %after-terminology-delete (rtype old-canonical)
-  (when (and (equal rtype "CodeSystem") old-canonical)
-    (postmodern:with-connection *db-spec*
-      (%remove-term-system (car old-canonical) (cdr old-canonical))
-      (%compile-terminology))))
+  (when old-canonical
+    (cond
+      ((equal rtype "CodeSystem")
+       (postmodern:with-connection *db-spec*
+         (%remove-term-system (car old-canonical) (cdr old-canonical))
+         (%compile-terminology)))
+      ((equal rtype "ValueSet")
+       (%invalidate-binding-cache (car old-canonical))))))
 
 (defun %json-escape (string)
   (with-output-to-string (s)
