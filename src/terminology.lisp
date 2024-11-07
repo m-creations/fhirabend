@@ -662,20 +662,33 @@
                                   rel-groups)
                 (%splice-rels index capacity old-base old-limit base
                               per-slot rel-total)
-              (%swap-term-index
-               (%make-term-index
-                :uris uris :uri-names uri-names
-                :uri-versions uri-versions
-                :uri-statuses uri-statuses
-                :uri-ids uri-ids :uri-index uri-index
-                :phashes phashes :bases bases :limits limits
-                :systems systems :codes codes :displays displays
-                :entries entries :exits exits :ancestors ancestors
-                :rel-offsets rel-offsets :rel-types rel-types
-                :rel-targets rel-targets :rel-groups rel-groups
-                :refsets (%splice-refsets index old-base old-limit
-                                          members)
-                :capacity capacity :live live))
+              ;; carry over cached binding resolutions that do not depend on this
+              ;; system; both the old and the new spelling of its uri are named
+              (multiple-value-bind (kept dropped)
+                  (%swap-term-index/carry
+                   index
+                   (%make-term-index
+                    :uris uris :uri-names uri-names
+                    :uri-versions uri-versions
+                    :uri-statuses uri-statuses
+                    :uri-ids uri-ids :uri-index uri-index
+                    :phashes phashes :bases bases :limits limits
+                    :systems systems :codes codes :displays displays
+                    :entries entries :exits exits :ancestors ancestors
+                    :rel-offsets rel-offsets :rel-types rel-types
+                    :rel-targets rel-targets :rel-groups rel-groups
+                    :refsets (%splice-refsets index old-base old-limit
+                                              members)
+                    :capacity capacity :live live)
+                   (remove nil
+                           (list (let ((old-uris (term-index-uris index)))
+                                   (and (< id (length old-uris))
+                                        (aref old-uris id)))
+                                 (and (< id n-systems) (aref uris id)))))
+                (when (plusp (+ kept dropped))
+                  (format t "~&[terminology] cache carry: ~d kept, ~
+                             ~d dropped~%" kept dropped)
+                  (finish-output)))
               (incf *system-compiles*)
               t)))))))
 

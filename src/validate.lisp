@@ -166,7 +166,19 @@
 (defparameter *binding-code-set-limit* 20000)
 
 (defstruct (%vs-entry (:constructor %make-vs-entry))
-  bits literals codes) ; codes: hash, :skip, or NIL (not yet built)
+  bits literals
+  codes    ; hash, :skip, or NIL (not yet built)
+  systems) ; the code-system uris this resolution drew on
+
+(defun %vs-systems (ev literals unloaded)
+  (let ((uris '()))
+    (flet ((note (uri)
+             ;; an include without a system names no uri at all
+             (when uri (pushnew uri uris :test #'equal))))
+      (loop for (uri . nil) in (expand-versions-used ev) do (note uri))
+      (loop for literal across literals do (note (first literal)))
+      (loop for uri across unloaded do (note uri)))
+    uris))
 
 (defun %vs-resolution (index vs-url)
   (let ((per-index
@@ -178,14 +190,56 @@
           (gethash vs-url per-index))
         (let ((entry
                 (handler-case
-                    (multiple-value-bind (bits literals)
-                        (%valueset-bitset index vs-url)
-                      (%make-vs-entry :bits bits
-                                      :literals (coerce literals 'list)))
+                    ;; the collector is carried only for its USED list: the systems
+                    ;; this resolution depends on
+                    (let ((ev (make-expand-versions)))
+                      (multiple-value-bind (bits literals unloaded)
+                          (%valueset-bitset index vs-url :ev ev)
+                        (%make-vs-entry
+                         :bits bits
+                         :literals (coerce literals 'list)
+                         :systems (%vs-systems ev literals unloaded))))
                   (error () :unresolvable))))
           (sb-thread:with-mutex (*binding-lock*)
             (or (gethash vs-url per-index)
                 (setf (gethash vs-url per-index) entry)))))))
+
+(defun %carry-vs-entry (entry capacity)
+  (let ((bits (%vs-entry-bits entry)))
+    (if (>= (length bits) capacity)
+        entry
+        (%make-vs-entry
+         :bits (replace (make-array capacity :element-type 'bit
+                                             :initial-element 0)
+                        bits)
+         :literals (%vs-entry-literals entry)
+         :codes (%vs-entry-codes entry)
+         :systems (%vs-entry-systems entry)))))
+
+(defun %swap-term-index/carry (old-index new-index uris)
+  (let ((kept 0) (dropped 0)
+        (capacity (term-index-capacity new-index)))
+    (sb-thread:with-mutex (*binding-lock*)
+      (let ((old (gethash old-index *binding-caches*)))
+        (when old
+          (let ((new (or (gethash new-index *binding-caches*)
+                         (setf (gethash new-index *binding-caches*)
+                               (make-hash-table :test #'equal)))))
+            (maphash
+             (lambda (url entry)
+               (if (and (%vs-entry-p entry)
+                        (notany (lambda (uri)
+                                  (member uri (%vs-entry-systems entry)
+                                          :test #'equal))
+                                uris))
+                   (progn
+                     (setf (gethash url new)
+                           (%carry-vs-entry entry capacity))
+                     (incf kept))
+                   (incf dropped)))
+             old))))
+      (%swap-term-index new-index))
+    (values kept dropped)))
 
 (defun %vs-entry-code-set (index entry)
   (or (%vs-entry-codes entry)
