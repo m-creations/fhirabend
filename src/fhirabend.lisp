@@ -504,15 +504,24 @@
     ((equal rtype "CodeSystem")
      (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
        (postmodern:with-connection *db-spec*
-         (unless (%not-present-p root)
-           (let ((new (cons (%string-member root "url")
-                            (or (%string-member root "version") ""))))
-             (when (and old-canonical (car old-canonical)
-                        (not (equal old-canonical new)))
-               (%remove-term-system (car old-canonical)
-                                    (cdr old-canonical)))
-             (%extract-codesystem root)))
-         (%compile-terminology))))
+         (if (%not-present-p root)
+             (%compile-terminology)
+             (let ((new (cons (%string-member root "url")
+                              (or (%string-member root "version") "")))
+                   (removed nil))
+               (when (and old-canonical (car old-canonical)
+                          (not (equal old-canonical new)))
+                 ;; read the id before the row goes, to clear the range it owned
+                 (setf removed (%term-uri-id (car old-canonical)
+                                             (cdr old-canonical)))
+                 (%remove-term-system (car old-canonical)
+                                      (cdr old-canonical)))
+               ;; only the written system's slice is rebuilt (both slices for a PUT
+               ;; that renamed it)
+               (%compile-terminology-systems
+                (remove nil
+                        (list removed
+                              (%extract-codesystem root)))))))))
     ((equal rtype "ValueSet")
      (let* ((root (jaysimd:document-root (jaysimd:parse-document body)))
             (url (%string-member root "url")))
@@ -526,8 +535,10 @@
     (cond
       ((equal rtype "CodeSystem")
        (postmodern:with-connection *db-spec*
-         (%remove-term-system (car old-canonical) (cdr old-canonical))
-         (%compile-terminology)))
+         (let ((removed (%term-uri-id (car old-canonical)
+                                      (cdr old-canonical))))
+           (%remove-term-system (car old-canonical) (cdr old-canonical))
+           (%compile-terminology-systems (remove nil (list removed))))))
       ((equal rtype "ValueSet")
        (%invalidate-binding-cache (car old-canonical))))))
 

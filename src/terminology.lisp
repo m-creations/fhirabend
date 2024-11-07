@@ -32,8 +32,13 @@
   (uri-statuses nil :type simple-vector :read-only t) ; system-id -> status or NIL
   (uri-ids nil :type hash-table :read-only t)       ; (uri . version) -> system-id
   (uri-index nil :type hash-table :read-only t)     ; uri -> (system-id ...)
-  (phash nil :read-only t)
-  ;; 32 bits, matching term.uri.id
+  ;; one perfect hash per system over its codes, plus the base of its
+  ;; contiguous slot range. LIMITS is the allocated range length.
+  (phashes nil :type simple-vector :read-only t)    ; system-id -> phash | NIL
+  (bases nil :type simple-vector :read-only t)      ; system-id -> base | NIL
+  (limits nil :type simple-vector :read-only t)     ; system-id -> range length
+  ;; 32 bits, matching term.uri.id. The slack slots at the end of a
+  ;; range carry system 0, which no term_uri row has.
   (systems nil :type (simple-array (unsigned-byte 32) (*)) :read-only t)
   (codes nil :type simple-vector :read-only t)      ; dense-id -> code
   (displays nil :type simple-vector :read-only t)
@@ -59,10 +64,11 @@
   (vs-cache (cacle:make-cache *vs-cache-bytes* #'%vs-provider
                               :policy :lru :test #'equal)
             :type cacle:cache :read-only t)
-  (count 0 :type fixnum :read-only t))
-
-(defun %term-key (system-id code)
-  (format nil "~d|~a" system-id code))
+  ;; allocated slots (concepts, slack and holes): the length of the
+  ;; parallel arrays and of every expansion bitset
+  (capacity 0 :type fixnum :read-only t)
+  ;; concepts actually present, the figure $load-terminology reports
+  (live 0 :type fixnum :read-only t))
 
 (defun %walk-cs-concepts (array parent collect)
   (jaysimd:map-json-array
@@ -142,6 +148,12 @@
               (list system-id code parent)))))
         system-id))))
 
+(defun %term-uri-id (url version)
+  (caar (%dynamic-query
+         (format nil "SELECT id FROM ~a.term_uri ~
+                      WHERE uri = $1 AND version = $2" *schema*)
+         (list url (or version "")))))
+
 (defun %remove-term-system (url version)
   (dolist (table '("term_refset" "term_rel" "term_edge"
                    "term_concept"))
@@ -156,7 +168,17 @@
                 WHERE uri = $1 AND version = $2" *schema*)
    (list url (or version ""))))
 
-(defun %compile-terminology ()
+(defvar *full-compiles* 0)
+
+(defvar *system-compiles* 0)
+
+(defvar *term-compile-lock*
+  (sb-thread:make-mutex :name "fhirabend-term-compile"))
+
+(defun %system-slack (n)
+  (+ n (max 8 (ceiling n 4))))
+
+(defun %load-term-uris ()
   (let* ((uri-rows (%dynamic-query
                     (format nil "SELECT id, uri, COALESCE(name,''), ~
                                         COALESCE(version,''), status ~
@@ -177,201 +199,503 @@
                    (aref uri-statuses id) (if (eq status :null) nil status)
                    (gethash (cons uri version) uri-ids) id)
              (push id (gethash uri uri-index)))
-    (let* ((rows (%dynamic-query
-                  (format nil "SELECT system_id, code, ~
-                                      COALESCE(display,'') ~
-                               FROM ~a.term_concept ~
-                               ORDER BY system_id, code" *schema*)
-                  '()))
-           (edge-rows (%dynamic-query
-                       (format nil "SELECT system_id, child_code, ~
-                                           parent_code ~
-                                    FROM ~a.term_edge" *schema*)
-                       '()))
-           (n (length rows))
-           (keys (mapcar (lambda (row)
-                           (%term-key (first row) (second row)))
-                         rows))
-           (phash (perfect-hash:build keys))
-           (systems (make-array n :element-type '(unsigned-byte 32)))
-           (codes (make-array n :initial-element nil))
-           (displays (make-array n :initial-element nil))
-           (entries (make-array n :element-type '(unsigned-byte 32)))
-           (exits (make-array n :element-type '(unsigned-byte 32)))
-           (ancestors (make-array n :initial-element nil))
-           (children (make-array n :initial-element '()))
-           (parent-slots (make-array n :initial-element '()))
-           (dag-systems (make-hash-table)))
-      (loop for (system-id code display) in rows
-            for slot = (perfect-hash:lookup
-                        phash (%term-key system-id code))
-            do (setf (aref systems slot) system-id
-                     (aref codes slot) code
-                     (aref displays slot) display))
-      (flet ((slot-of (system-id code)
-               (let ((slot (perfect-hash:lookup
-                            phash (%term-key system-id code))))
-                 (when (and slot
-                            (= system-id (aref systems slot))
-                            (equal code (aref codes slot)))
-                   slot))))
-        ;; adjacency from term_edge; edges naming unknown codes are ignored
-        (loop for (system-id child parent) in edge-rows
-              for cslot = (slot-of system-id child)
-              for pslot = (slot-of system-id parent)
-              when (and cslot pslot)
-                do (push pslot (aref parent-slots cslot))
-                   (push cslot (aref children pslot))))
-      ;; a concept with more than one parent makes its system a DAG
-      (dotimes (slot n)
-        (when (rest (aref parent-slots slot))
-          (setf (gethash (aref systems slot) dag-systems) t)))
-      ;; tree systems: preorder interval labels
-      (let ((counter 0)
-            (roots '()))
-        (dotimes (slot n)
-          (unless (or (gethash (aref systems slot) dag-systems)
-                      (aref parent-slots slot))
-            (push slot roots)))
-        (labels ((visit (slot)
-                   ;; iterative DFS to survive deep hierarchies
-                   (let ((stack (list (cons slot :enter))))
-                     (loop while stack
-                           do (destructuring-bind (s . phase)
-                                  (pop stack)
-                                (ecase phase
-                                  (:enter
-                                   (setf (aref entries s) counter)
-                                   (incf counter)
-                                   (push (cons s :exit) stack)
-                                   (dolist (child (aref children s))
-                                     (push (cons child :enter) stack)))
-                                  (:exit
-                                   (setf (aref exits s) counter))))))))
-          (dolist (root roots)
-            (visit root))))
-      ;; attribute relationships (CSR) and refset members
-      (multiple-value-bind (rel-offsets rel-types rel-targets
-                            rel-groups refsets)
-          (%compile-rels-and-refsets phash systems codes n)
-        ;; DAG systems: per-concept sorted ancestor closure, memoised
-        ;; iterative post-order over the parent relation
-      (let ((done (make-array n :element-type 'bit :initial-element 0)))
-        (flet ((closure (start)
-                 (let ((stack (list start)))
-                   (loop while stack
-                         do (let* ((s (first stack))
-                                   (pending
-                                     (remove-if
-                                      (lambda (p)
-                                        (or (plusp (sbit done p))
-                                            ;; cycle guard: a parent already on the stack
-                                            (member p stack)))
-                                      (aref parent-slots s))))
-                              (cond
-                                ((plusp (sbit done s)) (pop stack))
-                                (pending
-                                 (dolist (p pending) (push p stack)))
-                                (t
-                                 (let ((set '()))
-                                   (dolist (p (aref parent-slots s))
-                                     (push p set)
-                                     (loop for a across
-                                               (or (aref ancestors p) #())
-                                           do (push a set)))
-                                   (let ((v (sort (delete-duplicates set)
-                                                  #'<)))
-                                     (setf (aref ancestors s)
-                                           (make-array
-                                            (length v)
-                                            :element-type '(unsigned-byte 32)
-                                            :initial-contents v))))
-                                 (setf (sbit done s) 1)
-                                 (pop stack))))))))
-          (dotimes (slot n)
-            (when (and (gethash (aref systems slot) dag-systems)
-                       (zerop (sbit done slot)))
-              (closure slot)))))
-      (let ((index (%make-term-index :uris uris :uri-names uri-names
-                                     :uri-versions uri-versions
-                                     :uri-statuses uri-statuses
-                                     :uri-ids uri-ids
-                                     :uri-index uri-index :phash phash
-                                     :systems systems :codes codes
-                                     :displays displays
-                                     :entries entries :exits exits
-                                     :ancestors ancestors
-                                     :rel-offsets rel-offsets
-                                     :rel-types rel-types
-                                     :rel-targets rel-targets
-                                     :rel-groups rel-groups
-                                     :refsets refsets
-                                     :count n))
-            (tenant (%effective-tenant)))
-        (if tenant
-            (setf (tenant-term-index tenant) index)
-            (setf *term-index* index)))
-      n))))
+    (values uris uri-names uri-versions uri-statuses uri-ids
+            uri-index)))
 
-(defun %compile-rels-and-refsets (phash systems codes n)
-  (flet ((slot-of (system-id code)
-           (let ((slot (perfect-hash:lookup
-                        phash (%term-key system-id code))))
-             (when (and slot
-                        (= system-id (aref systems slot))
-                        (equal code (aref codes slot)))
-               slot))))
-    (let ((rows (%dynamic-query
-                 (format nil "SELECT system_id, source_code, ~
-                                     type_code, target_code, ~
-                                     rel_group ~
-                              FROM ~a.term_rel" *schema*)
-                 '()))
-          (per-slot (make-array n :initial-element '()))
-          (total 0))
-      (loop for (system-id source type target group) in rows
-            for sslot = (slot-of system-id source)
-            for tslot = (slot-of system-id type)
-            for vslot = (slot-of system-id target)
-            when (and sslot tslot vslot)
-              do (push (list tslot vslot group) (aref per-slot sslot))
-                 (incf total))
-      (let ((offsets (make-array (1+ n)
-                                 :element-type '(unsigned-byte 32)))
-            (types (make-array total :element-type '(unsigned-byte 32)))
-            (targets (make-array total
-                                 :element-type '(unsigned-byte 32)))
-            (groups (make-array total
-                                :element-type '(unsigned-byte 32)))
-            (i 0))
-        (dotimes (slot n)
-          (setf (aref offsets slot) i)
-          (dolist (rel (aref per-slot slot))
-            (setf (aref types i) (first rel)
-                  (aref targets i) (second rel)
-                  (aref groups i) (third rel))
-            (incf i)))
-        (setf (aref offsets n) i)
-        (let ((refsets (make-hash-table))
-              (members (make-hash-table)))
-          (loop for (system-id refset member)
-                  in (%dynamic-query
-                      (format nil "SELECT system_id, refset_code, ~
-                                          member_code ~
-                                   FROM ~a.term_refset" *schema*)
-                      '())
-                for rslot = (slot-of system-id refset)
-                for mslot = (slot-of system-id member)
-                when (and rslot mslot)
-                  do (push mslot (gethash rslot members)))
-          (loop for rslot being the hash-keys of members
-                  using (hash-value slots)
-                do (let ((v (sort slots #'<)))
-                     (setf (gethash rslot refsets)
-                           (make-array (length v)
-                                       :element-type '(unsigned-byte 32)
-                                       :initial-contents v))))
-          (values offsets types targets groups refsets))))))
+(defun %compile-system-slice (id base limit rows edge-rows systems
+                              codes displays entries exits ancestors)
+  (let ((phash (perfect-hash:build (mapcar #'second rows))))
+    (loop for (nil code display) in rows
+          for slot = (+ base (perfect-hash:lookup phash code))
+          do (setf (aref systems slot) id
+                   (aref codes slot) code
+                   (aref displays slot) display))
+    (flet ((slot-of (code)
+             (let ((i (perfect-hash:lookup phash code)))
+               (when i
+                 (let ((slot (+ base i)))
+                   (when (equal code (aref codes slot)) slot))))))
+      (let ((parents (make-array limit :initial-element '()))
+            (kids (make-array limit :initial-element '()))
+            (dag nil))
+        ;; adjacency from term_edge; edges naming unknown codes are ignored
+        (loop for (nil child parent) in edge-rows
+              for cslot = (slot-of child)
+              for pslot = (slot-of parent)
+              when (and cslot pslot)
+                do (push pslot (aref parents (- cslot base)))
+                   (push cslot (aref kids (- pslot base))))
+        ;; a concept with more than one parent makes its system a DAG
+        (dotimes (i limit)
+          (when (rest (aref parents i)) (setf dag t)))
+        (if dag
+            ;; per-concept sorted ancestor closure, memoised iterative
+            ;; post-order over the parent relation
+            (let ((done (make-array limit :element-type 'bit
+                                          :initial-element 0)))
+              (flet ((closure (start)
+                       (let ((stack (list start)))
+                         (loop while stack
+                               do (let* ((s (first stack))
+                                         (pending
+                                           (remove-if
+                                            (lambda (p)
+                                              (or (plusp (sbit done (- p base)))
+                                                  ;; cycle guard: a parent already on the stack
+                                                  (member p stack)))
+                                            (aref parents (- s base)))))
+                                    (cond
+                                      ((plusp (sbit done (- s base)))
+                                       (pop stack))
+                                      (pending
+                                       (dolist (p pending) (push p stack)))
+                                      (t
+                                       (let ((set '()))
+                                         (dolist (p (aref parents (- s base)))
+                                           (push p set)
+                                           (loop for a across
+                                                     (or (aref ancestors p) #())
+                                                 do (push a set)))
+                                         (let ((v (sort (delete-duplicates set)
+                                                        #'<)))
+                                           (setf (aref ancestors s)
+                                                 (make-array
+                                                  (length v)
+                                                  :element-type '(unsigned-byte 32)
+                                                  :initial-contents v))))
+                                       (setf (sbit done (- s base)) 1)
+                                       (pop stack))))))))
+                (dotimes (i limit)
+                  (when (and (aref codes (+ base i))
+                             (zerop (sbit done i)))
+                    (closure (+ base i))))))
+            ;; tree systems: preorder interval labels, numbered within the range
+            (let ((counter 0))
+              (labels ((visit (slot)
+                         ;; iterative DFS to survive deep hierarchies
+                         (let ((stack (list (cons slot :enter))))
+                           (loop while stack
+                                 do (destructuring-bind (s . phase)
+                                        (pop stack)
+                                      (ecase phase
+                                        (:enter
+                                         (setf (aref entries s) counter)
+                                         (incf counter)
+                                         (push (cons s :exit) stack)
+                                         (dolist (child (aref kids (- s base)))
+                                           (push (cons child :enter) stack)))
+                                        (:exit
+                                         (setf (aref exits s) counter))))))))
+                (dotimes (i limit)
+                  (when (and (aref codes (+ base i))
+                             (null (aref parents i)))
+                    (visit (+ base i)))))))))
+    phash))
+
+(defun %clear-range (base limit systems codes displays entries exits
+                     ancestors)
+  (loop for slot from base below (+ base limit)
+        do (setf (aref systems slot) 0
+                 (aref codes slot) nil
+                 (aref displays slot) nil
+                 (aref entries slot) 0
+                 (aref exits slot) 0
+                 (aref ancestors slot) nil)))
+
+(defun %compile-terminology ()
+  (sb-thread:with-recursive-lock (*term-compile-lock*)
+    (incf *full-compiles*)
+    (multiple-value-bind (uris uri-names uri-versions uri-statuses
+                          uri-ids uri-index)
+        (%load-term-uris)
+      (let* ((n-systems (length uris))
+             (rows (%dynamic-query
+                    (format nil "SELECT system_id, code, ~
+                                        COALESCE(display,'') ~
+                                 FROM ~a.term_concept ~
+                                 ORDER BY system_id, code" *schema*)
+                    '()))
+             (edge-rows (%dynamic-query
+                         (format nil "SELECT system_id, child_code, ~
+                                             parent_code ~
+                                      FROM ~a.term_edge" *schema*)
+                         '()))
+             (by-system (make-array n-systems :initial-element '()))
+             (edges-by-system (make-array n-systems :initial-element '()))
+             (phashes (make-array n-systems :initial-element nil))
+             (bases (make-array n-systems :initial-element nil))
+             (limits (make-array n-systems :initial-element 0))
+             (live 0)
+             (capacity 0))
+        (dolist (row rows)
+          (let ((id (first row)))
+            (when (and (< id n-systems) (aref uris id))
+              (push row (aref by-system id))
+              (incf live))))
+        (dolist (row edge-rows)
+          (let ((id (first row)))
+            (when (< id n-systems)
+              (push row (aref edges-by-system id)))))
+        ;; one contiguous range per system, in id order, each with slack
+        (dotimes (id n-systems)
+          (let ((n (length (aref by-system id))))
+            (when (plusp n)
+              (setf (aref bases id) capacity
+                    (aref limits id) (%system-slack n))
+              (incf capacity (aref limits id)))))
+        (let ((systems (make-array capacity :element-type '(unsigned-byte 32)
+                                            :initial-element 0))
+              (codes (make-array capacity :initial-element nil))
+              (displays (make-array capacity :initial-element nil))
+              (entries (make-array capacity :element-type '(unsigned-byte 32)
+                                            :initial-element 0))
+              (exits (make-array capacity :element-type '(unsigned-byte 32)
+                                          :initial-element 0))
+              (ancestors (make-array capacity :initial-element nil)))
+          (dotimes (id n-systems)
+            (when (aref bases id)
+              (setf (aref phashes id)
+                    (%compile-system-slice id (aref bases id)
+                                           (aref limits id)
+                                           (aref by-system id)
+                                           (aref edges-by-system id)
+                                           systems codes displays
+                                           entries exits ancestors))))
+          (flet ((slot-of (system-id code)
+                   (let ((phash (and (< system-id n-systems)
+                                     (aref phashes system-id))))
+                     (when phash
+                       (let ((i (perfect-hash:lookup phash code)))
+                         (when i
+                           (let ((slot (+ i (aref bases system-id))))
+                             (when (equal code (aref codes slot))
+                               slot))))))))
+            (multiple-value-bind (rel-offsets rel-types rel-targets
+                                  rel-groups refsets)
+                (%compile-rels-and-refsets #'slot-of capacity)
+              (%swap-term-index
+               (%make-term-index :uris uris :uri-names uri-names
+                                 :uri-versions uri-versions
+                                 :uri-statuses uri-statuses
+                                 :uri-ids uri-ids
+                                 :uri-index uri-index
+                                 :phashes phashes :bases bases
+                                 :limits limits
+                                 :systems systems :codes codes
+                                 :displays displays
+                                 :entries entries :exits exits
+                                 :ancestors ancestors
+                                 :rel-offsets rel-offsets
+                                 :rel-types rel-types
+                                 :rel-targets rel-targets
+                                 :rel-groups rel-groups
+                                 :refsets refsets
+                                 :capacity capacity :live live))
+              live)))))))
+
+(defun %swap-term-index (index)
+  (let ((tenant (%effective-tenant)))
+    (if tenant
+        (setf (tenant-term-index tenant) index)
+        (setf *term-index* index)))
+  index)
+
+(defun %compile-rels-and-refsets (slot-of capacity)
+  (let ((rows (%dynamic-query
+               (format nil "SELECT system_id, source_code, ~
+                                   type_code, target_code, ~
+                                   rel_group ~
+                            FROM ~a.term_rel" *schema*)
+               '()))
+        (per-slot (make-array capacity :initial-element '()))
+        (total 0))
+    (loop for (system-id source type target group) in rows
+          for sslot = (funcall slot-of system-id source)
+          for tslot = (funcall slot-of system-id type)
+          for vslot = (funcall slot-of system-id target)
+          when (and sslot tslot vslot)
+            do (push (list tslot vslot group) (aref per-slot sslot))
+               (incf total))
+    (let ((offsets (make-array (1+ capacity)
+                               :element-type '(unsigned-byte 32)))
+          (types (make-array total :element-type '(unsigned-byte 32)))
+          (targets (make-array total
+                               :element-type '(unsigned-byte 32)))
+          (groups (make-array total
+                              :element-type '(unsigned-byte 32)))
+          (i 0))
+      (dotimes (slot capacity)
+        (setf (aref offsets slot) i)
+        (dolist (rel (aref per-slot slot))
+          (setf (aref types i) (first rel)
+                (aref targets i) (second rel)
+                (aref groups i) (third rel))
+          (incf i)))
+      (setf (aref offsets capacity) i)
+      (let ((refsets (make-hash-table))
+            (members (make-hash-table)))
+        (loop for (system-id refset member)
+                in (%dynamic-query
+                    (format nil "SELECT system_id, refset_code, ~
+                                        member_code ~
+                                 FROM ~a.term_refset" *schema*)
+                    '())
+              for rslot = (funcall slot-of system-id refset)
+              for mslot = (funcall slot-of system-id member)
+              when (and rslot mslot)
+                do (push mslot (gethash rslot members)))
+        (loop for rslot being the hash-keys of members
+                using (hash-value slots)
+              do (let ((v (sort slots #'<)))
+                   (setf (gethash rslot refsets)
+                         (make-array (length v)
+                                     :element-type '(unsigned-byte 32)
+                                     :initial-contents v))))
+        (values offsets types targets groups refsets)))))
+
+(defun %system-rels (id base limit slot-of)
+  (let ((per-slot (make-array limit :initial-element '()))
+        (total 0))
+    (loop for (source type target group)
+            in (%dynamic-query
+                (format nil "SELECT source_code, type_code, ~
+                                    target_code, rel_group ~
+                             FROM ~a.term_rel WHERE system_id = $1"
+                        *schema*)
+                (list id))
+          for sslot = (funcall slot-of source)
+          for tslot = (funcall slot-of type)
+          for vslot = (funcall slot-of target)
+          when (and sslot tslot vslot)
+            do (push (list tslot vslot group)
+                     (aref per-slot (- sslot base)))
+               (incf total))
+    (let ((members (make-hash-table)))
+      (loop for (refset member)
+              in (%dynamic-query
+                  (format nil "SELECT refset_code, member_code ~
+                               FROM ~a.term_refset WHERE system_id = $1"
+                          *schema*)
+                  (list id))
+            for rslot = (funcall slot-of refset)
+            for mslot = (funcall slot-of member)
+            when (and rslot mslot)
+              do (push mslot (gethash rslot members)))
+      (values per-slot total
+              (loop for rslot being the hash-keys of members
+                      using (hash-value slots)
+                    collect (let ((v (sort slots #'<)))
+                              (cons rslot
+                                    (make-array
+                                     (length v)
+                                     :element-type '(unsigned-byte 32)
+                                     :initial-contents v))))))))
+
+(defun %splice-rels (index capacity old-base old-limit new-base
+                     per-slot new-total)
+  (let* ((old-offsets (term-index-rel-offsets index))
+         (old-types (term-index-rel-types index))
+         (old-targets (term-index-rel-targets index))
+         (old-groups (term-index-rel-groups index))
+         (old-capacity (term-index-capacity index))
+         (dropped (if old-base
+                      (- (aref old-offsets (+ old-base old-limit))
+                         (aref old-offsets old-base))
+                      0))
+         (total (+ (- (aref old-offsets old-capacity) dropped)
+                   new-total))
+         (offsets (make-array (1+ capacity)
+                              :element-type '(unsigned-byte 32)))
+         (types (make-array total :element-type '(unsigned-byte 32)))
+         (targets (make-array total :element-type '(unsigned-byte 32)))
+         (groups (make-array total :element-type '(unsigned-byte 32)))
+         (i 0))
+    (flet ((in-old (slot)
+             (and old-base (<= old-base slot)
+                  (< slot (+ old-base old-limit))))
+           (in-new (slot)
+             (and new-base (<= new-base slot)
+                  (< slot (+ new-base (length per-slot))))))
+      (dotimes (slot capacity)
+        (setf (aref offsets slot) i)
+        (cond
+          ((in-new slot)
+           (dolist (rel (aref per-slot (- slot new-base)))
+             (setf (aref types i) (first rel)
+                   (aref targets i) (second rel)
+                   (aref groups i) (third rel))
+             (incf i)))
+          ((or (in-old slot) (>= slot old-capacity)))
+          (t
+           (loop for k from (aref old-offsets slot)
+                   below (aref old-offsets (1+ slot))
+                 do (setf (aref types i) (aref old-types k)
+                          (aref targets i) (aref old-targets k)
+                          (aref groups i) (aref old-groups k))
+                    (incf i)))))
+      (setf (aref offsets capacity) i))
+    (values offsets types targets groups)))
+
+(defun %splice-refsets (index old-base old-limit new-members)
+  (let ((refsets (make-hash-table)))
+    (maphash (lambda (rslot members)
+               (unless (and old-base (<= old-base rslot)
+                            (< rslot (+ old-base old-limit)))
+                 (setf (gethash rslot refsets) members)))
+             (term-index-refsets index))
+    (loop for (rslot . members) in new-members
+          do (setf (gethash rslot refsets) members))
+    refsets))
+
+(defun %compile-system (id)
+  (let* ((index (%current-term-index))
+         (rows (%dynamic-query
+                (format nil "SELECT system_id, code, ~
+                                    COALESCE(display,'') ~
+                             FROM ~a.term_concept ~
+                             WHERE system_id = $1 ORDER BY code"
+                        *schema*)
+                (list id)))
+         (n (length rows))
+         (old-bases (term-index-bases index))
+         (old-base (and (< id (length old-bases)) (aref old-bases id)))
+         (old-limit (if old-base (aref (term-index-limits index) id) 0))
+         (old-n (let ((phash (and (< id (length (term-index-phashes index)))
+                                  (aref (term-index-phashes index) id))))
+                  (if phash (perfect-hash:phash-count phash) 0)))
+         (old-capacity (term-index-capacity index))
+         (fits (and old-base (<= n old-limit)))
+         ;; range overflow: renumber this system into a fresh range at the
+         ;; end; its old range becomes a hole
+         (base (cond ((zerop n) nil) (fits old-base) (t old-capacity)))
+         (limit (cond ((zerop n) 0) (fits old-limit) (t (%system-slack n))))
+         (capacity (if (and base (not fits))
+                       (+ old-capacity limit)
+                       old-capacity))
+         (live (+ (- (term-index-live index) old-n) n)))
+    ;; past 3x the live concepts in allocated slots: compile in full
+    (when (> capacity (* 3 (+ 1024 live)))
+      (return-from %compile-system
+        (format nil "capacity ~d for ~d concepts" capacity live)))
+    (multiple-value-bind (uris uri-names uri-versions uri-statuses
+                          uri-ids uri-index)
+        (%load-term-uris)
+      (when (and (plusp n) (>= id (length uris)))
+        ;; concepts without a term_uri row are not addressable
+        (return-from %compile-system
+          (format nil "system ~d has ~d concepts but no term_uri row"
+                  id n)))
+      (let* ((n-systems (length uris))
+             (phashes (make-array n-systems :initial-element nil))
+             (bases (make-array n-systems :initial-element nil))
+             (limits (make-array n-systems :initial-element 0))
+             (grew (/= capacity old-capacity))
+             (systems (if grew
+                          (let ((a (make-array capacity
+                                               :element-type '(unsigned-byte 32)
+                                               :initial-element 0)))
+                            (replace a (term-index-systems index)))
+                          (copy-seq (term-index-systems index))))
+             (codes (if grew
+                        (replace (make-array capacity :initial-element nil)
+                                 (term-index-codes index))
+                        (copy-seq (term-index-codes index))))
+             (displays (if grew
+                           (replace (make-array capacity :initial-element nil)
+                                    (term-index-displays index))
+                           (copy-seq (term-index-displays index))))
+             (entries (if grew
+                          (replace (make-array capacity
+                                               :element-type '(unsigned-byte 32)
+                                               :initial-element 0)
+                                   (term-index-entries index))
+                          (copy-seq (term-index-entries index))))
+             (exits (if grew
+                        (replace (make-array capacity
+                                             :element-type '(unsigned-byte 32)
+                                             :initial-element 0)
+                                 (term-index-exits index))
+                        (copy-seq (term-index-exits index))))
+             (ancestors (if grew
+                            (replace (make-array capacity :initial-element nil)
+                                     (term-index-ancestors index))
+                            (copy-seq (term-index-ancestors index)))))
+        ;; carry every other system's range and phash forward
+        (dotimes (other (min n-systems (length old-bases)))
+          (setf (aref phashes other) (aref (term-index-phashes index) other)
+                (aref bases other) (aref old-bases other)
+                (aref limits other) (aref (term-index-limits index) other)))
+        (when (< id n-systems)
+          (setf (aref phashes id) nil
+                (aref bases id) base
+                (aref limits id) limit))
+        ;; both the old and the new range are cleared
+        (when old-base
+          (%clear-range old-base old-limit systems codes displays
+                        entries exits ancestors))
+        (when base
+          (%clear-range base limit systems codes displays entries
+                        exits ancestors)
+          (setf (aref phashes id)
+                (%compile-system-slice
+                 id base limit rows
+                 (%dynamic-query
+                  (format nil "SELECT system_id, child_code, ~
+                                      parent_code ~
+                               FROM ~a.term_edge WHERE system_id = $1"
+                          *schema*)
+                  (list id))
+                 systems codes displays entries exits ancestors)))
+        (flet ((slot-of (code)
+                 (let ((phash (and (< id n-systems) (aref phashes id))))
+                   (when phash
+                     (let ((i (perfect-hash:lookup phash code)))
+                       (when i
+                         (let ((slot (+ i base)))
+                           (when (equal code (aref codes slot))
+                             slot))))))))
+          (multiple-value-bind (per-slot rel-total members)
+              (if base
+                  (%system-rels id base limit #'slot-of)
+                  (values (make-array 0) 0 '()))
+            (multiple-value-bind (rel-offsets rel-types rel-targets
+                                  rel-groups)
+                (%splice-rels index capacity old-base old-limit base
+                              per-slot rel-total)
+              (%swap-term-index
+               (%make-term-index
+                :uris uris :uri-names uri-names
+                :uri-versions uri-versions
+                :uri-statuses uri-statuses
+                :uri-ids uri-ids :uri-index uri-index
+                :phashes phashes :bases bases :limits limits
+                :systems systems :codes codes :displays displays
+                :entries entries :exits exits :ancestors ancestors
+                :rel-offsets rel-offsets :rel-types rel-types
+                :rel-targets rel-targets :rel-groups rel-groups
+                :refsets (%splice-refsets index old-base old-limit
+                                          members)
+                :capacity capacity :live live))
+              (incf *system-compiles*)
+              t)))))))
+
+(defun %compile-terminology-systems (ids)
+  (sb-thread:with-recursive-lock (*term-compile-lock*)
+    (let ((reason
+            (cond ((null ids) "no system named by the write")
+                  ((null (%current-term-index)) "no index loaded")
+                  (t (handler-case
+                         (loop for id in ids
+                               for verdict = (%compile-system id)
+                               unless (eq verdict t)
+                                 return verdict)
+                       (error (e)
+                         (format nil "~a: ~a" (type-of e) e)))))))
+      (cond (reason
+             (format t "~&[terminology] full recompile: ~a~%" reason)
+             (finish-output)
+             (%compile-terminology))
+            (t (term-index-live (%current-term-index)))))))
 
 (defun %terminology-capabilities ()
   (let ((index (%current-term-index)))
@@ -431,12 +755,16 @@
                                       :payload id)))))))))))
 
 (defun %slot-of (index system-id code)
-  (let ((slot (perfect-hash:lookup (term-index-phash index)
-                                   (%term-key system-id code))))
-    (when (and slot
-               (= system-id (aref (term-index-systems index) slot))
-               (equal code (aref (term-index-codes index) slot)))
-      slot)))
+  (let ((phashes (term-index-phashes index)))
+    (when (< system-id (length phashes))
+      (let ((phash (aref phashes system-id)))
+        (when phash
+          (let ((i (perfect-hash:lookup phash code)))
+            (when i
+              (let ((slot (+ i (aref (term-index-bases index)
+                                     system-id))))
+                (when (equal code (aref (term-index-codes index) slot))
+                  slot)))))))))
 
 (defun %term-slot (index system-uri code &optional version)
   (let ((system-id (%term-system-id index system-uri version)))
@@ -672,7 +1000,7 @@
                               :test #'equal))
                  (let ((ancestor (%slot-of index system-id value)))
                    (when ancestor
-                     (dotimes (slot (term-index-count index))
+                     (dotimes (slot (term-index-capacity index))
                        (when (and (= system-id
                                      (aref (term-index-systems index) slot))
                                   (%term-subsumes-p index ancestor slot)
@@ -683,19 +1011,19 @@
                 ((and (equal property "constraint") (equal op "="))
                  (let ((ecl-bits (%eval-ecl index system-id
                                             (%parse-ecl value))))
-                   (dotimes (slot (term-index-count index))
+                   (dotimes (slot (term-index-capacity index))
                      (when (plusp (sbit ecl-bits slot))
                        (setf (sbit bits slot) set)))))
                 (t (fhir-error 400 "unsupported ValueSet filter ~a ~a"
                                property op)))))
           filters))
         (t                              ; whole system
-         (dotimes (slot (term-index-count index))
+         (dotimes (slot (term-index-capacity index))
            (when (= system-id (aref (term-index-systems index) slot))
              (setf (sbit bits slot) set))))))))
 
 (defun %compose-bitset (index root url &optional ev)
-  (let ((bits (make-array (term-index-count index)
+  (let ((bits (make-array (term-index-capacity index)
                           :element-type 'bit :initial-element 0))
         (literals (make-array 0 :adjustable t :fill-pointer t))
         (unloaded (make-array 0 :adjustable t :fill-pointer t)))

@@ -143,7 +143,7 @@
       (fhir-error 404 "ECL: code ~a not in the loaded system" code)))
 
 (defun %eval-ecl (index system-id ast)
-  (let ((n (term-index-count index))
+  (let ((n (term-index-capacity index))
         (systems (term-index-systems index)))
     (flet ((system-scan (test)
              (let ((bits (make-array n :element-type 'bit
@@ -164,7 +164,7 @@
          ;; hierarchy operators: evaluate the focus operand and expand every
          ;; member; focus slots are collected once
          (let* ((focus (%eval-ecl index system-id (second ast)))
-                (focus-slots (loop for f below (term-index-count index)
+                (focus-slots (loop for f below (term-index-capacity index)
                                    when (plusp (sbit focus f))
                                      collect f))
                 (include-self (member (first ast)
