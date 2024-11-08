@@ -361,6 +361,20 @@
                 frags)))
       (format nil "(~{~a~^ OR ~})" frags))))
 
+(defun %compile-uri (qb col paths value)
+  (let ((frags '()))
+    (dolist (path paths)
+      (if (%single-segment-p path)
+          ;; indexable: GIN jsonb_path_ops on (j->'path'); lax jsonpath
+          ;; unwraps the array, so 0..1 and 0..* uri elements both match
+          (push (format nil "~a->'~a' @? '$ ? (@ == \"~a\")'"
+                        col path (%jp-lit value))
+                frags)
+          (let ((v (%qp qb (%vars-json "v" value))))
+            (push (%jp-exists col (format nil "$.~a ? (@ == $v)" path) v)
+                  frags))))
+    (format nil "(~{~a~^ OR ~})" frags)))
+
 (defun %compile-reference (qb col paths targets value)
   (let ((frags '())
         (literals (if (or (find #\/ value) (find #\: value))
@@ -419,6 +433,7 @@
                                                        modifier one))
                              (:date (%compile-date qb col paths one))
                              (:number (%compile-number qb col paths one))
+                             (:uri (%compile-uri qb col paths one))
                              (:reference (%compile-reference qb col paths targets one))))))
                       (%split-fhir-values value #\,))))
         (format nil "(~{~a~^ OR ~})" disjuncts)))))

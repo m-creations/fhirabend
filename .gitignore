@@ -1,3 +1,7 @@
+# editor backup files
+.#*
+*~
+
 *.fasl
 /.qlot/
 var/

@@ -178,11 +178,7 @@
                                           (getf job :types-total))))
              :body ""))
       (:cancelled (fhir-error 404 "export job cancelled"))
-      (:error
-       (list :status 500 :reason "Internal Server Error"
-             :headers '(("Content-Type" . "application/json"))
-             :body (format nil "{\"error\":\"~a\"}"
-                           (%json-escape (getf job :message)))))
+      (:error (%error-plist 500 (getf job :message)))
       (:complete
        (list :status 200 :reason "OK"
              :headers '(("Content-Type" . "application/json"))

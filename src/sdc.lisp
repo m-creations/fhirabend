@@ -11,7 +11,8 @@
      (let ((first t))
        (maphash (lambda (key child)
                   (if first (setf first nil) (write-char #\, stream))
-                  (format stream "~s:" (%json-escape key))
+                  ;; ~a, not ~s: %JSON-ESCAPE has already escaped the text
+                  (format stream "\"~a\":" (%json-escape key))
                   (%emit-json child stream))
                 value))
      (write-char #\} stream))
@@ -22,7 +23,7 @@
            do (when (plusp i) (write-char #\, stream))
               (%emit-json child stream))
      (write-char #\] stream))
-    (string (format stream "~s" (%json-escape value)))
+    (string (format stream "\"~a\"" (%json-escape value)))
     (integer (format stream "~d" value))
     (double-float (format stream "~f" value))
     ((eql t) (write-string "true" stream))

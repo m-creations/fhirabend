@@ -757,6 +757,21 @@
     (t
      (fhir-error 405 "method ~a not supported on this path" method))))
 
+(defun %issue-code (status)
+  (case status
+    (400 "invalid")
+    (401 "login")
+    (403 "forbidden")
+    (404 "not-found")
+    (405 "not-supported")
+    (409 "conflict")
+    (410 "deleted")
+    (422 "processing")
+    (429 "throttled")
+    (501 "not-supported")
+    ((500 502 503 504) "exception")
+    (t "processing")))
+
 (defun %error-plist (status message)
   (list :status status
         :reason (case status
@@ -764,9 +779,12 @@
                   (403 "Forbidden") (404 "Not Found")
                   (405 "Method Not Allowed") (409 "Conflict")
                   (422 "Unprocessable Entity")
+                  (500 "Internal Server Error")
                   (501 "Not Implemented") (t "Error"))
-        :headers '(("Content-Type" . "application/json"))
-        :body (format nil "{\"error\":\"~a\"}" (%json-escape message))))
+        :headers *fhir-content-type*
+        :body (%json-string
+               (%operation-outcome (list (list nil "error" message nil))
+                                   :code (%issue-code status)))))
 
 (defun %with-headers (extra plist)
   (if extra
@@ -843,11 +861,11 @@
        (lambda (pending result)
          (destructuring-bind (status . value) result
            (if (not (eq status :ok))
-               (hclo:complete-response
-                pending 500 "Internal Server Error"
-                :headers '(("Content-Type" . "application/json"))
-                :body (format nil "{\"error\":~s}"
-                              (%json-escape (princ-to-string value))))
+               (let ((plist (%error-plist 500 (princ-to-string value))))
+                 (hclo:complete-response
+                  pending 500 (getf plist :reason)
+                  :headers (getf plist :headers)
+                  :body (getf plist :body)))
                (hclo:complete-response
                 pending (getf value :status) (getf value :reason)
                 :headers (getf value :headers)

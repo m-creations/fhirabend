@@ -15,7 +15,7 @@
         ;; valid JSON, not FHIR -> 400
         (multiple-value-bind (status body) (post-string "{\"a\":1}")
           (is (= 400 status))
-          (is (search "resourceType" body)))
+          (is (search "no resourceType member" body)))
         ;; unknown resource type -> 400 (registry gate)
         (multiple-value-bind (status body)
             (post-string "{\"resourceType\":\"NotAThing\",\"x\":1}")
@@ -29,6 +29,38 @@
                                     *test-port*))
                       :output s))))
           (is (equal "405" out))))))
+
+(deftest test-error-operation-outcome ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (flet ((check (status code method path &optional body)
+                 (multiple-value-bind (got out headers)
+                     (curl-rest method path body)
+                   (is (= status got))
+                   (is (search "application/fhir+json" headers))
+                   (is (search "\"resourceType\":\"OperationOutcome\"" out))
+                   (is (search "\"severity\":\"error\"" out))
+                   (is (search (format nil "\"code\":\"~a\"" code) out))
+                   (is (search "\"diagnostics\":\"" out))
+                   out)))
+          ;; 400: malformed JSON (jaysimd:json-parse-error, a separate handler)
+          (check 400 "invalid" "POST" "/fhir/Patient" "{not json")
+          ;; 400: an unsupported search parameter
+          (check 400 "invalid" "GET" "/fhir/Patient?nosuchparam=x")
+          ;; 404: unknown resource type, and an unknown id
+          (check 404 "not-found" "GET" "/fhir/NotAThing/1")
+          (check 404 "not-found" "GET"
+                 "/fhir/Patient/00000000-0000-0000-0000-000000000000")
+          ;; 404: no tenant at this path at all
+          (check 404 "not-found" "GET" "/nowhere/Patient")
+          ;; 405: a method the path does not carry
+          (check 405 "not-supported" "GET" "/fhir")
+          ;; the diagnostics carries the error message verbatim
+          (is (search "unknown resource type NotAThing"
+                      (check 404 "not-found" "GET" "/fhir/NotAThing/1")))))))
+
 (deftest test-end-to-end-put-update ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")

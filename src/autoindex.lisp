@@ -44,7 +44,8 @@
                   :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" ~a"
                                name *schema* table ddl-body)))))
         (ecase ptype
-          (:token
+          ;; :uri compiles to the same @? form as a token code
+          ((:token :uri)
            (cand "gin"
                  (format nil "USING gin ((j->'~a') jsonb_path_ops)" path)
                  (format nil "(j->'~a'::text)" path)))

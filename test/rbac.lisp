@@ -86,9 +86,14 @@
                                        (rbac-auth "tok-reader"))))
                  (is (= 403 (curl-rest "DELETE" (format nil "/fhir/Patient/~a" in-id)
                                        nil (rbac-auth "tok-reader"))))
-                 ;; no grant on the type at all -> 403
-                 (is (= 403 (curl-rest "GET" "/fhir/Observation?code=x"
-                                       nil (rbac-auth "tok-reader"))))
+                 ;; no grant on the type at all -> 403, and the denial
+                 ;; is an OperationOutcome like every other error
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" "/fhir/Observation?code=x"
+                                nil (rbac-auth "tok-reader"))
+                   (is (= 403 status))
+                   (is (search "\"resourceType\":\"OperationOutcome\"" body))
+                   (is (search "\"code\":\"forbidden\"" body)))
                  ;; row scope: in-scope readable, out-of-scope row is a 404
                  (is (= 200 (curl-rest "GET" (format nil "/fhir/Patient/~a" in-id)
                                        nil (rbac-auth "tok-scoped"))))

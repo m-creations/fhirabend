@@ -300,6 +300,52 @@
         ;; _sort=_score needs an FTS parameter
         (is (= 200 (curl-rest "GET" (format nil "/fhir/Patient?_content=~a&_sort=_score" word))))
         (is (= 400 (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=_score" word)))))))
+(deftest test-end-to-end-uri-search ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (cs-url (format nil "http://example.test/fhir/CodeSystem/u~d"
+                             stamp))
+             (vs-url (format nil "http://example.test/fhir/ValueSet/u~d"
+                             stamp)))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/CodeSystem"
+                              (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"version\":\"1.0.0\",\"status\":\"active\",\"content\":\"complete\"}" cs-url))))
+        (is (= 201 (curl-rest "POST" "/fhir/ValueSet"
+                              (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",\"version\":\"1.0.0\",\"status\":\"active\"}" vs-url))))
+        (flet ((total (path)
+                 (multiple-value-bind (status body) (curl-rest "GET" path)
+                   (is (= 200 status))
+                   (fetch-total body))))
+          ;; hit, both types
+          (is (= 1 (total (format nil "/fhir/CodeSystem?url=~a" cs-url))))
+          (is (= 1 (total (format nil "/fhir/ValueSet?url=~a&_count=10"
+                                  vs-url))))
+          ;; miss: a url nobody carries
+          (is (= 0 (total (format nil "/fhir/CodeSystem?url=~a-nope" cs-url))))
+          ;; exact, not prefix: the stored url is longer than this
+          (is (= 0 (total (format nil "/fhir/CodeSystem?url=~a"
+                                  (subseq cs-url 0 (- (length cs-url) 2))))))
+          ;; case-sensitive, unlike string search
+          (is (= 0 (total (format nil "/fhir/CodeSystem?url=~a"
+                                  (string-upcase cs-url)))))
+          ;; url + version (version is a token parameter of its own)
+          (is (= 1 (total (format nil "/fhir/CodeSystem?url=~a&version=1.0.0"
+                                  cs-url))))
+          (is (= 0 (total (format nil "/fhir/CodeSystem?url=~a&version=9.9.9"
+                                  cs-url))))
+          ;; the version is not folded into the url value:
+          ;; url=<canonical>|1.0.0 matches nothing
+          (is (= 0 (total (format nil "/fhir/CodeSystem?url=~a%7C1.0.0"
+                                  cs-url))))
+          ;; comma is still the OR separator, one hit either way
+          (is (= 1 (total (format nil "/fhir/CodeSystem?url=~a,~a-nope"
+                                  cs-url cs-url))))
+          ;; :below / :above are not implemented; an unsupported modifier is
+          ;; a 400
+          (is (= 400 (curl-rest "GET" (format nil "/fhir/CodeSystem?url:below=~a"
+                                              cs-url))))))))
+
 (deftest test-end-to-end-string-search-quoting ()
   ;; a string search value with an apostrophe must match, not error
   (if (not (db-available-p))

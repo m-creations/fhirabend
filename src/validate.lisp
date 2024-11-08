@@ -4,7 +4,7 @@
 
 (defvar *validate-writes* nil)
 
-(defun %operation-outcome (violations)
+(defun %operation-outcome (violations &key (code "invariant"))
   (%obj "resourceType" "OperationOutcome"
         "issue"
         (if violations
@@ -13,10 +13,12 @@
                    collect (%obj "severity" (if (equal severity
                                                        "warning")
                                                 "warning" "error")
-                                 "code" "invariant"
+                                 "code" code
                                  "diagnostics"
-                                 (format nil "~a: ~a" key human)
-                                 "expression" (vector path)))
+                                 (if key
+                                     (format nil "~a: ~a" key human)
+                                     human)
+                                 "expression" (and path (vector path))))
              'simple-vector)
             (vector (%obj "severity" "information"
                           "code" "informational"
