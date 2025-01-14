@@ -59,7 +59,7 @@
 (defun as-authorize-path (&key (challenge "") (client *as-client*)
                                (redirect *as-redirect*))
   (format nil "/fhir/authorize?response_type=code&client_id=~a~
-               &redirect_uri=~a&scope=openid%20patient%2FPatient.rs~
+               &redirect_uri=~a&scope=openid%20fhirUser%20patient%2FPatient.rs~
                &state=xyz&code_challenge=~a&code_challenge_method=S256"
           client (fhirabend::%as-url-encode redirect) challenge))
 
@@ -181,11 +181,21 @@
                            (is (gethash "id_token" tokens))
                            ;; the launch patient is also a field of the token response
                            (is (equal patient-id (gethash "patient" tokens)))
-                           ;; the identity claim names the resource the account is bound to
+                           ;; the identity claim names the resource the account is bound to,
+                           ;; as an absolute URL (SMART requires one that resolves)
                            (let ((claims (nth-value
-                                          1 (cl-sesame:decode-jwt access))))
-                             (is (equal (format nil "Patient/~a" patient-id)
-                                        (gethash "fhirUser" claims))))
+                                          1 (cl-sesame:decode-jwt access)))
+                                 (expected
+                                   (format nil "~a/Patient/~a"
+                                           (fhirabend::%as-issuer-url
+                                            (%as-tenant))
+                                           patient-id)))
+                             (is (equal expected (gethash "fhirUser" claims))))
+                           ;; the identity token carries the claim too
+                           (let ((id-claims (nth-value
+                                             1 (cl-sesame:decode-jwt
+                                                (gethash "id_token" tokens)))))
+                             (is (gethash "fhirUser" id-claims)))
                            ;; A code is single use.
                            (let ((again (cl-sesame:parse-json
                                          (nth-value

@@ -169,11 +169,15 @@
 
 (defun %as-issue-code (as request user)
   (let* ((uri (sesame.provider:request-redirect-uri request))
+         (narrowed (%as-narrow-request request user))
          (code (sesame.provider:issue-code
                 (as-store as)
-                (%as-narrow-request request user)
+                narrowed
                 :subject (%as-subject user)
-                :claims (%as-claims user))))
+                :claims (%as-claims user)
+                :id-token-claims
+                (%as-id-token-claims
+                 user (sesame.provider:request-scope narrowed)))))
     (%as-redirect
      (format nil "~a~acode=~a~@[&state=~a~]"
              uri
@@ -217,15 +221,24 @@
       (user-practitioner-id user)
       (user-username user)))
 
+(defun %as-fhir-user (user)
+  (let ((base (%as-issuer-url *tenant*)))
+    (cond ((user-practitioner-id user)
+           (format nil "~a/Practitioner/~a" base (user-practitioner-id user)))
+          ((user-patient-id user)
+           (format nil "~a/Patient/~a" base (user-patient-id user))))))
+
 (defun %as-claims (user)
   (append
    (when (user-patient-id user)
      (list (cons "patient" (user-patient-id user))))
-   (when (or (user-practitioner-id user) (user-patient-id user))
-     (list (cons "fhirUser"
-                 (if (user-practitioner-id user)
-                     (format nil "Practitioner/~a" (user-practitioner-id user))
-                     (format nil "Patient/~a" (user-patient-id user))))))))
+   (let ((fhir-user (%as-fhir-user user)))
+     (when fhir-user (list (cons "fhirUser" fhir-user))))))
+
+(defun %as-id-token-claims (user scope)
+  (when (member "fhirUser" scope :test #'string=)
+    (let ((fhir-user (%as-fhir-user user)))
+      (when fhir-user (list (cons "fhirUser" fhir-user))))))
 
 (defun %as-token (body)
   (let ((as (%tenant-as)))
