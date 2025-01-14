@@ -6,35 +6,6 @@
 
 (defparameter *jwt-clock-skew* 60)
 
-(defun %base64url-decode (string)
-  (let* ((len (length string))
-         (out (make-array (floor (* len 3) 4)
-                          :element-type '(unsigned-byte 8)
-                          :fill-pointer 0))
-         (acc 0) (bits 0))
-    (flet ((value (ch)
-             (cond ((char<= #\A ch #\Z) (- (char-code ch) 65))
-                   ((char<= #\a ch #\z) (+ 26 (- (char-code ch) 97)))
-                   ((char<= #\0 ch #\9) (+ 52 (- (char-code ch) 48)))
-                   ((char= ch #\-) 62)
-                   ((char= ch #\_) 63)
-                   (t nil))))
-      (loop for ch across string
-            for v = (value ch)
-            do (unless v (return-from %base64url-decode nil))
-               (setf acc (logior (ash acc 6) v))
-               (incf bits 6)
-               (when (>= bits 8)
-                 (decf bits 8)
-                 (vector-push (ldb (byte 8 bits) acc) out))))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
-
-(defun %base64url-integer (string)
-  (let ((octets (%base64url-decode string)))
-    (when octets
-      (reduce (lambda (acc octet) (+ (ash acc 8) octet))
-              octets :initial-value 0))))
-
 (defvar *jwks-cache* (make-hash-table :test #'equal))
 
 (defvar *jwks-lock* (sb-thread:make-mutex :name "fhirabend-jwks"))
@@ -49,11 +20,11 @@
     (loop for key across (or (gethash "keys" doc) #())
           do (when (and (equal "RSA" (gethash "kty" key))
                         (gethash "kid" key))
-               (let ((n (%base64url-integer (gethash "n" key)))
-                     (e (%base64url-integer (gethash "e" key))))
-                 (when (and n e)
-                   (setf (gethash (gethash "kid" key) table)
-                         (cons n e))))))
+               (let ((pem (ignore-errors
+                           (cl-sesame:jwk-public-key
+                            (gethash "n" key) (gethash "e" key)))))
+                 (when pem
+                   (setf (gethash (gethash "kid" key) table) pem)))))
     table))
 
 (defun %jwks-key (uri kid &key refresh)
@@ -65,92 +36,36 @@
           (progn (setf (gethash uri *jwks-cache*) (%fetch-jwks uri))
                  (lookup))))))
 
-(defparameter +sha256-digest-info+
-  #(#x30 #x31 #x30 #x0d #x06 #x09 #x60 #x86 #x48 #x01 #x65
-    #x03 #x04 #x02 #x01 #x05 #x00 #x04 #x20))
-
-(defun %expt-mod (base exponent modulus)
-  (loop with result = 1
-        with b = (mod base modulus)
-        for e = exponent then (ash e -1)
-        while (plusp e)
-        do (when (oddp e) (setf result (mod (* result b) modulus)))
-           (setf b (mod (* b b) modulus))
-        finally (return result)))
-
-(defun %rs256-verify (n e signature signed-octets)
-  (let* ((k (ceiling (integer-length n) 8))
-         (sig-int (reduce (lambda (acc octet) (+ (ash acc 8) octet))
-                          signature :initial-value 0))
-         (em (%expt-mod sig-int e n))
-         (hash (ironclad:digest-sequence :sha256 signed-octets))
-         (padding (- k 3 (length +sha256-digest-info+) (length hash)))
-         ;; expected EM = 0x00 0x01 FF..FF 0x00 || DigestInfo || hash
-         ;; (the leading 0x00 vanishes in integer form)
-         (expected 1))
-    (loop repeat padding
-          do (setf expected (logior (ash expected 8) #xff)))
-    (setf expected (ash expected 8))    ; the 0x00 separator
-    (loop for octet across +sha256-digest-info+
-          do (setf expected (logior (ash expected 8) octet)))
-    (loop for octet across hash
-          do (setf expected (logior (ash expected 8) octet)))
-    (and (= (length signature) k)
-         (plusp padding)
-         (= em expected))))
-
-(defun %jwt-decode-part (part)
-  (let ((octets (%base64url-decode part)))
-    (when octets
-      (ignore-errors
-       (jaysimd:parse (sb-ext:octets-to-string
-                       octets :external-format :utf-8))))))
-
 (defun %jwt-shaped-p (token)
   (= 2 (count #\. token)))
 
+(defun %effective-auth ()
+  (let ((configured (and *tenant* (tenant-auth *tenant*))))
+    (if (and configured (gethash "issuer" configured))
+        configured
+        (%embedded-auth-config))))
+
+(defun %jwt-key (token auth)
+  (let ((configured (gethash "publicKey" auth)))
+    (or configured
+        ;; DECODE-JWT answers NIL for a malformed token; that must be a
+        ;; 401, not a signalled 400
+        (let ((header (cl-sesame:decode-jwt token)))
+          (when header
+            (let ((kid (gethash "kid" header))
+                  (uri (gethash "jwksUri" auth)))
+              (and kid uri
+                   (or (%jwks-key uri kid)
+                       (%jwks-key uri kid :refresh t)))))))))
+
 (defun %validate-jwt (token auth)
-  (destructuring-bind (&optional header-b64 payload-b64 sig-b64)
-      (%split-string token #\.)
-    (when (and header-b64 payload-b64 sig-b64)
-      (let ((header (%jwt-decode-part header-b64))
-            (payload (%jwt-decode-part payload-b64))
-            (signature (%base64url-decode sig-b64)))
-        (when (and header payload signature
-                   (equal "RS256" (gethash "alg" header)))
-          (let* ((kid (gethash "kid" header))
-                 (uri (gethash "jwksUri" auth))
-                 (key (and kid uri
-                           (or (%jwks-key uri kid)
-                               ;; key rotation: one refetch
-                               (%jwks-key uri kid :refresh t)))))
-            (when (and key
-                       (%rs256-verify
-                        (car key) (cdr key) signature
-                        (sb-ext:string-to-octets
-                         (format nil "~a.~a" header-b64 payload-b64)
-                         :external-format :ascii))
-                       (equal (gethash "iss" payload)
-                              (gethash "issuer" auth))
-                       (%aud-matches-p (gethash "aud" payload)
-                                       (or (gethash "audience" auth)
-                                           *public-url*))
-                       (%time-window-p payload))
-              payload)))))))
-
-(defun %aud-matches-p (aud expected)
-  (cond ((stringp aud) (equal aud expected))
-        ((vectorp aud) (find expected aud :test #'equal))
-        (t nil)))
-
-(defun %time-window-p (payload)
-  (let ((now (- (get-universal-time) +unix-epoch-universal+))
-        (exp (gethash "exp" payload))
-        (nbf (gethash "nbf" payload)))
-    (and (integerp exp)
-         (< now (+ exp *jwt-clock-skew*))
-         (or (null nbf)
-             (and (integerp nbf) (>= (+ now *jwt-clock-skew*) nbf))))))
+  (let ((key (%jwt-key token auth)))
+    (when key
+      (cl-sesame:verify-jwt token key
+                            :issuer (gethash "issuer" auth)
+                            :audience (or (gethash "audience" auth)
+                                          *public-url*)
+                            :skew *jwt-clock-skew*))))
 
 (defun %jwt-sweep (tenant)
   (let ((now (get-universal-time))
@@ -169,15 +84,15 @@
                            do (remhash key (tenant-rbac-plans tenant))))))))
 
 (defun %resolve-jwt (token)
-  (let ((auth (and *tenant* (tenant-auth *tenant*))))
+  (let ((auth (%effective-auth)))
     (when (and auth (%jwt-shaped-p token))
       (let ((payload (%validate-jwt token auth)))
         (when payload
           (let* ((tenant *tenant*)
-                 (hash (ironclad:byte-array-to-hex-string
-                        (ironclad:digest-sequence
-                         :sha256 (sb-ext:string-to-octets token))))
-                 (role (format nil "jwt:~a" (subseq hash 0 16)))
+                 (role (format nil "jwt:~a"
+                               (subseq (cl-sesame:base64url-encode
+                                        (cl-sesame:sha256 token))
+                                       0 16)))
                  (patient (gethash "patient" payload))
                  (grants (smart-scope-grants
                           (or (gethash "scope" payload) "")
@@ -201,7 +116,7 @@
 (setf *jwt-resolver* #'%resolve-jwt)
 
 (defun %smart-configuration ()
-  (let ((auth (tenant-auth *tenant*)))
+  (let ((auth (%effective-auth)))
     (unless auth
       (fhir-error 404 "no authorisation server is configured for ~
                        this tenant"))

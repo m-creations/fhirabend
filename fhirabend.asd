@@ -6,7 +6,9 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :author "m-creations GmbH"
   :licence "AGPL-3.0-or-later"
   :depends-on ("jaysimd" "hclo" "postmodern" "uuid" "perfect-hash"
-               "cacle" "ironclad" "cl-ppcre" "cl-ppcre-unicode"
+               "cacle" "cl-ppcre" "cl-ppcre-unicode"
+               ;; JOSE crypto and the OAuth2/OIDC protocol
+               "cl-sesame" "cl-sesame/provider"
                ;; validation, with its regex evaluator adapters
                "schematicl-fhirprofile"
                "schematicl-evaluator/omrn"
@@ -34,6 +36,9 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "snomed")
                ;; SMART JWT path and SDC operations, dispatched through hooks
                (:file "smart")
+               ;; the embedded authorisation server
+               (:file "embedded-as")
+               (:file "as-endpoints")
                (:file "sdc")
                ;; invariant validation
                (:file "validate"))
@@ -55,6 +60,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "terminology")
                (:file "rbac")
                (:file "smart")
+               (:file "embedded-as")
                (:file "sdc")
                (:file "tenancy")
                (:file "validate"))

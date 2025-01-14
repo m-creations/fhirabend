@@ -4,84 +4,54 @@
 
 (in-suite fhirabend-tests)
 
-(defun %b64url (octets)
-  (let ((chars "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-        (out (make-string-output-stream))
-        (acc 0) (bits 0))
-    (loop for o across octets
-          do (setf acc (logior (ash acc 8) o))
-             (incf bits 8)
-             (loop while (>= bits 6)
-                   do (decf bits 6)
-                      (write-char (char chars (ldb (byte 6 bits) acc))
-                                  out)))
-    (when (plusp bits)
-      (write-char (char chars (ldb (byte 6 0) (ash acc (- 6 bits))))
-                  out))
-    (get-output-stream-string out)))
+(defvar *test-keys* nil)
 
-(defvar *jwt-keys* nil)
-
-(defun %jwt-keys ()
-  (or *jwt-keys*
-      (setf *jwt-keys*
-            (multiple-value-bind (priv pub)
-                (ironclad:generate-key-pair :rsa :num-bits 2048)
-              (destructuring-bind (&key n e &allow-other-keys)
-                  (ironclad:destructure-public-key pub)
-                (destructuring-bind (&key d &allow-other-keys)
-                    (ironclad:destructure-private-key priv)
-                  (list n e d)))))))
+(defun %test-keys ()
+  (or *test-keys*
+      (setf *test-keys*
+            (multiple-value-bind (private public) (cl-sesame:generate-rsa-key)
+              (cons private public)))))
 
 (defun %write-test-jwks ()
-  (destructuring-bind (n e d) (%jwt-keys)
-    (declare (ignore d))
-    (let ((path (merge-pathnames "fhirabend-test-jwks.json"
-                                 (uiop:temporary-directory))))
-      (with-open-file (s path :direction :output
-                              :if-exists :supersede)
-        (format s "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"test-k1\",~
-                    \"n\":~s,\"e\":~s}]}"
-                (%b64url (ironclad:integer-to-octets n))
-                (%b64url (ironclad:integer-to-octets e))))
-      (format nil "file://~a" (namestring path)))))
+  (let ((path (merge-pathnames "fhirabend-test-jwks.json"
+                               (uiop:temporary-directory))))
+    (with-open-file (s path :direction :output :if-exists :supersede)
+      (write-string (cl-sesame:json-string
+                     (cl-sesame:jwks (list (cons "test-k1" (cdr (%test-keys))))))
+                    s))
+    (format nil "file://~a" (namestring path))))
 
 (defun %mint-jwt (&key scope patient (exp-offset 3600)
                        (issuer "https://as.test.example")
-                       (audience "fhirabend-test") (kid "test-k1")
-                       (alg "RS256"))
-  (destructuring-bind (n e d) (%jwt-keys)
-    (declare (ignore e))
-    (let* ((now (- (get-universal-time)
-                   fhirabend::+unix-epoch-universal+))
-           (header (format nil "{\"alg\":~s,\"kid\":~s}" alg kid))
-           (payload
-             (format nil "{\"iss\":~s,\"aud\":~s,\"exp\":~d~
-                          ~@[,\"scope\":~s~]~@[,\"patient\":~s~]}"
-                     issuer audience (+ now exp-offset)
-                     scope patient))
-           (hb (%b64url (sb-ext:string-to-octets header)))
-           (pb (%b64url (sb-ext:string-to-octets payload)))
-           (input (sb-ext:string-to-octets
-                   (format nil "~a.~a" hb pb)
-                   :external-format :ascii))
-           (hash (ironclad:digest-sequence :sha256 input))
-           (k (ceiling (integer-length n) 8))
-           (em 1))
-      (loop repeat (- k 3 (length fhirabend::+sha256-digest-info+)
-                      (length hash))
-            do (setf em (logior (ash em 8) #xff)))
-      (setf em (ash em 8))
-      (loop for o across fhirabend::+sha256-digest-info+
-            do (setf em (logior (ash em 8) o)))
-      (loop for o across hash
-            do (setf em (logior (ash em 8) o)))
-      (let* ((sig-int (fhirabend::%expt-mod em d n))
-             (sig (make-array k :element-type '(unsigned-byte 8))))
-        (loop for i from 0 below k
-              do (setf (aref sig i)
-                       (ldb (byte 8 (* 8 (- k 1 i))) sig-int)))
-        (format nil "~a.~a.~a" hb pb (%b64url sig))))))
+                       (audience "fhirabend-test") (kid "test-k1"))
+  (let ((now (cl-sesame:now)))
+    (cl-sesame:encode-jwt
+     (append (list (cons "iss" issuer)
+                   (cons "aud" audience)
+                   (cons "exp" (+ now exp-offset)))
+             (when scope (list (cons "scope" scope)))
+             (when patient (list (cons "patient" patient))))
+     (car (%test-keys))
+     :kid kid)))
+
+(defun %forge-unsigned (patient)
+  (format nil "~a.~a."
+          (cl-sesame:base64url-encode
+           (cl-sesame:json-octets '(("alg" . "none") ("typ" . "JWT"))))
+          (cl-sesame:base64url-encode
+           (cl-sesame:json-octets
+            (list (cons "iss" "https://as.test.example")
+                  (cons "aud" "fhirabend-test")
+                  (cons "exp" (+ (cl-sesame:now) 3600))
+                  (cons "scope" "patient/Patient.rs")
+                  (cons "patient" patient))))))
+
+(defun %tamper (token)
+  (let* ((dot (position #\. token))
+         (second (position #\. token :start (1+ dot))))
+    (format nil "~a.~a~a" (subseq token 0 dot)
+            (concatenate 'string (subseq token (1+ dot) second) "x")
+            (subseq token second))))
 
 (defun %install-test-auth ()
   (let ((auth (make-hash-table :test #'equal))
@@ -156,20 +126,14 @@
                                      :scope "patient/Patient.rs"
                                      :patient in-id
                                      :kid "no-such-kid")
-                                    (%mint-jwt
-                                     :scope "patient/Patient.rs"
-                                     :patient in-id :alg "none")))
+                                    (%forge-unsigned in-id)))
                    (is (= 401 (curl-rest
                                "GET" (format nil "/fhir/Patient/~a"
                                              in-id)
                                nil (rbac-auth bad)))))
-                 (let* ((token (%mint-jwt :scope "patient/Patient.rs"
-                                          :patient in-id))
-                        (dot (position #\. token))
-                        (tampered
-                          (format nil "~aA~a"
-                                  (subseq token 0 (1+ dot))
-                                  (subseq token (1+ dot)))))
+                 (let ((tampered (%tamper
+                                  (%mint-jwt :scope "patient/Patient.rs"
+                                             :patient in-id))))
                    (is (= 401 (curl-rest
                                "GET" (format nil "/fhir/Patient/~a"
                                              in-id)
