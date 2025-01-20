@@ -46,8 +46,17 @@
         (%embedded-auth-config))))
 
 (defun %jwt-key (token auth)
-  (let ((configured (gethash "publicKey" auth)))
-    (or configured
+  (let ((published (gethash "publicKeys" auth))
+        (configured (gethash "publicKey" auth)))
+    (or (when published
+          ;; a token naming a kid is verified against that key alone; one
+          ;; naming none against the active key, never a retired one
+          (let ((kid (let ((header (cl-sesame:decode-jwt token)))
+                       (and header (gethash "kid" header)))))
+            (if kid
+                (cdr (assoc kid published :test #'equal))
+                (cdr (first published)))))
+        configured
         ;; DECODE-JWT answers NIL for a malformed token; that must be a
         ;; 401, not a signalled 400
         (let ((header (cl-sesame:decode-jwt token)))
@@ -96,7 +105,9 @@
                  (patient (gethash "patient" payload))
                  (grants (smart-scope-grants
                           (or (gethash "scope" payload) "")
-                          :patient patient))
+                          :patient patient
+                          :user-patient (%fhir-user-patient
+                                         (gethash "fhirUser" payload))))
                  (exp-universal (+ (gethash "exp" payload)
                                    +unix-epoch-universal+)))
             (sb-thread:with-mutex (*rbac-lock*)
@@ -107,6 +118,16 @@
                     (gethash token (tenant-jwt-meta tenant))
                     (cons exp-universal patient)))
             (list role)))))))
+
+(defun %fhir-user-patient (fhir-user)
+  (when (stringp fhir-user)
+    (let* ((last (position #\/ fhir-user :from-end t))
+           (type-start (and last (position #\/ fhir-user :from-end t
+                                                         :end last))))
+      (when (and last type-start
+                 (string= "Patient" fhir-user
+                          :start2 (1+ type-start) :end2 last))
+        (subseq fhir-user (1+ last))))))
 
 (defun %jwt-launch-patient (token)
   (let ((record (and token *tenant*
@@ -127,12 +148,20 @@
                           \"authorization_endpoint\":~s,~
                           \"token_endpoint\":~s,~
                           \"jwks_uri\":~s,~
-                          \"grant_types_supported\":[\"authorization_code\"],~
+                          \"grant_types_supported\":[\"authorization_code\",~
+                          \"refresh_token\",\"client_credentials\"],~
+                          \"token_endpoint_auth_methods_supported\":~
+                          [\"client_secret_basic\",\"client_secret_post\",~
+                          \"private_key_jwt\"],~
+                          \"token_endpoint_auth_signing_alg_values_supported\":~
+                          [\"RS256\"],~
                           \"code_challenge_methods_supported\":[\"S256\"],~
                           \"capabilities\":[\"launch-standalone\",~
                           \"client-public\",~
                           \"client-confidential-symmetric\",~
+                          \"client-confidential-asymmetric\",~
                           \"context-standalone-patient\",~
+                          \"permission-offline\",~
                           \"permission-v1\",\"permission-v2\"]}"
                         (%json-escape (gethash "issuer" auth ""))
                         (%json-escape

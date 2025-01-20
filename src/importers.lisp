@@ -40,7 +40,7 @@
                       (when query-pos
                         (subseq rest (1+ query-pos)))))))))))
 
-(defun smart-scope-grants (scopes &key patient)
+(defun smart-scope-grants (scopes &key patient user-patient)
   (let ((grants '()))
     (flet ((add (rtype ops query compartment)
              (push (%make-grant rtype ops
@@ -55,19 +55,27 @@
         (multiple-value-bind (context rtype perms query)
             (%parse-smart-scope scope)
           (when context
-            (let ((ops (%smart-ops perms)))
+            (let ((ops (%smart-ops perms))
+                  ;; the patient this scope is confined to: never for system/, for
+                  ;; user/ only when the account is itself a patient
+                  (compartment (cond ((equal context "patient")
+                                      (or patient
+                                          (fhir-error
+                                           400
+                                           "patient-context scope ~a ~
+                                            without a launch patient"
+                                           scope)))
+                                     ((equal context "user") user-patient)
+                                     (t nil))))
               (cond
-                ((not (equal context "patient"))
+                ((null compartment)
                  (add rtype ops query nil))
-                ((null patient)
-                 (fhir-error 400 "patient-context scope ~a without ~
-                                  a launch patient" scope))
                 ((equal rtype "*")
                  (loop for rt being the hash-keys of *resource-types*
-                       do (let ((c (%compartment-criteria rt patient)))
+                       do (let ((c (%compartment-criteria rt compartment)))
                             (when c (add rt ops query c)))))
                 (t
-                 (let ((c (%compartment-criteria rtype patient)))
+                 (let ((c (%compartment-criteria rtype compartment)))
                    (when c (add rtype ops query c))))))))))
     (nreverse grants)))
 

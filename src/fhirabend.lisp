@@ -309,6 +309,8 @@
 (defvar *request-prefer* nil)
 (defvar *request-token* nil)
 
+(defvar *request-authorization* nil)
+
 (defvar *request-upload* nil)
 
 (defun %lenient-p ()
@@ -712,9 +714,14 @@
     ((and (equal method "GET") (equal rtype "authorize") (null id) (null sub))
      (%as-authorize query))
     ((and (equal method "POST") (equal rtype "authorize") (null id) (null sub))
-     (%as-authorize-submit body))
+     (%as-authorize-post body))
     ((and (equal method "POST") (equal rtype "token") (null id) (null sub))
      (%as-token body))
+    ;; userinfo: outside the RBAC gate; it authenticates its caller by
+    ;; the access token
+    ((and (member method '("GET" "POST") :test #'equal)
+          (equal rtype "userinfo") (null id) (null sub))
+     (%as-userinfo body))
     ;; SDC operations (POST-only)
     ((and (equal method "POST") (equal rtype "Questionnaire")
           (equal id "$populate") (null sub))
@@ -853,6 +860,7 @@
                        (let ((*request-if-match* if-match)
                              (*request-prefer* prefer)
                              (*request-upload* body)
+                             (*request-authorization* authorization)
                              (*request-token*
                                (%bearer-token authorization)))
                          (with-tenant (tenant)

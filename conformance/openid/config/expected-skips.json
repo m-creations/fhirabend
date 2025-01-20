@@ -1,0 +1,44 @@
+[
+    {
+        "test-name": "oidcc-scope-profile",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "The discovery document advertises only the scopes this server implements, so the suite skips the ones it does not. profile, email, address and phone are OpenID Connect's standard claim bundles; the identity this server has to offer is a FHIR resource, which fhirUser points at."
+    },
+    {
+        "test-name": "oidcc-scope-email",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "As oidcc-scope-profile."
+    },
+    {
+        "test-name": "oidcc-scope-address",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "As oidcc-scope-profile."
+    },
+    {
+        "test-name": "oidcc-scope-phone",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "As oidcc-scope-profile."
+    },
+    {
+        "test-name": "oidcc-scope-all",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "As oidcc-scope-profile."
+    },
+    {
+        "test-name": "oidcc-alternate-happy-flow",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "Needs a second scope set to alternate between, which follows from the standard scopes not being implemented."
+    },
+    {
+        "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
+        "variant": "*",
+        "configuration-filename": "*",
+        "comment": "Request objects are not implemented and the discovery document does not advertise them, so the suite skips rather than testing the rejection. The rejection itself is implemented: request and request_uri answer request_not_supported and request_uri_not_supported."
+    }
+]

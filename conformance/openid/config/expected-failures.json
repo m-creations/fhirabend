@@ -1,0 +1,65 @@
+[
+    {
+        "test-name": "oidcc-prompt-none-logged-in",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "Second authorization: Verify authorization endpoint response",
+        "condition": "CheckIfAuthorizationEndpointError",
+        "expected-result": "failure",
+        "comment": "There is no session at the authorisation server, by decision: every authorisation request shows the login form. prompt=none is therefore answered with login_required, truthfully, because we never know that anyone is signed in. Revisit only if that decision is revisited."
+    },
+    {
+        "test-name": "oidcc-id-token-hint",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "Second authorization: Verify authorization endpoint response",
+        "condition": "CheckIfAuthorizationEndpointError",
+        "expected-result": "failure",
+        "comment": "Same cause as oidcc-prompt-none-logged-in: an id_token_hint is a way of saying 'this user, whom you already know'. We do not."
+    },
+    {
+        "test-name": "oidcc-max-age-10000",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "",
+        "condition": "CheckIdTokenAuthTimeClaimsSameIfPresent",
+        "expected-result": "failure",
+        "comment": "auth_time must not move when max_age is large enough that re-authentication should not have happened. With no session, every authorisation is a fresh authentication and auth_time moves. Same cause again."
+    },
+    {
+        "test-name": "oidcc-server-client-secret-post",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "",
+        "condition": "GetStaticClientConfiguration",
+        "expected-result": "failure",
+        "comment": "Unresolved, and not understood. The condition reads config.client and refuses because it is absent, while /api/info for the same module shows a client block with a client_id."
+    },
+    {
+        "test-name": "oidcc-ensure-request-with-acr-values-succeeds",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "Verify authorization endpoint response",
+        "condition": "ValidateIdTokenACRClaimAgainstAcrValuesRequest",
+        "expected-result": "warning",
+        "comment": "No acr claim is issued. There is one authentication method here, a password, so an authentication context class reference would be a constant asserting nothing."
+    },
+    {
+        "test-name": "oidcc-codereuse-30seconds",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "Testing if access token was revoked after authorization code reuse (the AS 'should' have revoked the access token)",
+        "condition": "EnsureHttpStatusCodeIs4xx",
+        "expected-result": "warning",
+        "comment": "A replayed code revokes the refresh family it produced but not the access token already issued. Doing that needs a denylist the resource server consults, which is what self-contained tokens exist to avoid."
+    },
+    {
+        "test-name": "oidcc-claims-essential",
+        "variant": "*",
+        "configuration-filename": "*",
+        "current-block": "",
+        "condition": "EnsureUserInfoContainsName",
+        "expected-result": "warning",
+        "comment": "No name claim. This server knows a login, a Patient and a Practitioner; a person's name lives in the FHIR resource the fhirUser claim points at, and copying it into a token would be a second copy to keep current."
+    }
+]

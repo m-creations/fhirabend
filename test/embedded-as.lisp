@@ -8,45 +8,58 @@
 
 (defparameter *as-redirect* "http://localhost:3000/callback")
 
+(defparameter +default-user-scope+
+  "openid fhirUser patient/Patient.rs")
+
 (defun %as-tenant ()
   (gethash fhirabend::*default-tenant-name* fhirabend::*tenants*))
 
-(defun install-test-as ()
+(defun install-test-as (&key extra-scopes)
   (let ((tenant (%as-tenant)))
     (setf (fhirabend::tenant-as tenant)
-            (let ((private (cl-sesame:generate-rsa-key)))
+            (let ((private (cl-sesame:generate-rsa-key))
+                  (base (fhirabend::%as-issuer-url tenant)))
               (fhirabend::make-embedded-as
                :issuer (sesame.provider:make-issuer
-                        :name (fhirabend::%as-issuer-url tenant)
+                        :name base
                         :signing-key private
-                        :kid "test-as")
+                        :kid "test-as"
+                        :public-key (cl-sesame:public-key private)
+                        ;; both are what %WIRE-EMBEDDED-AS sets in a real tenant
+                        :audience base
+                        :token-endpoint (format nil "~a/token" base))
                :clients (list (sesame.provider:make-client
                                *as-client*
                                :redirect-uris (list *as-redirect*)
-                               :scopes '("openid" "fhirUser"
-                                         "patient/Patient.rs")))
+                               :scopes (list* "openid" "fhirUser"
+                                              "patient/Patient.rs"
+                                              extra-scopes)))
                :store (sesame.provider:make-memory-store)
                :public-pem (cl-sesame:public-key private)
                :kid "test-as")))
     (fhirabend::tenant-as tenant)))
 
 (defun install-test-user (patient-id &key (username "test-as-user")
-                                          (password "correct horse"))
+                                          (password "correct horse")
+                                          (scope +default-user-scope+)
+                                          practitioner-id)
   (postmodern:with-connection fhirabend:*db-spec*
     (postmodern:query
      "INSERT INTO auth.user (tenant, username, password_hash, patient_id,
-                             default_scope, roles)
-      VALUES ($1, $2, $3, $4::uuid, $5, '{}')
+                             practitioner_id, default_scope, roles)
+      VALUES ($1, $2, $3, $4::uuid, $5::uuid, $6, '{}')
       ON CONFLICT (tenant, username) DO UPDATE
         SET password_hash = EXCLUDED.password_hash,
             patient_id = EXCLUDED.patient_id,
+            practitioner_id = EXCLUDED.practitioner_id,
             default_scope = EXCLUDED.default_scope,
             active = true"
      fhirabend::*default-tenant-name* username
      ;; low iteration count: the tests exercise the flow, not the cost
      (cl-sesame:hash-password password :iterations 1000)
-     patient-id
-     "openid fhirUser patient/Patient.rs"))
+     (or patient-id :null)
+     (or practitioner-id :null)
+     scope))
   username)
 
 (defun as-form-handle (body)
@@ -57,11 +70,13 @@
         (subseq body from (position #\" body :start from))))))
 
 (defun as-authorize-path (&key (challenge "") (client *as-client*)
-                               (redirect *as-redirect*))
+                               (redirect *as-redirect*)
+                               (scope "openid fhirUser patient/Patient.rs"))
   (format nil "/fhir/authorize?response_type=code&client_id=~a~
-               &redirect_uri=~a&scope=openid%20fhirUser%20patient%2FPatient.rs~
+               &redirect_uri=~a&scope=~a~
                &state=xyz&code_challenge=~a&code_challenge_method=S256"
-          client (fhirabend::%as-url-encode redirect) challenge))
+          client (fhirabend::%as-url-encode redirect)
+          (fhirabend::%as-url-encode scope) challenge))
 
 (defun as-location (headers)
   (let ((start (search "Location: " headers :test #'char-equal)))

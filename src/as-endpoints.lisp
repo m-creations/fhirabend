@@ -47,7 +47,10 @@
 (defun %as-error (code description &key (status 400))
   (%as-json (list (cons "error" code)
                   (cons "error_description" description))
-            :status status :reason "Bad Request"))
+            :status status
+            :reason (case status
+                      (401 "Unauthorized")
+                      (t "Bad Request"))))
 
 (defun %html-escape (string)
   (with-output-to-string (out)
@@ -60,16 +63,43 @@
                (#\' (write-string "&#39;" out))
                (t (write-char char out))))))
 
+(defparameter +as-page-headers+
+  '(("Content-Type" . "text/html; charset=utf-8")
+    ("Cache-Control" . "no-store")
+    ;; neither the login page nor the error page may be framed
+    ("X-Frame-Options" . "DENY")
+    ("Content-Security-Policy"
+     . "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+    ("Referrer-Policy" . "no-referrer")))
+
+(defun %as-user-error (message)
+  (list :status 400 :reason "Bad Request"
+        :headers +as-page-headers+
+        :body (format nil "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>Sign-in request refused</title>
+<style>
+ body { font-family: system-ui, sans-serif; max-width: 30rem;
+        margin: 4rem auto; padding: 0 1rem; }
+ p.detail { color: #b00; }
+</style>
+</head>
+<body>
+<h1 id=\"error\">Sign-in request refused</h1>
+<p class=\"detail\">~a</p>
+<p>Nothing was signed in to. Return to the application that sent you
+here and try again.</p>
+</body>
+</html>"
+                      (%html-escape message))))
+
 (defun %login-page (handle &key error)
   (list :status (if error 401 200)
         :reason (if error "Unauthorized" "OK")
-        :headers '(("Content-Type" . "text/html; charset=utf-8")
-                   ("Cache-Control" . "no-store")
-                   ;; the form must not be framed
-                   ("X-Frame-Options" . "DENY")
-                   ("Content-Security-Policy"
-                    . "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
-                   ("Referrer-Policy" . "no-referrer"))
+        :headers +as-page-headers+
         :body
         (format nil "<!doctype html>
 <html lang=\"en\">
@@ -96,7 +126,7 @@
 <label for=\"password\">Password</label>
 <input id=\"password\" name=\"password\" type=\"password\"
        autocomplete=\"current-password\" required>
-<button type=\"submit\">Sign in</button>
+<button id=\"sign-in\" type=\"submit\">Sign in</button>
 </form>
 </body>
 </html>"
@@ -117,6 +147,16 @@
        :code-challenge-method (p "code_challenge_method")
        :clients (as-clients as)))))
 
+(defun %as-unsupported-request (params)
+  (flet ((p (name) (cdr (assoc name params :test #'equal))))
+    (let ((prompt (sesame.provider:split-scope (p "prompt"))))
+      (cond ((and (member "none" prompt :test #'string=) (rest prompt))
+             ;; "none" with anything else is a contradiction
+             "invalid_request")
+            ((member "none" prompt :test #'string=) "login_required")
+            ((p "request") "request_not_supported")
+            ((p "request_uri") "request_uri_not_supported")))))
+
 (defun %as-authorize (query)
   (let ((as (%tenant-as)))
     (unless as
@@ -125,14 +165,26 @@
                                             (%parse-query-string
                                              (or query "")))
       (ecase disposition
-        (:ok (%login-page (%pending-put a)))
+        (:ok
+         ;; client and redirect URI are proven: errors may now redirect
+         (let ((unsupported (%as-unsupported-request
+                             (%parse-query-string (or query "")))))
+           (if unsupported
+               (%as-redirect
+                (sesame.provider:redirect-uri-for-error
+                 (sesame.provider:request-redirect-uri a)
+                 unsupported
+                 (sesame.provider:request-state a)))
+               (%login-page (%pending-put a)))))
         ;; not a redirect: the destination has not been proven
-        (:reject (%as-error "invalid_request"
-                            (case a
-                              (:unknown-client "unknown client")
-                              (:redirect-uri-mismatch
-                               "redirect_uri is not registered for this client")
-                              (t "invalid authorisation request"))))
+        (:reject (%as-user-error
+                  (case a
+                    (:unknown-client "The application that sent you here ~
+                                      is not registered with this server.")
+                    (:redirect-uri-mismatch
+                     "The application asked to be returned to an address ~
+                      it is not registered for.")
+                    (t "The sign-in request was not valid."))))
         (:redirect
          (%as-redirect
           (sesame.provider:redirect-uri-for-error
@@ -140,6 +192,14 @@
                        (%parse-query-string (or query ""))
                        :test #'equal))
            a b)))))))
+
+(defun %as-authorize-post (body)
+  (let ((query (if body
+                   (sb-ext:octets-to-string body :external-format :utf-8)
+                   "")))
+    (if (assoc "login" (%parse-query-string query) :test #'equal)
+        (%as-authorize-submit body)
+        (%as-authorize query))))
 
 (defun %as-authorize-submit (body)
   (let ((as (%tenant-as)))
@@ -154,8 +214,7 @@
       (cond
         ;; an expired or already-used handle: nowhere safe to redirect to
         ((null request)
-         (%as-error "invalid_request"
-                    "this login has expired -- start again from the application"))
+         (%as-user-error "This sign-in page has expired."))
         (t
          (let ((user (%authenticate
                       (cdr (assoc "username" params :test #'equal))
@@ -240,6 +299,25 @@
     (let ((fhir-user (%as-fhir-user user)))
       (when fhir-user (list (cons "fhirUser" fhir-user))))))
 
+(defun %basic-credentials (header)
+  (when (and header (> (length header) 6)
+             (string-equal "Basic " header :end2 6))
+    (let* ((decoded (ignore-errors
+                     (sb-ext:octets-to-string
+                      (cl-sesame:base64url-decode
+                       (%base64-standard-to-url (subseq header 6)))
+                      :external-format :utf-8)))
+           (colon (and decoded (position #\: decoded))))
+      (when colon
+        (cons (%url-decode (subseq decoded 0 colon))
+              (%url-decode (subseq decoded (1+ colon))))))))
+
+(defun %base64-standard-to-url (string)
+  (let ((trimmed (string-trim " " string)))
+    (map 'string (lambda (char)
+                   (case char (#\+ #\-) (#\/ #\_) (t char)))
+         (string-right-trim "=" trimmed))))
+
 (defun %as-token (body)
   (let ((as (%tenant-as)))
     (unless as
@@ -248,41 +326,74 @@
                     (if body
                         (sb-ext:octets-to-string body :external-format :utf-8)
                         "")))
-           (grant-type (cdr (assoc "grant_type" params :test #'equal))))
+           (grant-type (cdr (assoc "grant_type" params :test #'equal)))
+           (basic (%basic-credentials *request-authorization*)))
       (flet ((p (name) (cdr (assoc name params :test #'equal))))
-        (handler-case
-            (let ((grant
-                    (cond
-                      ((equal grant-type "authorization_code")
-                       (sesame.provider:exchange-code
-                        (as-issuer as) (as-store as)
-                        :code (p "code")
-                        :client-id (p "client_id")
-                        :client-secret (p "client_secret")
-                        :redirect-uri (p "redirect_uri")
-                        :code-verifier (p "code_verifier")
-                        :clients (as-clients as)))
-                      ((equal grant-type "refresh_token")
-                       (sesame.provider:refresh-tokens
-                        (as-issuer as) (as-store as)
-                        :refresh-token (p "refresh_token")
-                        :client-id (p "client_id")
-                        :client-secret (p "client_secret")
-                        :scope (p "scope")
-                        :clients (as-clients as)))
-                      (t
-                       (return-from %as-token
-                         (%as-error "unsupported_grant_type"
-                                    "only authorization_code and ~
-                                     refresh_token are supported"))))))
-              (%as-register-grant grant)
-              (%as-json (%as-grant-response grant)))
-          (sesame.provider:token-error (condition)
-            ;; only the error code goes to the client, not the description
-            (format t "~&[auth] token request refused: ~a~%" condition)
-            (%as-error (sesame.provider:token-error-code condition)
-                       "the request was refused"
-                       :status 400)))))))
+        (let (;; A client authenticating with Basic names itself in
+              ;; the header. Preferring the header over the body is
+              ;; what keeps a request that carries both from claiming
+              ;; to be two different clients.
+              (client-id (or (car basic) (p "client_id")))
+              (client-secret (or (cdr basic) (p "client_secret")))
+              (assertion (p "client_assertion"))
+              (assertion-type (p "client_assertion_type")))
+          (handler-case
+              (let ((grant
+                      (cond
+                        ((equal grant-type "authorization_code")
+                         (sesame.provider:exchange-code
+                          (as-issuer as) (as-store as)
+                          :code (p "code")
+                          :client-id client-id
+                          :client-secret client-secret
+                          :client-assertion assertion
+                          :client-assertion-type assertion-type
+                          :redirect-uri (p "redirect_uri")
+                          :code-verifier (p "code_verifier")
+                          :clients (as-clients as)))
+                        ((equal grant-type "refresh_token")
+                         (sesame.provider:refresh-tokens
+                          (as-issuer as) (as-store as)
+                          :refresh-token (p "refresh_token")
+                          :client-id client-id
+                          :client-secret client-secret
+                          :client-assertion assertion
+                          :client-assertion-type assertion-type
+                          :scope (p "scope")
+                          :clients (as-clients as)))
+                        ;; backend services: no user, the token resolves through the JWT
+                        ;; path
+                        ((equal grant-type "client_credentials")
+                         (return-from %as-token
+                           (%as-json
+                            (sesame.provider:grant-response
+                             (sesame.provider:client-credentials-grant
+                              (as-issuer as) (as-store as)
+                              :client-id client-id
+                              :client-secret client-secret
+                              :client-assertion assertion
+                              :client-assertion-type assertion-type
+                              :scope (p "scope")
+                              :clients (as-clients as))))))
+                        (t
+                         (return-from %as-token
+                           (%as-error "unsupported_grant_type"
+                                      "only authorization_code, ~
+                                       refresh_token and ~
+                                       client_credentials are supported"))))))
+                (%as-register-grant grant)
+                (%as-json (%as-grant-response grant)))
+            (sesame.provider:token-error (condition)
+              ;; only the error code goes to the client, not the description
+              (format t "~&[auth] token request refused: ~a~%" condition)
+              (%as-error (sesame.provider:token-error-code condition)
+                         "the request was refused"
+                         ;; a client that failed to authenticate gets 401 (RFC 6749)
+                         :status (if (equal "invalid_client"
+                                            (sesame.provider:token-error-code
+                                             condition))
+                                     401
+                                     400)))))))))
 
 (defun %as-token-payload (grant)
   (nth-value 1 (cl-sesame:decode-jwt
@@ -334,7 +445,12 @@
               (format nil "~a/.well-known/jwks.json" base)
               (gethash "audience" table) base
               ;; the public key is handed over directly, not fetched over HTTP
-              (gethash "publicKey" table) (as-public-pem as))
+              (gethash "publicKey" table) (as-public-pem as)
+              ;; the whole key set, active first, so older tokens still verify
+              (gethash "publicKeys" table)
+              (sesame.provider:issuer-key-set (as-issuer as))
+              (gethash "userinfoEndpoint" table)
+              (format nil "~a/userinfo" base))
         table))))
 
 (defun %as-discovery ()
@@ -350,8 +466,48 @@
                     :authorization-endpoint (format nil "~a/authorize" base)
                     :token-endpoint (format nil "~a/token" base)
                     :jwks-uri (format nil "~a/.well-known/jwks.json" base)
+                    :userinfo-endpoint (format nil "~a/userinfo" base)
+                    :grant-types '("authorization_code" "refresh_token"
+                                   "client_credentials")
+                    :auth-methods '("client_secret_basic" "client_secret_post"
+                                    "private_key_jwt" "none")
                     :scopes '("openid" "fhirUser" "launch/patient"
                               "offline_access")))))))
+
+(defun %as-body-token (body)
+  (when body
+    (cdr (assoc "access_token"
+                (%parse-query-string
+                 (ignore-errors
+                  (sb-ext:octets-to-string body :external-format :utf-8)))
+                :test #'equal))))
+
+(defun %as-userinfo (&optional body)
+  (let ((as (%tenant-as)))
+    (unless as
+      (fhir-error 404 "this tenant does not issue tokens"))
+    (let* ((auth (%effective-auth))
+           (token (or *request-token* (%as-body-token body)))
+           (claims (and token
+                        (%jwt-shaped-p token)
+                        (%validate-jwt token auth))))
+      (if (null claims)
+          (list :status 401 :reason "Unauthorized"
+                :headers '(("WWW-Authenticate"
+                            . "Bearer error=\"invalid_token\"")
+                           ("Cache-Control" . "no-store"))
+                :body "")
+          (%as-json
+           (sesame.provider:userinfo-response
+            (gethash "sub" claims)
+            ;; only what the grant carried and the client's scope allows;
+            ;; fhirUser goes to a client only with the fhirUser scope
+            :claims (let ((fhir-user (gethash "fhirUser" claims))
+                          (scope (sesame.provider:split-scope
+                                  (gethash "scope" claims))))
+                      (when (and fhir-user
+                                 (member "fhirUser" scope :test #'string=))
+                        (list (cons "fhirUser" fhir-user))))))))))
 
 (defun %as-jwks ()
   (let ((as (%tenant-as)))
@@ -359,6 +515,6 @@
       (fhir-error 404 "this tenant does not publish keys"))
     (list :status 200 :reason "OK"
           :headers '(("Content-Type" . "application/json"))
+          ;; every key a verifier may need, including retired ones
           :body (cl-sesame:json-string
-                 (cl-sesame:jwks (list (cons (as-kid as)
-                                             (as-public-pem as))))))))
+                 (sesame.provider:issuer-jwks (as-issuer as))))))

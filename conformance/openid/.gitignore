@@ -1,0 +1,4 @@
+.suite/
+results/
+run/
+__pycache__/

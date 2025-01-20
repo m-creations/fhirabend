@@ -61,6 +61,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "rbac")
                (:file "smart")
                (:file "embedded-as")
+               (:file "as-flows")
                (:file "sdc")
                (:file "tenancy")
                (:file "validate"))

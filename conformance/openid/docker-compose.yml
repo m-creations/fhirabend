@@ -1,0 +1,68 @@
+services:
+  mongodb:
+    image: ${MONGODB_IMAGE:-mongo:6.0.13}
+    volumes:
+      - mongo-data:/data/db
+    logging: &small-log
+      driver: json-file
+      options:
+        max-size: 500k
+        max-file: "3"
+
+  server:
+    image: registry.gitlab.com/openid/conformance-suite:${SUITE_TAG:-release-v5.2.3}
+    environment:
+      BASE_URL: https://localhost.emobix.co.uk:8443
+      BASE_MTLS_URL: https://localhost.emobix.co.uk:8444
+      MONGODB_HOST: mongodb
+      # dev: no authentication in front of the suite's own API. Never
+      # expose this outside this machine.
+      SPRING_PROFILES_ACTIVE: dev
+      # The suite registers Google and GitLab login providers and needs a
+      # non-empty client id for each: placeholders, never used.
+      OIDC_GOOGLE_CLIENTID: google-client
+      OIDC_GOOGLE_SECRET: google-secret
+      OIDC_GITLAB_CLIENTID: gitlab-client
+      OIDC_GITLAB_SECRET: gitlab-secret
+    extra_hosts:
+      # The suite fetches discovery, keys and the token endpoint itself;
+      # all of that has to resolve to the host.
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - mongodb
+    logging: *small-log
+
+  nginx:
+    image: registry.gitlab.com/openid/conformance-suite/nginx:${SUITE_TAG:-release-v5.2.3}
+    ports:
+      - "8443:8443"
+      - "8444:8444"
+    networks:
+      default:
+        aliases:
+          - localhost.emobix.co.uk
+    depends_on:
+      - server
+    logging: *small-log
+
+  # Not started by "up": it is the thing that runs a plan and exits.
+  runner:
+    build: ./runner
+    profiles: [tools]
+    environment:
+      CONFORMANCE_SERVER: https://localhost.emobix.co.uk:8443/
+      CONFORMANCE_DEV_MODE: "1"
+      # The suite's certificate is issued for that name by a public CA.
+    volumes:
+      - ${SUITE_SCRIPTS:-./.suite/scripts}:/scripts:ro
+      - ./config:/config:ro
+      # run/ holds the filled-in plan configuration, with the client
+      # secret and the account password in clear; results/ is uploaded.
+      - ./run:/run:ro
+      - ./results:/results
+    working_dir: /results
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  mongo-data:

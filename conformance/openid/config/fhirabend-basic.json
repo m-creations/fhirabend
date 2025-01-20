@@ -1,0 +1,64 @@
+{
+    "alias": "fhirabend",
+    "description": "FHIRAbend embedded authorisation server",
+    "server": {
+        "discoveryUrl": "@@ISSUER@@/.well-known/openid-configuration"
+    },
+    "client": {
+        "client_id": "@@CLIENT_ID@@",
+        "client_secret": "@@CLIENT_SECRET@@",
+        "scope": "openid fhirUser"
+    },
+    "client2": {
+        "client_id": "@@CLIENT2_ID@@",
+        "client_secret": "@@CLIENT2_SECRET@@",
+        "scope": "openid fhirUser"
+    },
+    "browser": [
+        {
+            "match": "@@ISSUER@@/authorize*",
+            "tasks": [
+                {
+                    "task": "Login",
+                    "match": "@@ISSUER@@/authorize*",
+                    "commands": [
+                        [
+                            "text",
+                            "id",
+                            "username",
+                            "@@USERNAME@@",
+                            "optional"
+                        ],
+                        [
+                            "text",
+                            "id",
+                            "password",
+                            "@@PASSWORD@@",
+                            "optional"
+                        ],
+                        [
+                            "click",
+                            "id",
+                            "sign-in",
+                            "optional"
+                        ]
+                    ],
+                    "optional": true
+                },
+                {
+                    "task": "Verify Complete",
+                    "match": "@@CALLBACK@@*",
+                    "commands": [
+                        [
+                            "wait",
+                            "id",
+                            "submission_complete",
+                            10
+                        ]
+                    ],
+                    "optional": true
+                }
+            ]
+        }
+    ]
+}
