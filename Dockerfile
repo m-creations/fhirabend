@@ -1,3 +1,5 @@
+# This image requires AVX2 to build and to run: jaysimd is written
+# against sb-simd-avx2 with no scalar fallback.
 ARG NEXUS_URL
 # SBCL image with qlot preinstalled; pin the full tag
 # (<sbcl-version>-<qlot-sha7>)
@@ -20,7 +22,9 @@ RUN --mount=type=secret,id=netrc,target=/root/.netrc qlot install
 COPY fhirabend.asd ./
 COPY src/ src/
 COPY db/migrations/ db/migrations/
-COPY config/ config/
+# config/ is not in the repository; the path must exist because
+# *tenants-dir* is baked into the dumped core
+RUN mkdir -p config/tenants
 RUN --mount=type=secret,id=netrc,target=/root/.netrc \
     qlot exec sbcl --dynamic-space-size 8192 --non-interactive \
       --eval '(ql:quickload "fhirabend")' \
@@ -42,7 +46,9 @@ RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
 WORKDIR /app
 COPY --from=lisp /app/fhirabend.bin /usr/local/bin/fhirabend
 COPY --from=lisp /app/db/migrations/ db/migrations/
-COPY --from=lisp /app/config/ config/
+# The image ships no tenant: mount one over this path, or install
+# one at run time through $install-tenant.
+RUN mkdir -p config/tenants
 RUN chown -R fhirabend:fhirabend /app
 USER fhirabend
 ENV FHIRABEND_ADDRESS=0.0.0.0

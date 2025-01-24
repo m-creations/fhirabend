@@ -38,6 +38,8 @@ fhirabend-image:
   stage: package
   extends: .build-container
   needs: [verify-tag]
+  # jaysimd needs AVX2 to compile and to load
+  tags: [avx2]
   variables:
     CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend"
     # the build reads the package repository credentials from this netrc
@@ -49,6 +51,8 @@ fhirabend-image:
   stage: conformance
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
+  # these jobs run the server, and jaysimd executes AVX2 when it loads
+  tags: [avx2]
   timeout: 45m
   variables:
     # The tenant the suite runs against, and what it serves.
