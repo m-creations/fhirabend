@@ -1,0 +1,12 @@
+source 'https://rubygems.org'
+
+gem 'smart_app_launch_test_kit', '1.0.2'
+
+group :development, :test do
+  # Not selenium. The kit's own command scripts drive a headless
+  # Chrome because the servers they authorise against have patient
+  # pickers and consent screens. Ours is one form, two fields and no
+  # JavaScript, so plain HTTP is enough and the browser is one less
+  # thing to install in a pipeline.
+  gem 'rake'
+end

@@ -4,7 +4,17 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
+MODE="${MODE:-compose}"
 SUITE_TAG="${SUITE_TAG:-release-v5.2.3}"
+
+# Where the suite answers, and what its callback URL therefore is.
+if [ "$MODE" = compose ]; then
+  SUITE_BASE="${SUITE_BASE:-https://localhost.emobix.co.uk:8443}"
+else
+  SUITE_BASE="${SUITE_BASE:-https://localhost:8443}"
+fi
+CONFORMANCE_SERVER="${CONFORMANCE_SERVER:-$SUITE_BASE/}"
+export CONFORMANCE_SERVER
 # the issuer URL the suite calls; must match FHIRABEND_PUBLIC_ORIGIN
 ISSUER="${ISSUER:-http://host.docker.internal:8080/fhir}"
 PLAN_NAME="${PLAN_NAME:-oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]}"
@@ -32,7 +42,7 @@ oidcc-ensure-request-with-valid-pkce-succeeds}"
 
 # where the suite receives the code: a fixed alias, so that the
 # client can be registered statically
-CALLBACK="${CALLBACK:-https://localhost.emobix.co.uk:8443/test/a/fhirabend/callback}"
+CALLBACK="${CALLBACK:-$SUITE_BASE/test/a/fhirabend/callback}"
 
 CLIENT_ID="${CLIENT_ID:-oidf-conformance}"
 CLIENT_SECRET="${CLIENT_SECRET:-oidf-conformance-secret}"
@@ -46,8 +56,10 @@ export SUITE_TAG
 
 say() { printf '\n=== %s\n' "$*"; }
 
-# 1. The suite's own runner scripts, fetched at the pinned tag.
-if [ ! -d .suite/scripts ]; then
+# 1. The suite's own runner scripts, fetched at the pinned tag
+#    unless SUITE_SCRIPTS points at a copy.
+SUITE_SCRIPTS="${SUITE_SCRIPTS:-$HERE/.suite/scripts}"
+if [ ! -d "$SUITE_SCRIPTS" ] && [ "$SUITE_SCRIPTS" = "$HERE/.suite/scripts" ]; then
   say "fetching the suite's runner scripts ($SUITE_TAG)"
   mkdir -p .suite
   curl -sSL -o .suite/scripts.tgz \
@@ -71,27 +83,47 @@ sed -e "s|@@ISSUER@@|${ISSUER}|g" \
 chmod 600 run/plan-config.json
 
 # 3. The suite.
-say "starting the suite"
-docker compose up -d mongodb server nginx
+if [ "$MODE" = compose ]; then
+  say "starting the suite"
+  docker compose up -d mongodb server nginx
+else
+  say "suite is external ($MODE) -- not starting anything"
+fi
 
 # -k: the suite's certificate is self-signed for CN=localhost
-say "waiting for the suite to answer"
+# --resolve: the suite's hostname is pinned to 127.0.0.1, without DNS
+ready_url="$SUITE_BASE/api/runner/available"
+resolve_args=()
+case "$SUITE_BASE" in
+  *localhost.emobix.co.uk*) resolve_args=(--resolve localhost.emobix.co.uk:8443:127.0.0.1) ;;
+esac
+say "waiting for the suite to answer at $SUITE_BASE"
 for _ in $(seq 1 90); do
-  if curl -skf -o /dev/null https://localhost.emobix.co.uk:8443/api/runner/available; then
+  if curl -skf "${resolve_args[@]}" -o /dev/null "$ready_url"; then
     break
   fi
   sleep 2
 done
-curl -skf -o /dev/null https://localhost.emobix.co.uk:8443/api/runner/available \
-  || { echo "the suite did not come up; docker compose logs server" >&2; exit 1; }
+curl -skf "${resolve_args[@]}" -o /dev/null "$ready_url" \
+  || { echo "the suite did not answer at $SUITE_BASE" >&2
+       [ "$MODE" = compose ] && echo "try: docker compose logs server" >&2
+       exit 1; }
 
-# 4. Check FHIRAbend is where the plan says it is.
+# 4. Check FHIRAbend is where the plan says it is, from wherever
+#    the runner will run.
 say "checking $ISSUER"
-docker compose run --rm --entrypoint sh runner -c \
-  "python -c \"import urllib.request,sys,json
-d=json.load(urllib.request.urlopen('${ISSUER}/.well-known/openid-configuration', timeout=10))
-print('issuer:', d['issuer'])
-sys.exit(0 if d['issuer'] == '${ISSUER}' else 'issuer mismatch: set FHIRABEND_PUBLIC_ORIGIN so it advertises ${ISSUER}')\""
+check_issuer='import urllib.request,sys,json
+url=sys.argv[1]
+d=json.load(urllib.request.urlopen(url+"/.well-known/openid-configuration",timeout=10))
+print("issuer:", d["issuer"])
+sys.exit(0 if d["issuer"]==url else
+         "issuer mismatch: set FHIRABEND_PUBLIC_ORIGIN so it advertises "+url)'
+if [ "$MODE" = compose ]; then
+  docker compose run --rm --entrypoint sh runner -c \
+    "python -c '$check_issuer' '$ISSUER'"
+else
+  python3 -c "$check_issuer" "$ISSUER"
+fi
 
 # 5. Run the plan.
 if [ "$MODULES" = "all" ]; then
@@ -102,14 +134,23 @@ else
   say "excluding modules that cannot complete unattended: $EXCLUDED_MODULES"
 fi
 say "running $PLAN_NAME"
-set +e
 # --no-parallel: every module uses the same alias and callback URL
-docker compose run --rm runner \
-  python /scripts/run-test-plan.py \
-  --no-parallel \
-  --expected-failures-file /config/expected-failures.json \
-  --expected-skips-file /config/expected-skips.json \
-  "$PLAN" /run/plan-config.json
+set +e
+if [ "$MODE" = compose ]; then
+  docker compose run --rm runner \
+    python /scripts/run-test-plan.py \
+    --no-parallel \
+    --expected-failures-file /config/expected-failures.json \
+    --expected-skips-file /config/expected-skips.json \
+    "$PLAN" /run/plan-config.json
+else
+  CONFORMANCE_DEV_MODE=1 \
+  python3 "$SUITE_SCRIPTS/run-test-plan.py" \
+    --no-parallel \
+    --expected-failures-file "$HERE/config/expected-failures.json" \
+    --expected-skips-file "$HERE/config/expected-skips.json" \
+    "$PLAN" "$HERE/run/plan-config.json"
+fi
 STATUS=$?
 set -e
 

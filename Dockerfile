@@ -6,12 +6,13 @@ ARG SBCL_IMAGE=${REGISTRY_MIRROR}cl/sbcl:2.6.7-ddd8743
 
 FROM ${SBCL_IMAGE} AS lisp
 ARG NEXUS_URL
-# libhclo from the package repository; the netrc secret doubles as
-# apt auth
+# libhclo and libsesame (C shims loaded through CFFI) from the
+# package repository; the netrc secret doubles as apt auth
 RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
     echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
        > /etc/apt/sources.list.d/build.list \
-    && apt-get update && apt-get install -y --no-install-recommends libhclo \
+    && apt-get update && apt-get install -y --no-install-recommends \
+         libhclo libsesame \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY qlfile qlfile.lock ./
@@ -32,11 +33,12 @@ RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
       curl ca-certificates \
     && echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
        > /etc/apt/sources.list.d/build.list \
-    && apt-get update && apt-get install -y --no-install-recommends libhclo \
+    && apt-get update && apt-get install -y --no-install-recommends \
+         libhclo libsesame \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10000 --home /app fhirabend
-# Same libhclo.so path and /app layout as the lisp stage: the core
-# records shared-object and directory paths at build time.
+# Same shared-library paths and /app layout as the lisp stage: the
+# core records these paths at build time.
 WORKDIR /app
 COPY --from=lisp /app/fhirabend.bin /usr/local/bin/fhirabend
 COPY --from=lisp /app/db/migrations/ db/migrations/

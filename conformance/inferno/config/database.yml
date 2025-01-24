@@ -1,0 +1,14 @@
+development:
+  adapter: sqlite
+  database: data/inferno.db
+  max_connections: 10
+
+production:
+  adapter: sqlite
+  database: data/inferno.db
+  max_connections: 10
+
+test:
+  adapter: sqlite
+  database: ':memory:'
+  max_connections: 10

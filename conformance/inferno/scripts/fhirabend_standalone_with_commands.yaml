@@ -1,0 +1,45 @@
+sessions:
+  - suite: smart_stu2
+    preset: fhirabend
+
+# Session identifiers, the PKCE challenge and the tokens change per
+# run; without this every comparison would differ.
+comparison_config:
+  # Pinned: run.sh resolves this file's placeholders into a copy, and
+  # the baseline must not be named after the copy.
+  expected_results_file: fhirabend_standalone_with_commands_expected.json
+  normalized_strings:
+    - replacement: <INFERNO_HOST>
+      patterns:
+        - http://localhost:4567
+    - replacement: <FHIR_BASE>
+      patterns:
+        - '@@FHIR_BASE@@'
+    - replacement: code_challenge=<CODE_CHALLENGE>
+      pattern: /code_challenge=[A-Za-z0-9+\/=_-]{43}/
+    - replacement: <UUID>
+      pattern: /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+    - replacement: <JWT>
+      pattern: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/
+
+steps:
+  - state_description: Session created
+    status: created
+    start_run:
+      runnable: smart_full_standalone_launch
+    action_description: Run the Standalone Launch group
+
+  - state_description: Waiting at the authorisation step
+    status: waiting
+    # The test that blocks: "OAuth server redirects client browser to
+    # app redirect URI", named explicitly.
+    last_completed: 1.2.02
+    command: bundle exec ruby scripts/authorize.rb '{wait_outputs.authorization_url}'
+    action_description: Log in and hand the code back
+
+  - state_description: Finished
+    status: done
+    # The group, by short id; without it the final state is reported as
+    # unmatched.
+    last_completed: 1
+    action: END_SCRIPT
