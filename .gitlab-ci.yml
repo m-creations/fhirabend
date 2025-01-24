@@ -7,10 +7,27 @@ include:
 workflow:
   rules:
     - if: $CI_COMMIT_TAG
-    # scheduled runs carry no tag and run only the conformance job
     - if: $CI_PIPELINE_SOURCE == "schedule"
 
-stages: [check, package, conformance]
+stages: [check, package, conformance, promote]
+
+# Three kinds of pipeline:
+#
+#   tag X.Y.Z-rcN   build all three images and run every gate against
+#                   them
+#   tag X.Y.Z       promote the candidate on this commit; nothing is
+#                   built or tested (see ci/promote-images.sh)
+#   schedule        build all three images from the tip of main and
+#                   run every gate
+
+.on-candidate: &on-candidate
+  if: $CI_COMMIT_TAG =~ /-rc[0-9]+$/
+
+.on-release: &on-release
+  if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /-rc[0-9]+$/
+
+.on-schedule: &on-schedule
+  if: $CI_PIPELINE_SOURCE == "schedule"
 
 variables:
   CONTAINER_TAG: "${CI_COMMIT_TAG}"
@@ -33,11 +50,24 @@ verify-tag:
     - git fetch origin main
     - git merge-base --is-ancestor "$CI_COMMIT_SHA" origin/main
       || { echo "tag $CI_COMMIT_TAG is not on main"; exit 1; }
+    # X.Y.Z or X.Y.Z-rcN, no leading v
+    - echo "$CI_COMMIT_TAG" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
+      || { echo "tag $CI_COMMIT_TAG is not X.Y.Z or X.Y.Z-rcN"; exit 1; }
+
+# image tag: a candidate carries its version, a nightly its commit
+.image-tag:
+  variables:
+    CONTAINER_TAG: "${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}"
 
 fhirabend-image:
   stage: package
-  extends: .build-container
-  needs: [verify-tag]
+  extends: [.build-container, .image-tag]
+  rules:
+    - *on-candidate
+    - *on-schedule
+  needs:
+    - job: verify-tag
+      optional: true
   # jaysimd needs AVX2 to compile and to load
   tags: [avx2]
   variables:
@@ -47,10 +77,40 @@ fhirabend-image:
   before_script:
     - echo $NET_RC | base64 -d > /tmp/netrc
 
+# The images the conformance jobs run in: the released server plus
+# one suite's tooling. They never load the Lisp, so need no AVX2.
+.conformance-image:
+  stage: package
+  needs: [fhirabend-image]
+  extends: [.build-container, .image-tag]
+  rules:
+    - *on-candidate
+    - *on-schedule
+  variables:
+    CONTAINER_BASE_IMAGE: "$DOCKER_PUSH_REGISTRY/fhirabend:${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}"
+    # the Dockerfile is a subpath; the context is the repository root
+    DOCKER_CONTEXT: .
+    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc"
+  before_script:
+    - echo $NET_RC | base64 -d > /tmp/netrc
+
+conformance-openid-image:
+  extends: .conformance-image
+  variables:
+    CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend-conformance-openid"
+    DOCKERFILE: conformance/images/openid/Dockerfile
+
+conformance-inferno-image:
+  extends: .conformance-image
+  variables:
+    CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend-conformance-inferno"
+    DOCKERFILE: conformance/images/inferno/Dockerfile
+
 .conformance:
   stage: conformance
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - *on-candidate
+    - *on-schedule
   # these jobs run the server, and jaysimd executes AVX2 when it loads
   tags: [avx2]
   timeout: 45m
@@ -95,7 +155,7 @@ fhirabend-image:
 
 .conformance-openid:
   extends: .conformance
-  image: $DOCKER_PUSH_REGISTRY/fhirabend-conformance-openid:${CONFORMANCE_IMAGE_TAG:-latest}
+  image: $DOCKER_PUSH_REGISTRY/fhirabend-conformance-openid:${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}
   variables:
     SUITE_TAG: release-v5.2.3
     MODE: external
@@ -139,7 +199,7 @@ fhirabend-image:
 
 .conformance-inferno:
   extends: .conformance
-  image: $DOCKER_PUSH_REGISTRY/fhirabend-conformance-inferno:${CONFORMANCE_IMAGE_TAG:-latest}
+  image: $DOCKER_PUSH_REGISTRY/fhirabend-conformance-inferno:${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}
   variables:
     # Inferno's own address, also the redirect URI it registers
     INFERNO_BASE_URL: http://localhost:4567
@@ -180,3 +240,23 @@ conformance-inferno-r4:
 
 # further combinations extend .conformance-inferno with TENANT and
 # FHIR_PACKAGES
+
+# ---------------------------------------------------------------
+# Promotion
+# ---------------------------------------------------------------
+#
+# Nothing is built: X.Y.Z retags the images of the highest X.Y.Z-rcN
+# on the same commit, and the job fails if there is none.
+promote-release:
+  stage: promote
+  rules:
+    - *on-release
+  needs: [verify-tag]
+  image: ${MIRROR}debian:stable-slim
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends
+        ca-certificates curl jq git
+  script:
+    - ci/promote-images.sh

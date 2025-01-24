@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
-ARG FHIRABEND_IMAGE
+# BASE_IMAGE is the released FHIRAbend image.
+ARG BASE_IMAGE
 ARG NEXUS_URL
 
-FROM ${FHIRABEND_IMAGE} AS server
+FROM ${BASE_IMAGE} AS server
 
 FROM ruby:3.3.6
 ARG NEXUS_URL
