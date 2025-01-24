@@ -20,19 +20,29 @@ stages: [check, package, conformance, promote]
 #   schedule        build all three images from the tip of main and
 #                   run every gate
 
+# IMAGE_TAG is set by the rule that matched: a candidate carries its
+# version, a nightly the commit it was built from
 .on-candidate: &on-candidate
   if: $CI_COMMIT_TAG =~ /-rc[0-9]+$/
+  variables:
+    IMAGE_TAG: "$CI_COMMIT_TAG"
 
 .on-release: &on-release
   if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /-rc[0-9]+$/
+  variables:
+    IMAGE_TAG: "$CI_COMMIT_TAG"
 
 .on-schedule: &on-schedule
   if: $CI_PIPELINE_SOURCE == "schedule"
+  variables:
+    IMAGE_TAG: "main-$CI_COMMIT_SHORT_SHA"
 
 variables:
   CONTAINER_TAG: "${CI_COMMIT_TAG}"
   # prefix that pulls a Docker Hub image through the registry proxy
   MIRROR: "$REGISTRY_MIRROR"
+  # a default: project, group and instance variables take precedence
+  NEXUS_URL: "$PACKAGE_REPOSITORY_URL"
   # the same proxy serves the OpenID conformance suite's images
   OIDF_REGISTRY: "${REGISTRY_MIRROR}openid"
 
@@ -57,7 +67,7 @@ verify-tag:
 # image tag: a candidate carries its version, a nightly its commit
 .image-tag:
   variables:
-    CONTAINER_TAG: "${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}"
+    CONTAINER_TAG: "$IMAGE_TAG"
 
 fhirabend-image:
   stage: package
@@ -87,7 +97,7 @@ fhirabend-image:
     - *on-candidate
     - *on-schedule
   variables:
-    CONTAINER_BASE_IMAGE: "$DOCKER_PUSH_REGISTRY/fhirabend:${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}"
+    CONTAINER_BASE_IMAGE: "$DOCKER_PUSH_REGISTRY/fhirabend:$IMAGE_TAG"
     # the Dockerfile is a subpath; the context is the repository root
     DOCKER_CONTEXT: .
     BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc"
@@ -119,6 +129,7 @@ conformance-inferno-image:
     TENANT: r4
     FHIR_PACKAGES: "hl7.fhir.r4.core@4.0.1"
     # FHIR package registry proxy; credentials come from the netrc below
+    # a plain variable: GitLab expansion has no default-value syntax
     FHIR_PACKAGE_REGISTRY: "$NEXUS_URL/repository/fhir-packages"
     FHIR_PACKAGE_LINK_DIR: "/app/config/tenants/$TENANT"
     # Everything is in one pod, so everything is on localhost.
@@ -155,7 +166,8 @@ conformance-inferno-image:
 
 .conformance-openid:
   extends: .conformance
-  image: $DOCKER_PUSH_REGISTRY/fhirabend-conformance-openid:${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}
+  # pulled through the registry proxy, which the pull secret covers
+  image: ${MIRROR}fhirabend-conformance-openid:$IMAGE_TAG
   variables:
     SUITE_TAG: release-v5.2.3
     MODE: external
@@ -177,7 +189,8 @@ conformance-inferno-image:
     OIDC_GITLAB_SECRET: gitlab-secret
   services:
     # pinned tags, pulled through the registry proxy
-    - name: ${MIRROR}postgres:17
+    # 17.10, not 17: this tag carries the binary_jsonb extension
+    - name: ${MIRROR}postgres:17.10
       alias: postgres
     - name: ${MIRROR}mongo:6.0.13
       alias: mongodb
@@ -199,7 +212,8 @@ conformance-inferno-image:
 
 .conformance-inferno:
   extends: .conformance
-  image: $DOCKER_PUSH_REGISTRY/fhirabend-conformance-inferno:${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}
+  # pulled through the registry proxy, which the pull secret covers
+  image: ${MIRROR}fhirabend-conformance-inferno:$IMAGE_TAG
   variables:
     # Inferno's own address, also the redirect URI it registers
     INFERNO_BASE_URL: http://localhost:4567
@@ -212,7 +226,8 @@ conformance-inferno-image:
     INFERNO_USERNAME: inferno-user
     SESSION_CACHE_DURATION: "-1"
   services:
-    - name: ${MIRROR}postgres:17
+    # 17.10, not 17: this tag carries the binary_jsonb extension
+    - name: ${MIRROR}postgres:17.10
       alias: postgres
     - name: ${MIRROR}infernocommunity/inferno-resource-validator
       alias: validator
