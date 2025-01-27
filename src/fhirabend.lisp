@@ -894,6 +894,8 @@
                 :body (getf value :body)))))))))
 
 (defun start (&key (port *http-port*) (address *http-address*)
+                   ;; the pool applies the writes, so this is the server's write
+                   ;; concurrency; FHIRABEND_WORKERS overrides it
                    (workers 4))
   (migrate)
   (%bootstrap-tenants-dir)
@@ -930,9 +932,17 @@
     (setf *validate-writes* t))
   (when (uiop:getenv "FHIRABEND_NO_PROFILE_VALIDATION")
     (setf *validate-profiles* nil))
+  ;; without invariants the compiled validators skip the FHIRPath
+  ;; constraint checks
+  (when (uiop:getenv "FHIRABEND_NO_INVARIANTS")
+    (setf *validator-invariants* nil))
   (sb-thread:join-thread
    (start :port (or (and (uiop:getenv "FHIRABEND_PORT")
                          (parse-integer (uiop:getenv "FHIRABEND_PORT")))
                     *http-port*)
           :address (or (uiop:getenv "FHIRABEND_ADDRESS")
-                       *http-address*))))
+                       *http-address*)
+          :workers (or (and (uiop:getenv "FHIRABEND_WORKERS")
+                            (max 1 (parse-integer
+                                    (uiop:getenv "FHIRABEND_WORKERS"))))
+                       4))))
