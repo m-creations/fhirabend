@@ -36,6 +36,9 @@
                     provider
                     (list :database database :user-name user
                           :password password :host host :port port))))
+      ;; migratum's ledger table has no schema name; pin search_path so it
+      ;; stays in public once a schema named like the role exists
+      (postmodern:query "SET search_path TO public")
       (migratum:driver-init driver)
       (unwind-protect
            (migratum:apply-pending driver)
@@ -936,6 +939,11 @@
   ;; constraint checks
   (when (uiop:getenv "FHIRABEND_NO_INVARIANTS")
     (setf *validator-invariants* nil))
+  ;; FHIRABEND_GATE_STATS: report the gate counters periodically
+  (when (uiop:getenv "FHIRABEND_GATE_STATS")
+    (sb-thread:make-thread
+     (lambda () (loop (sleep 30) (report-gate-stats *standard-output*)))
+     :name "fhirabend-gate-stats"))
   (sb-thread:join-thread
    (start :port (or (and (uiop:getenv "FHIRABEND_PORT")
                          (parse-integer (uiop:getenv "FHIRABEND_PORT")))

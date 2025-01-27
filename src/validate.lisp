@@ -331,7 +331,7 @@
       (lambda (rtype)
         (and *tenant* (%ready-validator rtype))))
 
-(defvar *schematicl-profiles* (make-hash-table :test #'equal))
+(defvar *schematicl-profiles* (make-hash-table :test #'eq :synchronized t))
 
 (defvar *schematicl-validators* (make-hash-table :test #'eq :synchronized t))
 
@@ -341,32 +341,48 @@
             (make-hash-table :test #'equal :synchronized t))))
 
 (defun %validator-key (rtype profile-urls)
-  (if profile-urls
-      (format nil "~a|~{~a~^|~}" rtype profile-urls)
-      rtype))
+  (cond ((null profile-urls) rtype)
+        ((null (rest profile-urls))
+         (concatenate 'string rtype "|" (first profile-urls)))
+        (t (format nil "~a|~{~a~^|~}" rtype profile-urls))))
 (defvar *schematicl-lock*
   (sb-thread:make-mutex :name "fhirabend-schematicl"))
 
+(defun %profile-table (tenant)
+  (or (gethash tenant *schematicl-profiles*)
+      (setf (gethash tenant *schematicl-profiles*)
+            (make-hash-table :test #'equal :synchronized t))))
+
 (defun %schematicl-profile (url)
-  (let ((key (list (tenant-directory *tenant*)
-                   (tenant-fhir-version *tenant*) url)))
-    (sb-thread:with-mutex (*schematicl-lock*)
-      (let ((cached (gethash key *schematicl-profiles*)))
-        (when cached
-          (return-from %schematicl-profile (unless (eq cached :none) cached)))))
+  (let* ((table (%profile-table *tenant*))
+         (cached (gethash url table)))
+    (when cached
+      (return-from %schematicl-profile (unless (eq cached :none) cached)))
     (let* ((file (gethash (first (%split-string url #\|))
                           (%canonical-index)))
            (profile (and file
                          (ignore-errors
                           (fhirprofile:load-profile (%read-json-file file)
                                                     (%tenant-model))))))
-      (sb-thread:with-mutex (*schematicl-lock*)
-        (setf (gethash key *schematicl-profiles*) (or profile :none)))
+      (setf (gethash url table) (or profile :none))
       profile)))
 
 (defvar *validator-compiles* (cons 0 0))
 
 (defvar *compile-validators* :background)
+
+(defun report-gate-stats (stream)
+  (format stream
+          "~&[gate] ~d compiled-accept, ~d compiled-reject, ~d ~
+           interpreted (~d validator-not-built, ~d not-a-node), ~
+           ~,1fs interpreting, ~d validator~:p built in ~,1fs~%"
+          (svref *gate-stats* 0) (svref *gate-stats* 1)
+          (svref *gate-stats* 2) (svref *gate-stats* 5)
+          (svref *gate-stats* 4)
+          (/ (svref *gate-stats* 3) internal-time-units-per-second)
+          (car *validator-compiles*)
+          (/ (cdr *validator-compiles*) internal-time-units-per-second))
+  (finish-output stream))
 
 (defvar *validator-invariants* t)
 
@@ -382,11 +398,24 @@
         (with-tenant (tenant)
           (ignore-errors (%conformance-validator rtype profile-urls)))))))
 
-(defun %queue-validator (tenant rtype profile-urls)
+(defun %queue-validator (tenant rtype profile-urls
+                         &optional (key (%validator-key rtype profile-urls))
+                                   queuedp)
+  (declare (ignorable rtype profile-urls))
+  ;; the hot case, a pair already queued with the worker alive, must
+  ;; not lock; the liveness check stays outside the mutex
+  (when (and queuedp *validator-worker*
+             (sb-thread:thread-alive-p *validator-worker*))
+    (return-from %queue-validator))
   (sb-thread:with-mutex (*schematicl-lock*)
-    (let ((key (list tenant rtype profile-urls)))
-      (unless (member key *validator-queue* :test #'equal)
-        (setf *validator-queue* (append *validator-queue* (list key)))))
+    (let ((table (%validator-table tenant)))
+      (unless (gethash key table)
+        (setf (gethash key table) :queued)
+        (setf *validator-queue*
+              (append *validator-queue*
+                      (list (list tenant rtype profile-urls))))))
+    ;; unconditionally: a worker that drained the queue and exited in
+    ;; between would otherwise strand the entry
     (unless (and *validator-worker*
                  (sb-thread:thread-alive-p *validator-worker*))
       (setf *validator-worker*
@@ -394,13 +423,15 @@
                                    :name "fhirabend-validator-compiler")))))
 
 (defun %ready-validator (rtype &optional profile-urls)
-  (let ((cached (gethash (%validator-key rtype profile-urls)
-                         (%validator-table *tenant*))))
-    (cond (cached (unless (eq cached :none) cached))
+  (let* ((key (%validator-key rtype profile-urls))
+         (cached (gethash key (%validator-table *tenant*))))
+    (cond ((and cached (not (eq cached :queued)))
+           (unless (eq cached :none) cached))
           ((eq *compile-validators* :eager)
            (%conformance-validator rtype profile-urls))
           ((eq *compile-validators* :background)
-           (%queue-validator *tenant* rtype profile-urls)
+           (%queue-validator *tenant* rtype profile-urls key
+                             (eq cached :queued))
            nil)
           (t nil))))
 
@@ -408,7 +439,8 @@
   (let ((key (%validator-key rtype profile-urls))
         (table (%validator-table *tenant*)))
     (let ((cached (gethash key table)))
-      (when cached
+      ;; :QUEUED is the pair's place in the compile queue, not a verdict
+      (when (and cached (not (eq cached :queued)))
         (return-from %conformance-validator
           (unless (eq cached :none) cached))))
     (let* ((profiles (loop for url in profile-urls
@@ -429,8 +461,11 @@
       validator)))
 
 (defun %declared-profiles (resource)
-  (loop for url in (%elements (%get resource "meta" "profile"))
-        when (stringp url) collect url))
+  (let ((urls (loop for url in (%elements (%get resource "meta" "profile"))
+                    when (stringp url) collect url)))
+    (if (rest urls)
+        (sort (delete-duplicates urls :test #'string=) #'string<)
+        urls)))
 
 (defun %conformant-p (resource rtype)
   (let ((node (and (jaysimd:json-node-p resource) resource)))
