@@ -939,11 +939,18 @@
   ;; constraint checks
   (when (uiop:getenv "FHIRABEND_NO_INVARIANTS")
     (setf *validator-invariants* nil))
-  ;; FHIRABEND_GATE_STATS: report the gate counters periodically
-  (when (uiop:getenv "FHIRABEND_GATE_STATS")
-    (sb-thread:make-thread
-     (lambda () (loop (sleep 30) (report-gate-stats *standard-output*)))
-     :name "fhirabend-gate-stats"))
+  ;; FHIRABEND_GATE_STATS: report the gate counters periodically; the
+  ;; value is the interval in seconds
+  (let ((gate-stats (uiop:getenv "FHIRABEND_GATE_STATS")))
+    (when gate-stats
+      (let ((interval (or (ignore-errors
+                           (let ((n (parse-integer gate-stats)))
+                             (and (plusp n) n)))
+                          30)))
+        (sb-thread:make-thread
+         (lambda ()
+           (loop (sleep interval) (report-gate-stats *standard-output*)))
+         :name "fhirabend-gate-stats"))))
   (sb-thread:join-thread
    (start :port (or (and (uiop:getenv "FHIRABEND_PORT")
                          (parse-integer (uiop:getenv "FHIRABEND_PORT")))

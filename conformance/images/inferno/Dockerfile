@@ -12,9 +12,11 @@ RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
     echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
        > /etc/apt/sources.list.d/build.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-         libhclo postgresql-client \
+         libhclo libsesame postgresql-client python3 \
     && rm -rf /var/lib/apt/lists/*
 
+# python3 for conformance/inferno/ci-seed.py: this image carries the
+# dumped binary, not SBCL
 COPY --from=server /usr/local/bin/fhirabend /usr/local/bin/fhirabend
 COPY --from=server /app /app
 

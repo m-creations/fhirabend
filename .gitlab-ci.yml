@@ -158,6 +158,17 @@ conformance-inferno-image:
       fi
     - mkdir -p "$FHIR_PACKAGE_LINK_DIR"
     - scripts/fetch-fhir-packages.sh $FHIR_PACKAGES
+    # lists the ports the services listen on: all containers of the job
+    # share one network namespace, and service logs cannot be fetched
+    - |
+      # shell, not python3: the Inferno image carries no Python
+      for t in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$t" ] || continue
+        awk 'NR>1 && $4=="0A" {split($2,a,":"); print a[2]}' "$t" \
+        | while read -r hex; do
+            printf '%s listening on port %d\n' "$t" "0x$hex"
+          done
+      done
   artifacts:
     when: always
     paths:
@@ -234,7 +245,23 @@ conformance-inferno-image:
   script:
     - conformance/start-fhirabend.sh
     - export INFERNO_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d /+=)"
-    - conformance/inferno/seed.sh
+    # seed a Patient and an Observation for the suite to read
+    - |
+      curl -sSf -X POST "http://localhost:$FHIRABEND_PORT/$TENANT/fhir" \
+        -H 'Content-Type: application/fhir+json' \
+        --data-binary @conformance/inferno/fixtures/patient-bundle.json \
+        -o /tmp/seed-bundle.json
+    - |
+      # ci-seed.py has no database driver, so the id is passed in
+      PATIENT_ID=$(psql -Atqc \
+        "SELECT id::text FROM ${TENANT}.patient LIMIT 1")
+      [ -n "$PATIENT_ID" ] || { echo "no Patient in $TENANT after seeding" >&2; exit 1; }
+      echo "seeded Patient/$PATIENT_ID"
+      # ci-seed.py, not seed.sh: the released image carries no SBCL
+      python3 conformance/inferno/ci-seed.py \
+        --tenant "$TENANT" --tenant-dir "$FHIR_PACKAGE_LINK_DIR" \
+        --patient-id "$PATIENT_ID" > /tmp/account.sql
+      psql -f /tmp/account.sql
     - kill "$(cat /tmp/fhirabend.pid)" && conformance/start-fhirabend.sh
     - /opt/inferno/run.sh
   after_script:
