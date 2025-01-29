@@ -244,6 +244,11 @@ conformance-inferno-image:
   variables:
     SUITE_TAG: release-v5.2.3
     MODE: external
+    # 8081: the suite's own server holds 8080 in the shared network
+    # namespace
+    FHIRABEND_PORT: "8081"
+    FHIRABEND_PUBLIC_ORIGIN: "http://localhost:8081"
+    ISSUER: "http://localhost:8081/fhir"
     SUITE_BASE: https://localhost:8443
     CALLBACK: https://localhost:8443/test/a/fhirabend/callback
     CLIENT_ID: oidf-conformance

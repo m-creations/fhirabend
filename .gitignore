@@ -9,3 +9,4 @@ config/tenants/*/
 dev/data/
 dev/run/
 data/snomed/
+/_qlot/
