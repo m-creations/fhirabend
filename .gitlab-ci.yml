@@ -8,8 +8,11 @@ workflow:
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_PIPELINE_SOURCE == "schedule"
+    # the nightly pipeline, started by hand from the UI or the API
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
 
-stages: [check, package, conformance, promote]
+stages: [check, package, conformance, perf, report, promote]
 
 # Three kinds of pipeline:
 #
@@ -17,8 +20,10 @@ stages: [check, package, conformance, promote]
 #                   them
 #   tag X.Y.Z       promote the candidate on this commit; nothing is
 #                   built or tested (see ci/promote-images.sh)
-#   schedule        build all three images from the tip of main and
-#                   run every gate
+#   schedule        build all three images from the tip of main, run
+#                   every gate, the unit tests and the validating
+#                   performance cell, and post a report; `web` starts
+#                   the same pipeline by hand
 
 # IMAGE_TAG is set by the rule that matched: a candidate carries its
 # version, a nightly the commit it was built from
@@ -32,13 +37,16 @@ stages: [check, package, conformance, promote]
   variables:
     IMAGE_TAG: "$CI_COMMIT_TAG"
 
-.on-schedule: &on-schedule
-  if: $CI_PIPELINE_SOURCE == "schedule"
+.on-nightly: &on-nightly
+  if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
+      || $CI_PIPELINE_SOURCE == "api"
   variables:
     IMAGE_TAG: "main-$CI_COMMIT_SHORT_SHA"
 
 variables:
-  CONTAINER_TAG: "${CI_COMMIT_TAG}"
+  # no CONTAINER_TAG here: a global one is forwarded downstream
+  # the topic the nightly and the performance cell both report to
+  NIGHTLY_TOPIC: "nightly main-$CI_COMMIT_SHORT_SHA"
   # prefix that pulls a Docker Hub image through the registry proxy
   MIRROR: "$REGISTRY_MIRROR"
   # a default: project, group and instance variables take precedence
@@ -48,6 +56,9 @@ variables:
 
 verify-tag:
   stage: check
+  # tags only: a nightly has no tag to verify
+  rules:
+    - if: $CI_COMMIT_TAG
   image: alpine:3.22
   variables:
     GIT_DEPTH: "0"
@@ -64,6 +75,55 @@ verify-tag:
     - echo "$CI_COMMIT_TAG" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
       || { echo "tag $CI_COMMIT_TAG is not X.Y.Z or X.Y.Z-rcN"; exit 1; }
 
+unit-tests:
+  stage: check
+  rules:
+    - *on-nightly
+  # jaysimd executes AVX2 as it loads
+  tags: [avx2]
+  image: ${REGISTRY_MIRROR}cl/sbcl:2.6.7-ddd8743
+  timeout: 45m
+  variables:
+    PGHOST: localhost
+    PGPORT: "5432"
+    PGDATABASE: fhirabend
+    PGUSER: fhirabend
+    PGPASSWORD: fhirabend
+    POSTGRES_DB: fhirabend
+    POSTGRES_USER: fhirabend
+    POSTGRES_PASSWORD: fhirabend
+    FHIR_PACKAGE_REGISTRY: "$NEXUS_URL/repository/fhir-packages"
+  services:
+    # 17.10 carries binary_jsonb, which the first migration creates
+    - name: ${MIRROR}postgres:17.10
+      alias: postgres
+  before_script:
+    - echo "$NET_RC" | base64 -d > "$HOME/.netrc"
+    - chmod 600 "$HOME/.netrc"
+    # apt reads the same netrc: auth.conf.d takes netrc syntax.
+    - cp "$HOME/.netrc" /etc/apt/auth.conf.d/build.conf
+    - echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main"
+        > /etc/apt/sources.list.d/build.list
+    # libhclo and libsesame are loaded through CFFI; the end-to-end tests
+    # use curl and python3
+    - apt-get update && apt-get install -y --no-install-recommends
+        libhclo libsesame curl ca-certificates python3
+    # without these packages the suite skips its tenancy, RBAC and
+    # validation tests and still exits 0
+    - scripts/fetch-fhir-packages.sh hl7.fhir.r4.core@4.0.1 hl7.fhir.r5.core@5.0.0
+  script:
+    - qlot install
+    - qlot exec sbcl --dynamic-space-size 8192 --non-interactive
+        --eval '(ql:quickload "fhirabend/test")'
+        --eval '(asdf:test-system "fhirabend")'
+  after_script:
+    - mkdir -p results
+    - echo "$CI_JOB_STATUS" > "results/$CI_JOB_NAME.status"
+  artifacts:
+    when: always
+    paths: [results/]
+    expire_in: 30 days
+
 # image tag: a candidate carries its version, a nightly its commit
 .image-tag:
   variables:
@@ -74,7 +134,7 @@ fhirabend-image:
   extends: [.build-container, .image-tag]
   rules:
     - *on-candidate
-    - *on-schedule
+    - *on-nightly
   needs:
     - job: verify-tag
       optional: true
@@ -95,7 +155,7 @@ fhirabend-image:
   extends: [.build-container, .image-tag]
   rules:
     - *on-candidate
-    - *on-schedule
+    - *on-nightly
   variables:
     CONTAINER_BASE_IMAGE: "$DOCKER_PUSH_REGISTRY/fhirabend:$IMAGE_TAG"
     # the Dockerfile is a subpath; the context is the repository root
@@ -120,7 +180,7 @@ conformance-inferno-image:
   stage: conformance
   rules:
     - *on-candidate
-    - *on-schedule
+    - *on-nightly
   # these jobs run the server, and jaysimd executes AVX2 when it loads
   tags: [avx2]
   timeout: 45m
@@ -177,6 +237,8 @@ conformance-inferno-image:
 
 .conformance-openid:
   extends: .conformance
+  # needs only its image, so a failed earlier stage does not skip it
+  needs: [conformance-openid-image]
   # pulled through the registry proxy, which the pull secret covers
   image: ${MIRROR}fhirabend-conformance-openid:$IMAGE_TAG
   variables:
@@ -220,9 +282,12 @@ conformance-inferno-image:
   after_script:
     - mkdir -p conformance/openid/results
     - tail -500 /tmp/fhirabend.log > conformance/openid/results/fhirabend.log || true
+    - echo "$CI_JOB_STATUS" > "conformance/openid/results/$CI_JOB_NAME.status"
 
 .conformance-inferno:
   extends: .conformance
+  # needs only its image, so a failed earlier stage does not skip it
+  needs: [conformance-inferno-image]
   # pulled through the registry proxy, which the pull secret covers
   image: ${MIRROR}fhirabend-conformance-inferno:$IMAGE_TAG
   variables:
@@ -267,6 +332,7 @@ conformance-inferno-image:
   after_script:
     - mkdir -p conformance/inferno/results
     - tail -500 /tmp/fhirabend.log > conformance/inferno/results/fhirabend.log || true
+    - echo "$CI_JOB_STATUS" > "conformance/inferno/results/$CI_JOB_NAME.status"
 
 conformance-openid-r4:
   extends: .conformance-openid
@@ -282,6 +348,57 @@ conformance-inferno-r4:
 
 # further combinations extend .conformance-inferno with TENANT and
 # FHIR_PACKAGES
+
+perf-nightly:
+  stage: perf
+  # these variables are set in the rule, where they are expanded in
+  # this pipeline; a trigger job's own variables expand downstream
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
+          || $CI_PIPELINE_SOURCE == "api"
+      variables:
+        IMAGE_TAG: "main-$CI_COMMIT_SHORT_SHA"
+        FHIRABEND_VERSION: "main-$CI_COMMIT_SHORT_SHA"
+        NIGHTLY: "true"
+  needs: [fhirabend-image]
+  trigger:
+    project: $COMPARE_PROJECT
+    branch: kd-perf-matrix
+    # wait for the downstream pipeline; its failure fails the nightly
+    strategy: depend
+
+nightly-report:
+  stage: report
+  rules:
+    - <<: *on-nightly
+      when: always
+  # python3 builds the webhook's JSON body
+  image: ${MIRROR}python:3.11-slim
+  dependencies:
+    - unit-tests
+    - conformance-openid-r4
+    - conformance-inferno-r4
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends curl
+  script:
+    - |
+      {
+        echo "FHIRAbend nightly $IMAGE_TAG"
+        echo "$CI_PIPELINE_URL"
+        echo
+        for job in unit-tests conformance-openid-r4 conformance-inferno-r4; do
+          # "no result": the job did not reach its after_script
+          status="no result"
+          for f in "results/$job.status" \
+                   "conformance/openid/results/$job.status" \
+                   "conformance/inferno/results/$job.status"; do
+            [ -f "$f" ] && { status="$(cat "$f")"; break; }
+          done
+          printf -- '- %s: %s\n' "$job" "$status"
+        done
+        echo
+        echo "The performance cell reports itself in this topic."
+      } | ci/zulip-notify.sh "$NIGHTLY_TOPIC"
 
 # ---------------------------------------------------------------
 # Promotion

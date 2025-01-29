@@ -5,8 +5,14 @@
 (defsuite* (fhirabend-tests))
 
 (defun run-tests ()
-  (let ((result (without-debugging (fhirabend-tests))))
+  (let* ((result (without-debugging (fhirabend-tests)))
+         (failures (coerce (hu.dwim.stefil::failure-descriptions-of result)
+                           'list)))
     (format t "~&~a~%" result)
-    (unless (zerop (length (hu.dwim.stefil::failure-descriptions-of result)))
+    ;; the summary counts failures without naming them
+    (dolist (failure failures)
+      (format t "~&~%--- failure ---~%")
+      (describe failure *standard-output*))
+    (when failures
       (error "fhirabend test suite failed: ~a" result))
     result))

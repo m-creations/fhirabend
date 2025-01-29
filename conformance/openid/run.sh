@@ -106,6 +106,11 @@ for _ in $(seq 1 90); do
 done
 curl -skf "${resolve_args[@]}" -o /dev/null "$ready_url" \
   || { echo "the suite did not answer at $SUITE_BASE" >&2
+       # show what it did answer: -f hides every non-2xx status
+       echo "status: $(curl -sk "${resolve_args[@]}" -o /dev/null \
+                        -w '%{http_code}' "$ready_url")" >&2
+       echo "body: $(curl -sk "${resolve_args[@]}" "$ready_url" \
+                     | head -c 300)" >&2
        [ "$MODE" = compose ] && echo "try: docker compose logs server" >&2
        exit 1; }
 
