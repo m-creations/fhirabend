@@ -191,10 +191,13 @@
                        VALUES ($1, binary_jsonb($2))" (%qtable table))
           id datum)
          (%rbac-check-scope rbac :create rtype table id)
+         (%workflow-dispatch rtype id 1 resource nil :create)
          (%note-writes (%qtable table) 1)
          "201 Created")
         (:update
-         (let* ((qb (make-%query-builder))
+         (let* ((previous (when (%workflow-previous-needed-p rtype)
+                            (%workflow-previous table id)))
+                (qb (make-%query-builder))
                 (id-ph (%qp qb id "uuid"))
                 (datum-ph (%qp qb datum "bytea"))
                 (scope (%rbac-scope-clause rbac :update rtype qb "r.j"))
@@ -220,6 +223,8 @@
                  (error "update target ~a/~a not found ~
                          (update-as-create is disabled)" table id)))
            (%rbac-check-scope rbac :update rtype table id)
+           (%workflow-dispatch rtype id (first (first rows)) resource
+                               previous :update)
            (%note-writes (%qtable table) 1)
            "200 OK"))))))
 
@@ -239,6 +244,7 @@
                 (rtype (%resource-type resource)))
            ;; entries without resourceType fail in %plan-entry
            (when rtype
+             (%guard-workflow-parsed rtype resource)
              (%maybe-validate-parsed rtype resource)))))
      entries)
     (jaysimd:map-json-array
@@ -261,11 +267,18 @@
                                                           id))))))))
     (dolist (p planned)
       (%rewrite-references (fourth p) idmap unresolved))
-    (postmodern:with-connection *db-spec*
-      (postmodern:with-transaction ()
-        (%check-external-references unresolved)
-        (loop for p in planned
-              collect (cons (%store-plan p) (fifth p)))))))
+    (prog1
+        (postmodern:with-connection *db-spec*
+          (postmodern:with-transaction ()
+            (%check-external-references unresolved)
+            (loop for p in planned
+                  collect (cons (%store-plan p) (fifth p)))))
+      ;; a bundle may carry definitions too
+      (when (some (lambda (p)
+                    (member (seventh p) +workflow-definition-types+
+                            :test #'equal))
+                  planned)
+        (%build-workflow-registry)))))
 
 (defun %ingest-resource (doc root rtype)
   (let ((table (%resource-table rtype))
@@ -291,7 +304,10 @@
                       VALUES ($1, binary_jsonb($2))" (%qtable table))
          id (jaysimd:serialize-jsonb doc))
         ;; a scoped create grant only covers rows inside its scope
-        (%rbac-check-scope plan :create rtype table id)))
+        (%rbac-check-scope plan :create rtype table id)
+        ;; trigger matching runs inside the write transaction, so an event
+        ;; exists exactly when the write committed
+        (%workflow-dispatch rtype id 1 root nil :create)))
     (%note-writes (%qtable table) 1)
     id))
 
@@ -422,7 +438,12 @@
                               (%rbac-stored-equal table id)))
       (postmodern:with-transaction ()
         (%check-external-references unresolved)
-        (let* ((qb (make-%query-builder))
+        (let* (;; %previous is read before the UPDATE
+               ;; overwrites it, and only for a type some trigger
+               ;; compares old against new
+               (previous (when (%workflow-previous-needed-p rtype)
+                           (%workflow-previous table id)))
+               (qb (make-%query-builder))
                (id-ph (%qp qb id "uuid"))
                (datum-ph (%qp qb (jaysimd:serialize-jsonb doc) "bytea"))
                ;; the scope gates the row as stored (pre-update state)
@@ -452,6 +473,8 @@
                                 rtype id))))
           ;; the new content must still satisfy the scope
           (%rbac-check-scope plan :update rtype table id)
+          (%workflow-dispatch rtype id (first (first rows)) root
+                              previous :update)
           (list :status 200 :reason "OK"
                 :headers (list* (%etag (first (first rows)))
                                 *fhir-content-type*)
@@ -761,23 +784,28 @@
      (fhir-error 404 "no such path"))
     ((and (equal method "POST") rtype (null id))
      (%guard-terminology-write rtype body)
+     (%guard-workflow-write rtype body)
      (%maybe-validate-write rtype body)
      (prog1 (%rest-create rtype body)
-       (%after-terminology-write rtype body nil)))
+       (%after-terminology-write rtype body nil)
+       (%after-workflow-write rtype)))
     ((and (equal method "GET") rtype id)
      (%rest-read rtype id))
     ((and (equal method "GET") rtype)
      (%rest-search rtype query))
     ((and (equal method "PUT") rtype id)
      (%guard-terminology-write rtype body)
+     (%guard-workflow-write rtype body)
      (%maybe-validate-write rtype body)
      (let ((old (%stored-canonical rtype id)))
        (prog1 (%rest-update rtype id body)
-         (%after-terminology-write rtype body old))))
+         (%after-terminology-write rtype body old)
+         (%after-workflow-write rtype))))
     ((and (equal method "DELETE") rtype id)
      (let ((old (%stored-canonical rtype id)))
        (prog1 (%rest-delete rtype id)
-         (%after-terminology-delete rtype old))))
+         (%after-terminology-delete rtype old)
+         (%after-workflow-write rtype))))
     (t
      (fhir-error 405 "method ~a not supported on this path" method))))
 
@@ -949,7 +977,9 @@
                           30)))
         (sb-thread:make-thread
          (lambda ()
-           (loop (sleep interval) (report-gate-stats *standard-output*)))
+           (loop (sleep interval)
+                 (report-gate-stats *standard-output*)
+                 (report-workflow-stats *standard-output*)))
          :name "fhirabend-gate-stats"))))
   (sb-thread:join-thread
    (start :port (or (and (uiop:getenv "FHIRABEND_PORT")

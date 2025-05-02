@@ -43,7 +43,9 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "as-endpoints")
                (:file "sdc")
                ;; invariant validation
-               (:file "validate"))
+               (:file "validate")
+               ;; workflow triggers, dispatch and reaction worker
+               (:file "workflow"))
   :in-order-to ((test-op (test-op "fhirabend/test"))))
 
 (defsystem "fhirabend/test"
@@ -66,6 +68,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "as-flows")
                (:file "sdc")
                (:file "tenancy")
-               (:file "validate"))
+               (:file "validate")
+               (:file "workflow"))
   :perform (test-op (op c)
              (uiop:symbol-call '#:fhirabend/test '#:run-tests)))
