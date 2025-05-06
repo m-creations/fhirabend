@@ -11,14 +11,16 @@
 (defvar *workflow-wake*
   (sb-thread:make-semaphore :name "fhirabend-workflow"))
 
-(defvar *workflow-stats* (vector 0 0 0 0))
+(defvar *workflow-stats* (vector 0 0 0 0 0 0 0))
 
 (defun report-workflow-stats (stream)
   (format stream
           "~&[workflow] ~d matched, ~d enqueued, ~d processed, ~
-           ~d failed~%"
+           ~d failed, ~d applied, ~d skipped, ~d depth-capped~%"
           (svref *workflow-stats* 0) (svref *workflow-stats* 1)
-          (svref *workflow-stats* 2) (svref *workflow-stats* 3))
+          (svref *workflow-stats* 2) (svref *workflow-stats* 3)
+          (svref *workflow-stats* 4) (svref *workflow-stats* 5)
+          (svref *workflow-stats* 6))
   (finish-output stream))
 
 (defun %workflow-event-ddl (schema)
@@ -37,10 +39,35 @@
                   attempts int NOT NULL DEFAULT 0, ~
                   processed timestamptz)"
            schema))
+  ;; the pre-update resource (stored only when an expression mentions
+  ;; %previous) and the cascade depth of the enqueuing write
+  (postmodern:query
+   (format nil "ALTER TABLE ~a.wf_event ~
+                ADD COLUMN IF NOT EXISTS prev_j jsonb" schema))
+  (postmodern:query
+   (format nil "ALTER TABLE ~a.wf_event ~
+                ADD COLUMN IF NOT EXISTS depth int NOT NULL DEFAULT 0"
+           schema))
   (postmodern:query
    (format nil "CREATE INDEX IF NOT EXISTS wf_event_pending ~
                 ON ~a.wf_event (id) WHERE status = 'pending'"
            schema)))
+
+(defstruct (wf-activity (:constructor %make-wf-activity))
+  ;; ActivityDefinition.kind: the resource type the action creates
+  (kind "" :type string)
+  (canonical "" :type string)
+  ;; #((path-segments . value-ast) ...) - paths split at build time
+  (values #() :type simple-vector))
+
+(defstruct (wf-input (:constructor %make-wf-input))
+  ;; action.input.id, the name its result binds to as %<id>
+  (id "" :type string)
+  (rtype "" :type string)
+  ;; "param=value" clauses from codeFilter, ready to join
+  (fixed '())
+  ;; (param . ast): the value comes from the event's environment
+  (dynamic '()))
 
 (defstruct (wf-trigger (:constructor %make-wf-trigger))
   ;; TriggerDefinition type verbatim; also the log's trigger_kind
@@ -49,7 +76,15 @@
   condition
   ;; the firing PlanDefinition as url or url|version
   (plan-url "" :type string)
-  action-id)
+  action-id
+  ;; the fired action, resolved at build time
+  applicability
+  (inputs '())
+  ;; WF-ACTIVITY, or NIL when action.definitionCanonical names nothing
+  ;; stored yet; the action then stays log-only
+  activity
+  ;; true when one of the action's own expressions mentions %previous
+  (previous-action-p nil))
 
 (defstruct (wf-type (:constructor %make-wf-type))
   (triggers #() :type simple-vector)
@@ -69,6 +104,51 @@
          t)
         path)))
 
+(defun %wf-split-path (path)
+  (loop for segment in (%split-string path #\.)
+        collect (let ((bracket (position #\[ segment)))
+                  (if bracket
+                      (cons (subseq segment 0 bracket)
+                            (parse-integer segment :start (1+ bracket)
+                                           :end (position #\] segment)))
+                      (cons segment nil)))))
+
+(defun %wf-array (object name length)
+  (let ((array (gethash name object)))
+    (unless (and (vectorp array) (not (stringp array)))
+      (setf array #()))
+    (when (< (length array) length)
+      (let ((grown (make-array length)))
+        (replace grown array)
+        (loop for i from (length array) below length
+              do (setf (aref grown i) (make-hash-table :test #'equal)))
+        (setf array grown)))
+    (setf (gethash name object) array)))
+
+(defun %wf-descend (object name index)
+  (if index
+      (let* ((array (%wf-array object name (1+ index)))
+             (child (aref array index)))
+        (if (hash-table-p child)
+            child
+            (setf (aref array index) (make-hash-table :test #'equal))))
+      (let ((child (gethash name object)))
+        (if (hash-table-p child)
+            child
+            (setf (gethash name object)
+                  (make-hash-table :test #'equal))))))
+
+(defun %wf-set-path (resource segments value)
+  (loop with object = resource
+        for (segment . rest) on segments
+        do (let ((name (car segment))
+                 (index (cdr segment)))
+             (cond (rest (setf object (%wf-descend object name index)))
+                   (index (setf (aref (%wf-array object name (1+ index))
+                                      index)
+                                value))
+                   (t (setf (gethash name object) value))))))
+
 (defun %wf-parse-expression (expression where)
   (let ((text (%get expression "expression"))
         (language (%get expression "language")))
@@ -79,8 +159,59 @@
           (fhir-error 422 "workflow definition rejected: ~a is not ~
                            parsable FHIRPath (~a)" where e))))))
 
+(defparameter +wf-expression-filter+
+  "http://fhirabend.org/StructureDefinition/expression-filter")
+
+(defun %wf-sub-extension (extension url key)
+  (loop for sub in (%elements (%get extension "extension"))
+        when (equal (%get sub "url") url) return (%get sub key)))
+
+(defun %wf-expression-filters (requirement)
+  (remove-if-not (lambda (extension)
+                   (equal (%get extension "url") +wf-expression-filter+))
+                 (%elements (%get requirement "extension"))))
+
+(defun %wf-filter-param (filter)
+  (or (%get filter "searchParam") (%get filter "path")))
+
+(defun %wf-check-search-param (rtype code where)
+  (unless (and (stringp code) (%search-param rtype code))
+    (fhir-error 422 "workflow definition rejected: action.input ~a ~
+                     filters on ~s, which is not a search parameter ~
+                     of ~a" where code rtype)))
+
+(defun %wf-check-input (input)
+  (let ((id (%get input "id"))
+        (requirement (%get input "requirement")))
+    (unless (and (stringp id) (plusp (length id)))
+      (fhir-error 422 "workflow definition rejected: an action.input ~
+                       needs an id to bind its result to"))
+    (let ((rtype (%get requirement "type")))
+      (unless (and (stringp rtype) (gethash rtype *resource-types*))
+        (fhir-error 422 "workflow definition rejected: action.input ~
+                         ~a names no resource type this server stores"
+                    id))
+      (dolist (filter (%elements (%get requirement "codeFilter")))
+        (%wf-check-search-param rtype (%wf-filter-param filter) id)
+        ;; refused: a filter the engine cannot compile would widen the query
+        (unless (%elements (%get filter "code"))
+          (fhir-error 422 "workflow definition rejected: action.input ~
+                           ~a has a codeFilter naming no code" id)))
+      (dolist (extension (%wf-expression-filters requirement))
+        (%wf-check-search-param
+         rtype (%wf-sub-extension extension "searchParam" "valueString")
+         id)
+        (%wf-parse-expression
+         (%wf-sub-extension extension "expression" "valueExpression")
+         "an input expression filter")))))
+
 (defun %wf-check-plan (root)
   (dolist (action (%wf-actions root))
+    (when (%get action "definitionUri")
+      (fhir-error 422 "workflow definition rejected: ~
+                       action.definitionUri names an out-of-process ~
+                       handler, and Tier 1 handlers are not yet ~
+                       available"))
     (dolist (trigger (%elements (%get action "trigger")))
       (let ((type (%get trigger "type")))
         (unless (member type +workflow-trigger-types+ :test #'equal)
@@ -90,6 +221,8 @@
                       type +workflow-trigger-types+)))
       (%wf-parse-expression (%get trigger "condition")
                             "a trigger condition"))
+    (dolist (input (%elements (%get action "input")))
+      (%wf-check-input input))
     (dolist (condition (%elements (%get action "condition")))
       (%wf-parse-expression (%get condition "expression")
                             "an applicability condition"))))
@@ -97,10 +230,16 @@
 (defun %wf-check-activity (root)
   (let ((values (%elements (%get root "dynamicValue"))))
     (when values
-      (unless (%get root "kind")
-        (fhir-error 422 "workflow definition rejected: an ~
-                         ActivityDefinition carrying dynamicValue ~
-                         must name a kind"))
+      (let ((kind (%get root "kind")))
+        (unless kind
+          (fhir-error 422 "workflow definition rejected: an ~
+                           ActivityDefinition carrying dynamicValue ~
+                           must name a kind"))
+        ;; the kind is the type to create: the store needs a table for it
+        (unless (gethash kind *resource-types*)
+          (fhir-error 422 "workflow definition rejected: ~
+                           ActivityDefinition kind ~s is not a ~
+                           resource type this server stores" kind)))
       (dolist (value values)
         (let ((path (%get value "path")))
           (unless (%wf-path-ok-p path)
@@ -125,11 +264,113 @@
     (when (stringp url)
       (if (stringp version) (format nil "~a|~a" url version) url))))
 
-(defun %wf-plan-triggers (root by-type)
+(defun %wf-activity-index ()
+  (let ((table (gethash "ActivityDefinition" *resource-types*))
+        (index (make-hash-table :test #'equal)))
+    (when table
+      (dolist (row (%dynamic-query
+                    (format nil "SELECT j::text FROM ~a" (%qtable table))
+                    '()))
+        (handler-case
+            (let* ((root (jaysimd:parse (first row)))
+                   (url (%get root "url"))
+                   (version (%get root "version")))
+              (when (stringp url)
+                (setf (gethash url index) root)
+                (when (stringp version)
+                  (setf (gethash (format nil "~a|~a" url version) index)
+                        root))))
+          (error () nil))))
+    index))
+
+(defun %wf-compile-activity (canonical root)
+  (let ((kind (%get root "kind")))
+    (when (stringp kind)
+      (%make-wf-activity
+       :kind kind :canonical canonical
+       :values
+       (coerce
+        (loop for value in (%elements (%get root "dynamicValue"))
+              for path = (%get value "path")
+              for ast = (%wf-parse-expression (%get value "expression")
+                                              "a dynamicValue expression")
+              when (and ast (%wf-path-ok-p path))
+                collect (cons (%wf-split-path path) ast))
+        'simple-vector)))))
+
+(defun %wf-code-filter-clause (filter)
+  (let ((param (%wf-filter-param filter))
+        (codings (%elements (%get filter "code"))))
+    (when (and (stringp param) codings)
+      (format nil "~a=~{~a~^,~}"
+              param
+              (mapcar (lambda (coding)
+                        (format nil "~@[~a~]|~a" (%get coding "system")
+                                (%get coding "code")))
+                      codings)))))
+
+(defun %wf-compile-input (input)
+  (let* ((requirement (%get input "requirement"))
+         (id (%get input "id"))
+         (rtype (%get requirement "type"))
+         (fixed '())
+         (dynamic '()))
+    (when (and (stringp id) (stringp rtype))
+      (dolist (filter (%elements (%get requirement "codeFilter")))
+        (let ((clause (%wf-code-filter-clause filter)))
+          (when clause (push clause fixed))))
+      (dolist (extension (%wf-expression-filters requirement))
+        (let ((param (%wf-sub-extension extension "searchParam"
+                                        "valueString"))
+              (ast (%wf-parse-expression
+                    (%wf-sub-extension extension "expression"
+                                       "valueExpression")
+                    "an input expression filter")))
+          (when (and (stringp param) ast)
+            (push (cons param ast) dynamic))))
+      (%make-wf-input :id id :rtype rtype
+                      :fixed (nreverse fixed)
+                      :dynamic (nreverse dynamic)))))
+
+(defun %wf-mentions-previous-p (action activity-root)
+  (flet ((mentions (expression)
+           (let ((text (%get expression "expression")))
+             (and (stringp text) (search "%previous" text) t))))
+    (or (some (lambda (condition)
+                (mentions (%get condition "expression")))
+              (%elements (%get action "condition")))
+        (some (lambda (input)
+                (some (lambda (extension)
+                        (mentions (%wf-sub-extension
+                                   extension "expression"
+                                   "valueExpression")))
+                      (%wf-expression-filters (%get input "requirement"))))
+              (%elements (%get action "input")))
+        (some (lambda (value) (mentions (%get value "expression")))
+              (%elements (%get activity-root "dynamicValue"))))))
+
+(defun %wf-plan-triggers (root by-type activities)
   (let ((canonical (%wf-plan-canonical root)))
     (when canonical
       (dolist (action (%wf-actions root))
-        (let ((action-id (%get action "id")))
+        (let* ((action-id (%get action "id"))
+               (definition (%get action "definitionCanonical"))
+               (activity-root (and (stringp definition)
+                                   (gethash definition activities)))
+               (activity (when activity-root
+                           (%wf-compile-activity definition
+                                                 activity-root)))
+               (applicability
+                 (loop for condition in (%elements (%get action "condition"))
+                       when (equal (%get condition "kind") "applicability")
+                         return (%wf-parse-expression
+                                 (%get condition "expression")
+                                 "an applicability condition")))
+               (inputs (loop for input in (%elements (%get action "input"))
+                             for compiled = (%wf-compile-input input)
+                             when compiled collect compiled))
+               (previous-action-p (%wf-mentions-previous-p action
+                                                           activity-root)))
           (dolist (trigger (%elements (%get action "trigger")))
             (let ((kind (%get trigger "type")))
               (when (member kind '("data-added" "data-modified"
@@ -144,22 +385,31 @@
                         (push (%make-wf-trigger
                                :kind kind :condition ast
                                :plan-url canonical
-                               :action-id action-id)
+                               :action-id action-id
+                               :applicability applicability
+                               :inputs inputs
+                               :activity activity
+                               :previous-action-p previous-action-p)
                               (gethash rtype by-type))))))))))))))
 
 (defun %build-workflow-registry (&optional (tenant (%effective-tenant)))
   (when tenant
     (with-tenant (tenant)
       (let ((table (gethash "PlanDefinition" *resource-types*))
-            (by-type (make-hash-table :test #'equal)))
+            (by-type (make-hash-table :test #'equal))
+            (activities nil)
+            (rows '()))
         (when table
-          (dolist (row (postmodern:with-connection *db-spec*
-                         (%dynamic-query
-                          (format nil "SELECT j::text FROM ~a"
-                                  (%qtable table))
-                          '())))
+          (postmodern:with-connection *db-spec*
+            (setf activities (%wf-activity-index)
+                  rows (%dynamic-query
+                        (format nil "SELECT j::text FROM ~a"
+                                (%qtable table))
+                        '())))
+          (dolist (row rows)
             (handler-case
-                (%wf-plan-triggers (jaysimd:parse (first row)) by-type)
+                (%wf-plan-triggers (jaysimd:parse (first row)) by-type
+                                   activities)
               (error (e)
                 (format *error-output*
                         "~&[workflow] ~a: skipping a stored ~
@@ -217,15 +467,14 @@
         (or (equal kind "data-added") (equal kind "data-changed"))
         (or (equal kind "data-modified") (equal kind "data-changed")))))
 
-(defun %wf-condition-true-p (trigger current vars)
-  (let ((ast (wf-trigger-condition trigger)))
-    (or (null ast)
-        (handler-case
-            (eq t (fhirpath:boolean-value
-                   (fhirpath:evaluate
-                    ast (fhirpath:make-environment :resource current
-                                                   :vars vars))))
-          (error () nil)))))
+(defun %wf-true-p (ast current vars)
+  (or (null ast)
+      (handler-case
+          (eq t (fhirpath:boolean-value
+                 (fhirpath:evaluate
+                  ast (fhirpath:make-environment :resource current
+                                                 :vars vars))))
+        (error () nil))))
 
 (defun %wf-vars (current previous)
   (let ((vars (make-hash-table :test #'equal)))
@@ -237,18 +486,34 @@
   (format nil "~a|~a|~a|~a|~d" (wf-trigger-plan-url trigger)
           (or (wf-trigger-action-id trigger) "") rtype id version))
 
-(defun %wf-enqueue (trigger rtype id version)
+(defvar *workflow-depth* 0)
+
+(defparameter +workflow-max-depth+ 16)
+
+(defun %wf-enqueue (trigger rtype id version previous)
+  (when (> *workflow-depth* +workflow-max-depth+)
+    (incf (svref *workflow-stats* 6))
+    (format *error-output*
+            "~&[workflow] ~a: cascade depth ~d past the cap on ~a/~a ~
+             (~a) - not enqueued~%"
+            (tenant-name *tenant*) *workflow-depth* rtype id
+            (wf-trigger-plan-url trigger))
+    (return-from %wf-enqueue))
   (postmodern:query
    (format nil "INSERT INTO ~a.wf_event ~
                   (rtype, rid, rversion, plan_url, action_id, ~
-                   trigger_kind, idempotency_key) ~
-                VALUES ($1, $2, $3, $4, $5, $6, $7) ~
+                   trigger_kind, idempotency_key, depth, prev_j) ~
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb) ~
                 ON CONFLICT (idempotency_key) DO NOTHING"
            *schema*)
    rtype id version (wf-trigger-plan-url trigger)
    (or (wf-trigger-action-id trigger) :null)
    (wf-trigger-kind trigger)
-   (%wf-idempotency-key trigger rtype id version))
+   (%wf-idempotency-key trigger rtype id version)
+   *workflow-depth*
+   (if (and previous (wf-trigger-previous-action-p trigger))
+       previous
+       :null))
   (incf (svref *workflow-stats* 1))
   (sb-thread:signal-semaphore *workflow-wake*))
 
@@ -263,7 +528,7 @@
                      (format nil "SELECT j::text FROM ~a WHERE id = $1"
                              (%qtable table))
                      (list id)))))
-    (when row (jaysimd:parse (first row)))))
+    (when row (first row))))
 
 (defun %workflow-dispatch (rtype id version resource previous op)
   (let ((registry (and *tenant* (tenant-workflow *tenant*))))
@@ -275,10 +540,14 @@
                   when (%wf-fires-p trigger op)
                     do (unless vars
                          (setf current (%wf-materialise resource)
-                               vars (%wf-vars current previous)))
-                       (when (%wf-condition-true-p trigger current vars)
+                               vars (%wf-vars current
+                                              (when previous
+                                                (jaysimd:parse previous)))))
+                       (when (%wf-true-p (wf-trigger-condition trigger)
+                                         current vars)
                          (incf (svref *workflow-stats* 0))
-                         (%wf-enqueue trigger rtype id version)))))))))
+                         (%wf-enqueue trigger rtype id version
+                                      previous)))))))))
 
 (defvar *workflow-worker* nil)
 (defvar *workflow-worker-lock*
@@ -323,21 +592,37 @@
 
 (defun %workflow-claim-sql ()
   (format nil "SELECT id, rtype, rid::text, rversion, plan_url, ~
-                      action_id, trigger_kind ~
+                      action_id, trigger_kind, prev_j::text, depth ~
                FROM ~a WHERE status = 'pending' ORDER BY id ~
                LIMIT $1 FOR UPDATE SKIP LOCKED"
           (%wf-table)))
+
+(defun %wf-count-outcome (outcome)
+  (incf (svref *workflow-stats* 2))
+  (case outcome
+    (:applied (incf (svref *workflow-stats* 4)))
+    (:skipped (incf (svref *workflow-stats* 5)))))
 
 (defun %workflow-process-batch ()
   (handler-case
       (postmodern:with-transaction ()
         (let ((rows (%dynamic-query (%workflow-claim-sql)
-                                    (list *workflow-claim*))))
-          (when rows
-            (%wf-write-audits rows)
-            (%wf-mark-done rows)
-            (dolist (row rows) (%workflow-log row))
-            (incf (svref *workflow-stats* 2) (length rows)))
+                                    (list *workflow-claim*)))
+              (done '()) (skipped '()) (audits '()))
+          (dolist (row rows)
+            (handler-case
+                (multiple-value-bind (outcome written drift)
+                    (%wf-react row)
+                  (%workflow-log row outcome written)
+                  (%wf-count-outcome outcome)
+                  (if (eq outcome :skipped)
+                      (push (first row) skipped)
+                      (progn (push (first row) done)
+                             (push (list row written drift) audits))))
+              (error (e) (%workflow-fail (first row) e))))
+          (when audits (%wf-write-audits (nreverse audits)))
+          (%wf-mark done "done")
+          (%wf-mark skipped "skipped")
           (length rows)))
     (error (e)
       (format *error-output*
@@ -347,14 +632,16 @@
             while (%workflow-process-one)
             count 1))))
 
-(defun %wf-mark-done (rows)
-  (%dynamic-query
-   (format nil "UPDATE ~a SET status = 'done', ~
-                              attempts = attempts + 1, ~
-                              processed = now() ~
-                WHERE id IN (~{$~d~^, ~})"
-           (%wf-table) (loop for i from 1 to (length rows) collect i))
-   (mapcar #'first rows)))
+(defun %wf-mark (ids status)
+  (when ids
+    (%dynamic-query
+     (format nil "UPDATE ~a SET status = '~a', ~
+                                attempts = attempts + 1, ~
+                                processed = now() ~
+                  WHERE id IN (~{$~d~^, ~})"
+             (%wf-table) status
+             (loop for i from 1 to (length ids) collect i))
+     ids)))
 
 (defun %workflow-process-one ()
   (let ((claimed nil))
@@ -365,15 +652,13 @@
             (unless row
               (return-from %workflow-process-one nil))
             (setf claimed (first row))
-            (%wf-write-audits (list row))
-            (%workflow-log row)
-            (postmodern:query
-             (format nil "UPDATE ~a SET status = 'done', ~
-                                        attempts = attempts + 1, ~
-                                        processed = now() ~
-                          WHERE id = $1" (%wf-table))
-             claimed)
-            (incf (svref *workflow-stats* 2))
+            (multiple-value-bind (outcome written drift) (%wf-react row)
+              (%workflow-log row outcome written)
+              (%wf-count-outcome outcome)
+              (cond ((eq outcome :skipped)
+                     (%wf-mark (list claimed) "skipped"))
+                    (t (%wf-write-audits (list (list row written drift)))
+                       (%wf-mark (list claimed) "done"))))
             t))
       (error (e)
         (unless claimed (error e))
@@ -395,16 +680,130 @@
   (format *error-output* "~&[workflow] ~a: event ~d failed (~a)~%"
           (tenant-name *tenant*) id condition))
 
-(defun %workflow-log (row)
+(defun %workflow-log (row outcome written)
   (destructuring-bind (id rtype rid rversion plan-url action-id
-                       trigger-kind)
+                       trigger-kind prev-j depth)
       row
+    (declare (ignore prev-j))
     (format *error-output*
             "~&[workflow] ~a: event ~d - ~a fired~@[ action ~a~] on ~
-             ~a/~a v~d (~a)~%"
+             ~a/~a v~d (~a, depth ~d) - ~(~a~)~@[ ~a~]~%"
             (tenant-name *tenant*) id plan-url
             (unless (eq action-id :null) action-id)
-            rtype rid rversion trigger-kind)))
+            rtype rid rversion trigger-kind depth outcome written)))
+
+(defparameter *workflow-input-count* 100)
+
+(defun %wf-find-trigger (rtype plan-url action-id trigger-kind)
+  (let* ((registry (and *tenant* (tenant-workflow *tenant*)))
+         (entry (and registry (gethash rtype registry))))
+    (when entry
+      (find-if (lambda (trigger)
+                 (and (equal (wf-trigger-plan-url trigger) plan-url)
+                      (equal (wf-trigger-kind trigger) trigger-kind)
+                      (equal (or (wf-trigger-action-id trigger) :null)
+                             action-id)))
+               (wf-type-triggers entry)))))
+
+(defun %wf-current (rtype rid)
+  (let ((table (gethash rtype *resource-types*)))
+    (when table
+      (let ((row (first (%dynamic-query
+                         (format nil "SELECT j::text, version FROM ~a ~
+                                      WHERE id = $1" (%qtable table))
+                         (list rid)))))
+        (when row (values (jaysimd:parse (first row)) (second row)))))))
+
+(defun %wf-input-query (input vars)
+  (let ((clauses (copy-list (wf-input-fixed input))))
+    (dolist (pair (wf-input-dynamic input))
+      (let ((result (handler-case
+                        (fhirpath:evaluate
+                         (cdr pair)
+                         (fhirpath:make-environment :vars vars))
+                      (error () '()))))
+        (when result
+          (push (format nil "~a=~a" (car pair)
+                        (%fp-value->json (first result)))
+                clauses))))
+    (push (format nil "_count=~d" *workflow-input-count*) clauses)
+    (format nil "~{~a~^&~}" clauses)))
+
+(defun %wf-run-input (input vars)
+  (let ((query (%wf-input-query input vars)))
+    (handler-case
+        (let* ((response (%rest-search (wf-input-rtype input) query))
+               (bundle (jaysimd:parse (getf response :body)))
+               (entries (or (%get bundle "entry") #()))
+               (resources (loop for entry across entries
+                                for resource = (%get entry "resource")
+                                when resource collect resource)))
+          (when (>= (length resources) *workflow-input-count*)
+            (format *error-output*
+                    "~&[workflow] ~a: input ~a hit the ~d-resource cap ~
+                     (~a?~a)~%"
+                    (tenant-name *tenant*) (wf-input-id input)
+                    *workflow-input-count* (wf-input-rtype input) query))
+          resources)
+      (error (e)
+        (format *error-output*
+                "~&[workflow] ~a: input ~a failed (~a)~%"
+                (tenant-name *tenant*) (wf-input-id input) e)
+        '()))))
+
+(defun %wf-build (activity current vars)
+  (let ((resource (make-hash-table :test #'equal))
+        (environment (fhirpath:make-environment :resource current
+                                                :vars vars)))
+    (setf (gethash "resourceType" resource) (wf-activity-kind activity))
+    (loop for pair across (wf-activity-values activity)
+          for result = (handler-case (fhirpath:evaluate (cdr pair)
+                                                        environment)
+                         (error () '()))
+          do (when result
+               (%wf-set-path resource (car pair)
+                             (%fp-value->json (first result)))))
+    resource))
+
+(defun %wf-react (row)
+  (destructuring-bind (id rtype rid rversion plan-url action-id
+                       trigger-kind prev-j depth)
+      row
+    (declare (ignore id))
+    (let ((trigger (%wf-find-trigger rtype plan-url action-id
+                                     trigger-kind)))
+      ;; an action naming no resolvable ActivityDefinition is log-only
+      (unless (and trigger (wf-trigger-activity trigger))
+        (return-from %wf-react (values :logged nil nil)))
+      (multiple-value-bind (current stored-version) (%wf-current rtype rid)
+        (unless current
+          (return-from %wf-react (values :skipped nil nil)))
+        (let ((vars (%wf-vars current (when (stringp prev-j)
+                                        (jaysimd:parse prev-j)))))
+          (dolist (input (wf-trigger-inputs trigger))
+            (setf (gethash (wf-input-id input) vars)
+                  (%wf-run-input input vars)))
+          (unless (%wf-true-p (wf-trigger-applicability trigger)
+                              current vars)
+            (return-from %wf-react (values :skipped nil nil)))
+          (let* ((activity (wf-trigger-activity trigger))
+                 (kind (wf-activity-kind activity))
+                 (json (%json-string (%wf-build activity current vars)))
+                 (doc (jaysimd:parse-document json))
+                 (root (jaysimd:document-root doc))
+                 (drift (unless (eql stored-version rversion)
+                          stored-version)))
+            ;; the same validation a client POST passes
+            (%maybe-validate-parsed kind root)
+            (let ((new-id (let ((*workflow-depth* (1+ depth)))
+                            (%ingest-resource doc root kind
+                                              :committed t))))
+              (%wf-write-provenance
+               (format nil "~a/~a" kind new-id)
+               (format nil "~a/~a" rtype rid) rversion plan-url
+               (wf-activity-canonical activity))
+              (values :applied (format nil "~a/~a" kind new-id)
+                      drift))))))))
 
 (defparameter +workflow-agent+ "FHIRAbend workflow engine")
 
@@ -420,8 +819,34 @@
           (gethash "requestor" agent) nil)
     agent))
 
+(defun %wf-provenance-json (target source version plan-url canonical)
+  (%obj "resourceType" "Provenance"
+        "target" (vector (%obj "reference" target))
+        "recorded" (%iso-now)
+        "agent" (vector (%obj "who" (%obj "display" +workflow-agent+)))
+        "entity"
+        (vector (%obj "role" "source"
+                      "what" (%obj "reference" source
+                                   "display" (format nil "version ~d"
+                                                     version)))
+                (%obj "role" "source"
+                      "what" (%obj "identifier"
+                                   (%obj "system" "http://fhirabend/PlanDefinition"
+                                         "value" plan-url)
+                                   "display" canonical)))))
+
+(defun %wf-write-provenance (target source version plan-url canonical)
+  (let ((table (gethash "Provenance" *resource-types*)))
+    (when table
+      (%dynamic-query
+       (format nil "INSERT INTO ~a (id, j) VALUES ($1, $2::jsonb)"
+               (%qtable table))
+       (list (%v4-uuid)
+             (%json-string (%wf-provenance-json target source version
+                                                plan-url canonical)))))))
+
 (defun %wf-audit-json (rtype rid rversion plan-url action-id
-                       trigger-kind)
+                       trigger-kind written drift)
   (let ((interaction (if (equal trigger-kind "data-added")
                          "create" "update"))
         (r5 (%wf-r5-p))
@@ -450,32 +875,40 @@
           (gethash "source" audit)
           (%obj "observer" (%obj "display" +workflow-agent+))
           (gethash "entity" audit)
-          (vector (%obj "what"
-                        (%obj "identifier"
-                              (%obj "system" "http://fhirabend/PlanDefinition"
-                                    "value" plan-url)
-                              "display" (if (eq action-id :null)
-                                            plan-url
-                                            action-id)))
-                  (%obj "what"
-                        (%obj "reference" (format nil "~a/~a" rtype rid)
-                              "display" (format nil "version ~d, ~a"
-                                                rversion trigger-kind)))))
+          (remove nil
+                  (vector (%obj "what"
+                                (%obj "identifier"
+                                      (%obj "system" "http://fhirabend/PlanDefinition"
+                                            "value" plan-url)
+                                      "display" (if (eq action-id :null)
+                                                    plan-url
+                                                    action-id)))
+                          (%obj "what"
+                                (%obj "reference" (format nil "~a/~a" rtype rid)
+                                      "display"
+                                      (format nil "version ~d~@[ (stored ~d)~], ~a"
+                                              rversion drift trigger-kind)))
+                          (when written
+                            (%obj "what"
+                                  (%obj "reference" written
+                                        "display"
+                                        "written by the action"))))))
     audit))
 
-(defun %wf-write-audits (rows)
+(defun %wf-write-audits (entries)
   (let ((table (gethash "AuditEvent" *resource-types*)))
     (when table
       (let ((params '()) (tuples '()) (n 0))
-        (dolist (row rows)
-          (destructuring-bind (id rtype rid rversion plan-url action-id
-                               trigger-kind)
-              row
-            (declare (ignore id))
+        (dolist (entry entries)
+          (destructuring-bind ((id rtype rid rversion plan-url action-id
+                                trigger-kind prev-j depth)
+                               written drift)
+              entry
+            (declare (ignore id prev-j depth))
             (push (%v4-uuid) params)
             (push (%json-string
                    (%wf-audit-json rtype rid rversion plan-url
-                                   action-id trigger-kind))
+                                   action-id trigger-kind written drift))
                   params)
             (push (format nil "($~d, $~d::jsonb)" (incf n) (incf n))
                   tuples)))

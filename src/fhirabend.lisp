@@ -280,7 +280,7 @@
                   planned)
         (%build-workflow-registry)))))
 
-(defun %ingest-resource (doc root rtype)
+(defun %ingest-resource (doc root rtype &key committed)
   (let ((table (%resource-table rtype))
         (plan (%rbac-plan rtype))
         (id (%v4-uuid))
@@ -296,18 +296,21 @@
                         (setf (gethash "source" meta) "fhirabend")
                         meta))
     (%rewrite-references root idmap unresolved)
-    (postmodern:with-connection *db-spec*
-      (postmodern:with-transaction ()
-        (%check-external-references unresolved)
-        (postmodern:query
-         (format nil "INSERT INTO ~a (id, j) ~
-                      VALUES ($1, binary_jsonb($2))" (%qtable table))
-         id (jaysimd:serialize-jsonb doc))
-        ;; a scoped create grant only covers rows inside its scope
-        (%rbac-check-scope plan :create rtype table id)
-        ;; trigger matching runs inside the write transaction, so an event
-        ;; exists exactly when the write committed
-        (%workflow-dispatch rtype id 1 root nil :create)))
+    (flet ((store ()
+             (%check-external-references unresolved)
+             (postmodern:query
+              (format nil "INSERT INTO ~a (id, j) ~
+                           VALUES ($1, binary_jsonb($2))" (%qtable table))
+              id (jaysimd:serialize-jsonb doc))
+             ;; a scoped create grant only covers rows inside its scope
+             (%rbac-check-scope plan :create rtype table id)
+             ;; trigger matching runs inside the write transaction, so an event
+             ;; exists exactly when the write committed
+             (%workflow-dispatch rtype id 1 root nil :create)))
+      (if committed
+          (store)
+          (postmodern:with-connection *db-spec*
+            (postmodern:with-transaction () (store)))))
     (%note-writes (%qtable table) 1)
     id))
 
