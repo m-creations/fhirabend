@@ -11,16 +11,18 @@
 (defvar *workflow-wake*
   (sb-thread:make-semaphore :name "fhirabend-workflow"))
 
-(defvar *workflow-stats* (vector 0 0 0 0 0 0 0))
+(defvar *workflow-stats* (vector 0 0 0 0 0 0 0 0 0 0))
 
 (defun report-workflow-stats (stream)
   (format stream
           "~&[workflow] ~d matched, ~d enqueued, ~d processed, ~
-           ~d failed, ~d applied, ~d skipped, ~d depth-capped~%"
+           ~d failed, ~d applied, ~d skipped, ~d depth-capped, ~
+           ~d timers armed, ~d fired, ~d orphaned~%"
           (svref *workflow-stats* 0) (svref *workflow-stats* 1)
           (svref *workflow-stats* 2) (svref *workflow-stats* 3)
           (svref *workflow-stats* 4) (svref *workflow-stats* 5)
-          (svref *workflow-stats* 6))
+          (svref *workflow-stats* 6) (svref *workflow-stats* 7)
+          (svref *workflow-stats* 8) (svref *workflow-stats* 9))
   (finish-output stream))
 
 (defun %workflow-event-ddl (schema)
@@ -51,6 +53,26 @@
   (postmodern:query
    (format nil "CREATE INDEX IF NOT EXISTS wf_event_pending ~
                 ON ~a.wf_event (id) WHERE status = 'pending'"
+           schema))
+  ;; the armed timers; the arming resource is re-read as %current at
+  ;; fire time, the action is found by plan_url and target_action_id
+  (postmodern:query
+   (format nil "CREATE TABLE IF NOT EXISTS ~a.wf_timer (~
+                  id bigserial PRIMARY KEY, ~
+                  armed timestamptz NOT NULL DEFAULT now(), ~
+                  fires_at timestamptz NOT NULL, ~
+                  plan_url text NOT NULL, ~
+                  target_action_id text NOT NULL, ~
+                  rtype text NOT NULL, ~
+                  rid uuid NOT NULL, ~
+                  rversion int NOT NULL, ~
+                  depth int NOT NULL DEFAULT 0, ~
+                  status text NOT NULL DEFAULT 'pending', ~
+                  processed timestamptz)"
+           schema))
+  (postmodern:query
+   (format nil "CREATE INDEX IF NOT EXISTS wf_timer_due ~
+                ON ~a.wf_timer (fires_at) WHERE status = 'pending'"
            schema)))
 
 (defstruct (wf-activity (:constructor %make-wf-activity))
@@ -83,6 +105,9 @@
   ;; WF-ACTIVITY, or NIL when action.definitionCanonical names nothing
   ;; stored yet; the action then stays log-only
   activity
+  ;; ((offset-seconds . target-action-id) ...) from relatedAction: the
+  ;; timers this action arms when it fires
+  (timers '())
   ;; true when one of the action's own expressions mentions %previous
   (previous-action-p nil))
 
@@ -205,7 +230,47 @@
          (%wf-sub-extension extension "expression" "valueExpression")
          "an input expression filter")))))
 
+(defparameter +wf-time-units+
+  '(("s" . 1) ("min" . 60) ("h" . 3600) ("d" . 86400) ("wk" . 604800)
+    ;; UCUM month and year are taken as 30 and 365 days
+    ("mo" . 2592000) ("a" . 31536000)))
+
+(defun %wf-offset-seconds (duration)
+  (let* ((value (%get duration "value"))
+         (unit (assoc (%get duration "code") +wf-time-units+
+                      :test #'equal)))
+    (when (and (realp value) (plusp value) unit)
+      (* value (cdr unit)))))
+
+(defun %wf-related-target (related)
+  (or (%get related "targetId") (%get related "actionId")))
+
+(defun %wf-check-related (root ids)
+  (dolist (action (%wf-actions root))
+    (dolist (related (%elements (%get action "relatedAction")))
+      (let ((target (%wf-related-target related))
+            (relationship (%get related "relationship")))
+        (unless (and (stringp target) (member target ids :test #'equal))
+          (fhir-error 422 "workflow definition rejected: relatedAction ~
+                           targetId ~s names no action of this ~
+                           PlanDefinition" target))
+        (unless (equal relationship "before-start")
+          (fhir-error 422 "workflow definition rejected: relatedAction ~
+                           relationship ~s is not supported ~
+                           (before-start arms a timer, and nothing ~
+                           else does)" relationship))
+        (unless (%wf-offset-seconds (%get related "offsetDuration"))
+          (fhir-error 422 "workflow definition rejected: relatedAction ~
+                           ~a needs an offsetDuration with a positive ~
+                           value and a UCUM time code ~
+                           (~{~a~^, ~})"
+                      target (mapcar #'car +wf-time-units+)))))))
+
 (defun %wf-check-plan (root)
+  (%wf-check-related root
+                     (loop for action in (%wf-actions root)
+                           for id = (%get action "id")
+                           when (stringp id) collect id))
   (dolist (action (%wf-actions root))
     (when (%get action "definitionUri")
       (fhir-error 422 "workflow definition rejected: ~
@@ -349,7 +414,18 @@
         (some (lambda (value) (mentions (%get value "expression")))
               (%elements (%get activity-root "dynamicValue"))))))
 
-(defun %wf-plan-triggers (root by-type activities)
+(defun %wf-action-key (plan-url action-id)
+  (format nil "~a|~a" plan-url action-id))
+
+(defun %wf-compile-timers (action)
+  (loop for related in (%elements (%get action "relatedAction"))
+        for seconds = (%wf-offset-seconds (%get related "offsetDuration"))
+        for target = (%wf-related-target related)
+        when (and seconds (stringp target)
+                  (equal (%get related "relationship") "before-start"))
+          collect (cons seconds target)))
+
+(defun %wf-plan-triggers (root by-type activities actions)
   (let ((canonical (%wf-plan-canonical root)))
     (when canonical
       (dolist (action (%wf-actions root))
@@ -370,7 +446,20 @@
                              for compiled = (%wf-compile-input input)
                              when compiled collect compiled))
                (previous-action-p (%wf-mentions-previous-p action
-                                                           activity-root)))
+                                                           activity-root))
+               ;; one compiled record per action, copied per trigger
+               (compiled (%make-wf-trigger
+                          :kind "timer"
+                          :plan-url canonical
+                          :action-id action-id
+                          :applicability applicability
+                          :inputs inputs
+                          :activity activity
+                          :timers (%wf-compile-timers action)
+                          :previous-action-p previous-action-p)))
+          (when (stringp action-id)
+            (setf (gethash (%wf-action-key canonical action-id) actions)
+                  compiled))
           (dolist (trigger (%elements (%get action "trigger")))
             (let ((kind (%get trigger "type")))
               (when (member kind '("data-added" "data-modified"
@@ -382,21 +471,17 @@
                   (dolist (requirement (%elements (%get trigger "data")))
                     (let ((rtype (%get requirement "type")))
                       (when (stringp rtype)
-                        (push (%make-wf-trigger
-                               :kind kind :condition ast
-                               :plan-url canonical
-                               :action-id action-id
-                               :applicability applicability
-                               :inputs inputs
-                               :activity activity
-                               :previous-action-p previous-action-p)
-                              (gethash rtype by-type))))))))))))))
+                        (let ((copy (copy-wf-trigger compiled)))
+                          (setf (wf-trigger-kind copy) kind
+                                (wf-trigger-condition copy) ast)
+                          (push copy (gethash rtype by-type)))))))))))))))
 
 (defun %build-workflow-registry (&optional (tenant (%effective-tenant)))
   (when tenant
     (with-tenant (tenant)
       (let ((table (gethash "PlanDefinition" *resource-types*))
             (by-type (make-hash-table :test #'equal))
+            (actions (make-hash-table :test #'equal))
             (activities nil)
             (rows '()))
         (when table
@@ -409,13 +494,14 @@
           (dolist (row rows)
             (handler-case
                 (%wf-plan-triggers (jaysimd:parse (first row)) by-type
-                                   activities)
+                                   activities actions)
               (error (e)
                 (format *error-output*
                         "~&[workflow] ~a: skipping a stored ~
                          PlanDefinition the engine cannot compile ~
                          (~a)~%"
                         (tenant-name tenant) e)))))
+        (setf (tenant-workflow-actions tenant) actions)
         (setf (tenant-workflow tenant)
               (when (plusp (hash-table-count by-type))
                 (let ((registry (make-hash-table :test #'equal)))
@@ -584,11 +670,68 @@
         when (tenant-workflow tenant)
           do (with-tenant (tenant)
                (postmodern:with-connection *db-spec*
+                 (%workflow-sweep-timers)
                  (loop with taken = 0
                        for n = (%workflow-process-batch)
                        while (plusp n)
                        do (incf taken n)
                        until (>= taken *workflow-batch*))))))
+
+(defparameter *workflow-timer-claim* 200)
+
+(defun %wf-timer-table () (format nil "~a.wf_timer" *schema*))
+
+(defun %wf-timer-mark (ids status)
+  (when ids
+    (%dynamic-query
+     (format nil "UPDATE ~a SET status = '~a', processed = now() ~
+                  WHERE id IN (~{$~d~^, ~})"
+             (%wf-timer-table) status
+             (loop for i from 1 to (length ids) collect i))
+     ids)))
+
+(defun %workflow-sweep-timers ()
+  (postmodern:with-transaction ()
+    (let ((rows (%dynamic-query
+                 (format nil "SELECT id, plan_url, target_action_id, ~
+                                     rtype, rid::text, rversion, depth ~
+                              FROM ~a ~
+                              WHERE status = 'pending' ~
+                                AND fires_at <= now() ~
+                              ORDER BY fires_at LIMIT $1 ~
+                              FOR UPDATE SKIP LOCKED"
+                         (%wf-timer-table))
+                 (list *workflow-timer-claim*)))
+          (fired '()) (orphaned '()))
+      (dolist (row rows)
+        (destructuring-bind (id plan-url action-id rtype rid rversion
+                             depth)
+            row
+          (cond
+            ((%wf-find-action plan-url action-id)
+             (%dynamic-query
+              (format nil "INSERT INTO ~a ~
+                             (rtype, rid, rversion, plan_url, ~
+                              action_id, trigger_kind, ~
+                              idempotency_key, depth) ~
+                           VALUES ($1, $2, $3, $4, $5, 'timer', $6, $7) ~
+                           ON CONFLICT (idempotency_key) DO NOTHING"
+                      (%wf-table))
+              (list rtype rid rversion plan-url action-id
+                    (format nil "~a|~a|timer|~d" plan-url action-id id)
+                    depth))
+             (push id fired))
+            (t
+             (format *error-output*
+                     "~&[workflow] ~a: timer ~d - ~a action ~a is no ~
+                      longer in the registry - orphaned~%"
+                     (tenant-name *tenant*) id plan-url action-id)
+             (push id orphaned)))))
+      (%wf-timer-mark fired "done")
+      (%wf-timer-mark orphaned "orphaned")
+      (incf (svref *workflow-stats* 8) (length fired))
+      (incf (svref *workflow-stats* 9) (length orphaned))
+      (length fired))))
 
 (defun %workflow-claim-sql ()
   (format nil "SELECT id, rtype, rid::text, rversion, plan_url, ~
@@ -694,7 +837,14 @@
 
 (defparameter *workflow-input-count* 100)
 
+(defun %wf-find-action (plan-url action-id)
+  (let ((index (and *tenant* (tenant-workflow-actions *tenant*))))
+    (when (and index (stringp action-id))
+      (gethash (%wf-action-key plan-url action-id) index))))
+
 (defun %wf-find-trigger (rtype plan-url action-id trigger-kind)
+  (when (equal trigger-kind "timer")
+    (return-from %wf-find-trigger (%wf-find-action plan-url action-id)))
   (let* ((registry (and *tenant* (tenant-workflow *tenant*)))
          (entry (and registry (gethash rtype registry))))
     (when entry
@@ -765,6 +915,19 @@
                              (%fp-value->json (first result)))))
     resource))
 
+(defun %wf-arm-timers (trigger rtype rid rversion depth)
+  (dolist (timer (wf-trigger-timers trigger))
+    (%dynamic-query
+     (format nil "INSERT INTO ~a.wf_timer ~
+                    (fires_at, plan_url, target_action_id, ~
+                     rtype, rid, rversion, depth) ~
+                  VALUES (now() + make_interval(secs => $1::float8), ~
+                          $2, $3, $4, $5, $6, $7)"
+             *schema*)
+     (list (float (car timer) 1d0) (wf-trigger-plan-url trigger)
+           (cdr timer) rtype rid rversion depth))
+    (incf (svref *workflow-stats* 7))))
+
 (defun %wf-react (row)
   (destructuring-bind (id rtype rid rversion plan-url action-id
                        trigger-kind prev-j depth)
@@ -772,8 +935,10 @@
     (declare (ignore id))
     (let ((trigger (%wf-find-trigger rtype plan-url action-id
                                      trigger-kind)))
-      ;; an action naming no resolvable ActivityDefinition is log-only
-      (unless (and trigger (wf-trigger-activity trigger))
+      ;; an action that resolves no ActivityDefinition and arms no timer
+      ;; is log-only
+      (unless (and trigger (or (wf-trigger-activity trigger)
+                               (wf-trigger-timers trigger)))
         (return-from %wf-react (values :logged nil nil)))
       (multiple-value-bind (current stored-version) (%wf-current rtype rid)
         (unless current
@@ -786,6 +951,9 @@
           (unless (%wf-true-p (wf-trigger-applicability trigger)
                               current vars)
             (return-from %wf-react (values :skipped nil nil)))
+          (%wf-arm-timers trigger rtype rid rversion depth)
+          (unless (wf-trigger-activity trigger)
+            (return-from %wf-react (values :logged nil nil)))
           (let* ((activity (wf-trigger-activity trigger))
                  (kind (wf-activity-kind activity))
                  (json (%json-string (%wf-build activity current vars)))
@@ -847,7 +1015,8 @@
 
 (defun %wf-audit-json (rtype rid rversion plan-url action-id
                        trigger-kind written drift)
-  (let ((interaction (if (equal trigger-kind "data-added")
+  (let ((interaction (if (member trigger-kind '("data-added" "timer")
+                                 :test #'equal)
                          "create" "update"))
         (r5 (%wf-r5-p))
         (audit (make-hash-table :test #'equal)))
