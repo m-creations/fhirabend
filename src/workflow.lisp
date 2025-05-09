@@ -266,7 +266,28 @@
                            (~{~a~^, ~})"
                       target (mapcar #'car +wf-time-units+)))))))
 
+(defparameter +wf-cycle-override+
+  "http://fhirabend.org/StructureDefinition/allow-cascade-cycle")
+
+(defun %wf-cycle-override (root)
+  (loop for extension in (%elements (%get root "extension"))
+        when (equal (%get extension "url") +wf-cycle-override+)
+          return (or (%get extension "valueString") "")))
+
+(defun %wf-justification (root)
+  (let ((text (%wf-cycle-override root)))
+    (when (and text
+               (plusp (length (string-trim '(#\Space #\Tab #\Newline)
+                                           text))))
+      text)))
+
 (defun %wf-check-plan (root)
+  (let ((override (%wf-cycle-override root)))
+    (when (and override (not (%wf-justification root)))
+      (fhir-error 422 "workflow definition rejected: the ~a extension ~
+                       needs a non-empty valueString justifying the ~
+                       cascade cycle it allows"
+                  +wf-cycle-override+)))
   (%wf-check-related root
                      (loop for action in (%wf-actions root)
                            for id = (%get action "id")
@@ -316,7 +337,9 @@
 
 (defun %guard-workflow-parsed (rtype root)
   (cond ((equal rtype "PlanDefinition") (%wf-check-plan root))
-        ((equal rtype "ActivityDefinition") (%wf-check-activity root))))
+        ((equal rtype "ActivityDefinition") (%wf-check-activity root)))
+  (when (member rtype +workflow-definition-types+ :test #'equal)
+    (%guard-workflow-cascade rtype root)))
 
 (defun %guard-workflow-write (rtype body)
   (when (member rtype +workflow-definition-types+ :test #'equal)
@@ -425,6 +448,213 @@
                   (equal (%get related "relationship") "before-start"))
           collect (cons seconds target)))
 
+(defstruct (wf-node (:constructor %make-wf-node))
+  ;; "<plan canonical>|<action id>", the shape %WF-ACTION-KEY builds
+  (key "" :type string)
+  ;; "<plan canonical>/<action id>", one hop of a refusal message
+  (label "" :type string)
+  (plan "" :type string)
+  ;; the resource types this action's ActivityDefinition writes
+  (creates '())
+  ;; the resource types this action's triggers match
+  (triggers '())
+  ;; keys of the actions this one arms timers for
+  (timers '())
+  ;; the plan's cascade-cycle justification, or NIL
+  override)
+
+(defun %wf-plan-nodes (root activities)
+  (let ((canonical (%wf-plan-canonical root))
+        (justification (%wf-justification root)))
+    (when canonical
+      (loop for action in (%wf-actions root)
+            for action-id = (%get action "id")
+            ;; actions without an id share one node per plan
+            for id = (if (stringp action-id) action-id "?")
+            for definition = (%get action "definitionCanonical")
+            for activity = (and (stringp definition)
+                                (gethash definition activities))
+            for kind = (and activity (%get activity "kind"))
+            collect (%make-wf-node
+                     :key (%wf-action-key canonical id)
+                     :label (format nil "~a/~a" canonical id)
+                     :plan canonical
+                     :creates (when (stringp kind) (list kind))
+                     :triggers
+                     (loop for trigger in (%elements (%get action "trigger"))
+                           when (member (%get trigger "type")
+                                        '("data-added" "data-modified"
+                                          "data-changed")
+                                        :test #'equal)
+                             append (loop for requirement
+                                            in (%elements (%get trigger "data"))
+                                          for type = (%get requirement "type")
+                                          when (stringp type) collect type))
+                     :timers (loop for timer in (%wf-compile-timers action)
+                                   collect (%wf-action-key canonical
+                                                           (cdr timer)))
+                     :override justification)))))
+
+(defun %wf-node-index (nodes)
+  (let ((index (make-hash-table :test #'equal)))
+    (dolist (node nodes index)
+      (let ((existing (gethash (wf-node-key node) index)))
+        (if existing
+            (setf (wf-node-creates existing)
+                  (union (wf-node-creates existing)
+                         (wf-node-creates node) :test #'equal)
+                  (wf-node-triggers existing)
+                  (union (wf-node-triggers existing)
+                         (wf-node-triggers node) :test #'equal)
+                  (wf-node-timers existing)
+                  (union (wf-node-timers existing)
+                         (wf-node-timers node) :test #'equal)
+                  (wf-node-override existing)
+                  (or (wf-node-override existing)
+                      (wf-node-override node)))
+            (setf (gethash (wf-node-key node) index) node))))))
+
+(defun %wf-open-index (index)
+  (let ((open (make-hash-table :test #'equal)))
+    (loop for key being the hash-keys of index using (hash-value node)
+          unless (wf-node-override node)
+            do (setf (gethash key open) node))
+    open))
+
+(defun %wf-cascade-edges (index)
+  (let ((by-type (make-hash-table :test #'equal))
+        (edges (make-hash-table :test #'equal)))
+    (loop for node being the hash-values of index
+          do (dolist (type (wf-node-triggers node))
+               (push (wf-node-key node) (gethash type by-type))))
+    (loop for node being the hash-values of index
+          do (setf (gethash (wf-node-key node) edges)
+                   (append
+                    (loop for type in (wf-node-creates node)
+                          append (loop for target in (gethash type by-type)
+                                       collect (cons target type)))
+                    (loop for target in (wf-node-timers node)
+                          when (gethash target index)
+                            collect (cons target "timer")))))
+    edges))
+
+(defun %wf-find-cycle (index)
+  (let ((edges (%wf-cascade-edges index))
+        (state (make-hash-table :test #'equal))
+        (found nil))
+    (labels ((walk (key path)
+               ;; PATH is the hops walked to reach KEY, oldest first
+               (cond (found)
+                     ((eq :done (gethash key state)))
+                     ((eq :open (gethash key state))
+                      (setf found (member key path :key #'car
+                                               :test #'equal)))
+                     (t (setf (gethash key state) :open)
+                        (dolist (edge (gethash key edges))
+                          (walk (car edge)
+                                (append path
+                                        (list (cons key (cdr edge))))))
+                        (setf (gethash key state) :done)))))
+      (loop for key being the hash-keys of index
+            until found
+            do (walk key '())))
+    found))
+
+(defun %wf-cycle-text (cycle index)
+  (flet ((label (key)
+           (let ((node (gethash key index)))
+             (if node (wf-node-label node) key))))
+    (format nil "~{~a~^ -> ~}"
+            (append (loop for (key . type) in cycle
+                          collect (label key) collect type)
+                    (list (label (car (first cycle))))))))
+
+(defun %wf-prospective-nodes (rtype root)
+  (let ((table (gethash "PlanDefinition" *resource-types*))
+        (activities (make-hash-table :test #'equal))
+        (rows '())
+        (plans '()))
+    (postmodern:with-connection *db-spec*
+      (setf activities (%wf-activity-index))
+      (when table
+        (setf rows (%dynamic-query
+                    (format nil "SELECT j::text FROM ~a" (%qtable table))
+                    '()))))
+    (dolist (row rows)
+      (handler-case (push (jaysimd:parse (first row)) plans)
+        (error () nil)))
+    (if (equal rtype "PlanDefinition")
+        (setf plans (cons root (remove (%wf-plan-canonical root) plans
+                                       :key #'%wf-plan-canonical
+                                       :test #'equal)))
+        (let ((url (%get root "url"))
+              (version (%get root "version")))
+          (when (stringp url)
+            (setf (gethash url activities) root)
+            (when (stringp version)
+              (setf (gethash (format nil "~a|~a" url version) activities)
+                    root)))))
+    (loop for plan in plans
+          append (%wf-plan-nodes plan activities))))
+
+(defun %guard-workflow-cascade (rtype root)
+  (let* ((index (%wf-node-index (%wf-prospective-nodes rtype root)))
+         (unjustified (%wf-find-cycle (%wf-open-index index))))
+    (when unjustified
+      (fhir-error 422 "workflow definition rejected: this definition ~
+                       set closes a cascade cycle (~a). Break the ~
+                       cycle, or carry the ~a extension with a ~
+                       justification on one of the plans on it"
+                  (%wf-cycle-text unjustified index) +wf-cycle-override+))
+    (let ((overridden (%wf-find-cycle index)))
+      (when overridden
+        (let ((text (%wf-cycle-text overridden index)))
+          (format *error-output*
+                  "~&[workflow] ~a: cascade cycle accepted under an ~
+                   override (~a)~%"
+                  (tenant-name *tenant*) text)
+          (cons text
+                (remove-duplicates
+                 (loop for hop in overridden
+                       for node = (gethash (car hop) index)
+                       when (and node (wf-node-override node))
+                         collect (cons (wf-node-plan node)
+                                       (wf-node-override node)))
+                 :key #'car :test #'equal)))))))
+
+(defun %wf-trigger-node-key (trigger)
+  (%wf-action-key (wf-trigger-plan-url trigger)
+                  (or (wf-trigger-action-id trigger) "?")))
+
+(defun %wf-degrade-action (key actions by-type)
+  (flet ((degrade (trigger)
+           (when (equal (%wf-trigger-node-key trigger) key)
+             (setf (wf-trigger-activity trigger) nil
+                   (wf-trigger-timers trigger) '()))))
+    (loop for trigger being the hash-values of actions
+          do (degrade trigger))
+    (loop for triggers being the hash-values of by-type
+          do (mapc #'degrade triggers))))
+
+(defun %wf-degrade-cycles (nodes actions by-type)
+  (let ((index (%wf-node-index nodes)))
+    (loop repeat (hash-table-count index)
+          for cycle = (%wf-find-cycle (%wf-open-index index))
+          while cycle
+          do (format *error-output*
+                     "~&[workflow] ~a: CASCADE CYCLE in the stored ~
+                      definitions (~a) - the actions on it are ~
+                      degraded to log-only~%"
+                     (tenant-name *tenant*) (%wf-cycle-text cycle index))
+             (loop for hop in cycle
+                   for key = (car hop)
+                   for node = (gethash key index)
+                   do (%wf-degrade-action key actions by-type)
+                      ;; an action that writes and arms nothing carries no edge
+                      (when node
+                        (setf (wf-node-creates node) '()
+                              (wf-node-timers node) '()))))))
+
 (defun %wf-plan-triggers (root by-type activities actions)
   (let ((canonical (%wf-plan-canonical root)))
     (when canonical
@@ -483,6 +713,7 @@
             (by-type (make-hash-table :test #'equal))
             (actions (make-hash-table :test #'equal))
             (activities nil)
+            (nodes '())
             (rows '()))
         (when table
           (postmodern:with-connection *db-spec*
@@ -493,14 +724,18 @@
                         '())))
           (dolist (row rows)
             (handler-case
-                (%wf-plan-triggers (jaysimd:parse (first row)) by-type
-                                   activities actions)
+                (let ((root (jaysimd:parse (first row))))
+                  (%wf-plan-triggers root by-type activities actions)
+                  (setf nodes (nconc nodes
+                                     (%wf-plan-nodes root activities))))
               (error (e)
                 (format *error-output*
                         "~&[workflow] ~a: skipping a stored ~
                          PlanDefinition the engine cannot compile ~
                          (~a)~%"
-                        (tenant-name tenant) e)))))
+                        (tenant-name tenant) e))))
+          ;; the upload check's analysis, for IG-loaded definitions
+          (%wf-degrade-cycles nodes actions by-type))
         (setf (tenant-workflow-actions tenant) actions)
         (setf (tenant-workflow tenant)
               (when (plusp (hash-table-count by-type))
@@ -524,8 +759,10 @@
           (%ensure-workflow-worker))
         (tenant-workflow tenant)))))
 
-(defun %after-workflow-write (rtype)
+(defun %after-workflow-write (rtype &optional override)
   (when (member rtype +workflow-definition-types+ :test #'equal)
+    (when override
+      (%wf-write-cascade-audit (car override) (cdr override)))
     (%build-workflow-registry (%effective-tenant))))
 
 (defun %wf-materialise (node)
@@ -1063,6 +1300,57 @@
                                         "display"
                                         "written by the action"))))))
     audit))
+
+(defun %wf-cascade-audit-json (plan justification cycle)
+  (let ((r5 (%wf-r5-p))
+        (audit (make-hash-table :test #'equal)))
+    (setf (gethash "resourceType" audit) "AuditEvent")
+    (if r5
+        (setf (gethash "category" audit)
+              (vector (%obj "coding"
+                            (vector (%obj "system" "http://terminology.hl7.org/CodeSystem/audit-event-type"
+                                          "code" "rest"))))
+              (gethash "code" audit)
+              (%obj "coding"
+                    (vector (%obj "system" "http://hl7.org/fhir/restful-interaction"
+                                  "code" "create")))
+              (gethash "outcome" audit)
+              (%obj "code" (%obj "system" "http://terminology.hl7.org/CodeSystem/audit-event-outcome"
+                                 "code" "0")
+                    "detail" (vector (%obj "text" justification))))
+        (setf (gethash "type" audit)
+              (%obj "system" "http://terminology.hl7.org/CodeSystem/audit-event-type"
+                    "code" "rest")
+              (gethash "subtype" audit)
+              (vector (%obj "system" "http://hl7.org/fhir/restful-interaction"
+                            "code" "create"))
+              (gethash "outcome" audit) "0"
+              (gethash "outcomeDesc" audit) justification))
+    (setf (gethash "action" audit) "C"
+          (gethash "recorded" audit) (%iso-now)
+          (gethash "agent" audit) (vector (%wf-audit-agent))
+          (gethash "source" audit)
+          (%obj "observer" (%obj "display" +workflow-agent+))
+          (gethash "entity" audit)
+          (vector (%obj "what"
+                        (%obj "identifier"
+                              (%obj "system" "http://fhirabend/PlanDefinition"
+                                    "value" plan)
+                              "display" cycle))))
+    audit))
+
+(defun %wf-write-cascade-audit (cycle plans)
+  (let ((table (gethash "AuditEvent" *resource-types*)))
+    (when table
+      (postmodern:with-connection *db-spec*
+        (dolist (plan plans)
+          (%dynamic-query
+           (format nil "INSERT INTO ~a (id, j) VALUES ($1, $2::jsonb)"
+                   (%qtable table))
+           (list (%v4-uuid)
+                 (%json-string
+                  (%wf-cascade-audit-json (car plan) (cdr plan)
+                                          cycle)))))))))
 
 (defun %wf-write-audits (entries)
   (let ((table (gethash "AuditEvent" *resource-types*)))
