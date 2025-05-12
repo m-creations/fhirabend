@@ -232,7 +232,10 @@
   (let ((entries (jaysimd:json-get root "entry"))
         (idmap (make-hash-table :test #'equal))
         (unresolved (make-hash-table :test #'equal))
-        (planned '()))
+        (planned '())
+        ;; the cascade-cycle overrides this bundle's definitions rely on are
+        ;; audited after the commit
+        (overrides '()))
     (unless (and entries (eq :array (jaysimd:json-type entries)))
       (error "Bundle without entry array"))
     ;; the gate runs before planning, on the document as the client
@@ -244,7 +247,8 @@
                 (rtype (%resource-type resource)))
            ;; entries without resourceType fail in %plan-entry
            (when rtype
-             (%guard-workflow-parsed rtype resource)
+             (let ((override (%guard-workflow-parsed rtype resource)))
+               (when override (push override overrides)))
              (%maybe-validate-parsed rtype resource)))))
      entries)
     (jaysimd:map-json-array
@@ -278,6 +282,8 @@
                     (member (seventh p) +workflow-definition-types+
                             :test #'equal))
                   planned)
+        (dolist (override (nreverse overrides))
+          (%wf-write-cascade-audit (car override) (cdr override)))
         (%build-workflow-registry)))))
 
 (defun %ingest-resource (doc root rtype &key committed)
@@ -322,7 +328,12 @@
       (error "not a FHIR resource: no resourceType member"))
     (if (equal "Bundle" rtype)
         (values :bundle (%ingest-bundle root))
-        (values :resource rtype (%ingest-resource doc root rtype)))))
+        ;; a definition posted to the base URL meets the same gate and
+        ;; rebuilds the same registry as the typed path
+        (let ((override (%guard-workflow-parsed rtype root)))
+          (multiple-value-prog1
+              (values :resource rtype (%ingest-resource doc root rtype))
+            (%after-workflow-write rtype override))))))
 
 (define-condition fhir-error (simple-error)
   ((status :initarg :status :reader fhir-error-status)))

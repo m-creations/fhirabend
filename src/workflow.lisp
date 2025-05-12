@@ -336,6 +336,13 @@
                        action.definitionUri names an out-of-process ~
                        handler, and Tier 1 handlers are not yet ~
                        available"))
+    ;; the event log's idempotency key names the action, so id-less
+    ;; trigger actions of one plan would collapse onto one key
+    (let ((id (%get action "id")))
+      (when (and (%elements (%get action "trigger"))
+                 (not (and (stringp id) (plusp (length id)))))
+        (fhir-error 422 "workflow definition rejected: an action ~
+                         carrying a trigger needs an id")))
     (dolist (trigger (%elements (%get action "trigger")))
       (let ((type (%get trigger "type")))
         (unless (member type +workflow-trigger-types+ :test #'equal)
@@ -395,7 +402,8 @@
 
 (defun %wf-activity-index ()
   (let ((table (gethash "ActivityDefinition" *resource-types*))
-        (index (make-hash-table :test #'equal)))
+        (index (make-hash-table :test #'equal))
+        (by-url (make-hash-table :test #'equal)))
     (when table
       (dolist (row (%dynamic-query
                     (format nil "SELECT j::text FROM ~a" (%qtable table))
@@ -405,11 +413,29 @@
                    (url (%get root "url"))
                    (version (%get root "version")))
               (when (stringp url)
-                (setf (gethash url index) root)
+                (push (make-canonical-candidate
+                       :version (and (stringp version) version)
+                       :status (%get root "status")
+                       :algorithm (or (%get root "versionAlgorithmString")
+                                      (%get root "versionAlgorithmCoding"
+                                            "code"))
+                       :payload root)
+                      (gethash url by-url))
                 (when (stringp version)
                   (setf (gethash (format nil "~a|~a" url version) index)
                         root))))
-          (error () nil))))
+          (error () nil)))
+      (loop for url being the hash-keys of by-url
+              using (hash-value candidates)
+            do (setf (gethash url index)
+                     (canonical-candidate-payload
+                      (handler-case (%pick-latest url candidates)
+                        (error (e)
+                          (format *error-output*
+                                  "~&[workflow] ~a: versionless ~a stays ~
+                                   on an arbitrary version (~a)~%"
+                                  (tenant-name *tenant*) url e)
+                          (first candidates)))))))
     index))
 
 (defun %wf-compile-activity (canonical root)
@@ -706,7 +732,9 @@
                               (wf-node-timers node) '()))))))
 
 (defun %wf-plan-triggers (root by-type activities actions)
-  (let ((canonical (%wf-plan-canonical root)))
+  (let ((canonical (%wf-plan-canonical root))
+        (by-type-local (make-hash-table :test #'equal))
+        (actions-local (make-hash-table :test #'equal)))
     (when canonical
       (dolist (action (%wf-actions root))
         (let* ((action-id (%get action "id"))
@@ -737,24 +765,42 @@
                           :activity activity
                           :timers (%wf-compile-timers action)
                           :previous-action-p previous-action-p)))
-          (when (stringp action-id)
-            (setf (gethash (%wf-action-key canonical action-id) actions)
-                  compiled))
-          (dolist (trigger (%elements (%get action "trigger")))
-            (let ((kind (%get trigger "type")))
-              (when (member kind '("data-added" "data-modified"
-                                   "data-changed")
-                            :test #'equal)
-                (let ((ast (%wf-parse-expression
-                            (%get trigger "condition")
-                            "a trigger condition")))
-                  (dolist (requirement (%elements (%get trigger "data")))
-                    (let ((rtype (%get requirement "type")))
-                      (when (stringp rtype)
-                        (let ((copy (copy-wf-trigger compiled)))
-                          (setf (wf-trigger-kind copy) kind
-                                (wf-trigger-condition copy) ast)
-                          (push copy (gethash rtype by-type)))))))))))))))
+          (cond
+            ((not (stringp action-id))
+             (when (%elements (%get action "trigger"))
+               (format *error-output*
+                       "~&[workflow] ~a: ~a has a trigger action without ~
+                        an id - skipped, its events would collapse onto ~
+                        one idempotency key~%"
+                       (tenant-name *tenant*) canonical)))
+            (t
+             (setf (gethash (%wf-action-key canonical action-id)
+                            actions-local)
+                   compiled)
+             (dolist (trigger (%elements (%get action "trigger")))
+               (let ((kind (%get trigger "type")))
+                 (when (member kind '("data-added" "data-modified"
+                                      "data-changed")
+                               :test #'equal)
+                   (let ((ast (%wf-parse-expression
+                               (%get trigger "condition")
+                               "a trigger condition")))
+                     (dolist (requirement (%elements (%get trigger "data")))
+                       (let ((rtype (%get requirement "type")))
+                         (when (stringp rtype)
+                           (let ((copy (copy-wf-trigger compiled)))
+                             (setf (wf-trigger-kind copy) kind
+                                   (wf-trigger-condition copy) ast)
+                             (push copy
+                                   (gethash rtype by-type-local))))))))))))))
+      ;; the plan compiled whole: merge it in, keeping push order
+      (loop for key being the hash-keys of actions-local
+              using (hash-value compiled)
+            do (setf (gethash key actions) compiled))
+      (loop for rtype being the hash-keys of by-type-local
+              using (hash-value triggers)
+            do (setf (gethash rtype by-type)
+                     (append triggers (gethash rtype by-type)))))))
 
 (defun %build-workflow-registry (&optional (tenant (%effective-tenant)))
   (when tenant
@@ -1019,16 +1065,20 @@
         (format *error-output* "~&[workflow] worker: ~a~%" e)))))
 
 (defun %workflow-drain ()
-  (loop for tenant being the hash-values of *tenants*
-        when (tenant-workflow tenant)
-          do (with-tenant (tenant)
-               (postmodern:with-connection *db-spec*
-                 (%workflow-sweep-timers)
-                 (loop with taken = 0
-                       for n = (%workflow-process-batch)
-                       while (plusp n)
-                       do (incf taken n)
-                       until (>= taken *workflow-batch*))))))
+  (let ((*rbac* nil)
+        ;; walk a snapshot: a rewire rebuilds *TENANTS*
+        (tenants (loop for tenant being the hash-values of *tenants*
+                       collect tenant)))
+    (dolist (tenant tenants)
+      (when (tenant-workflow tenant)
+        (with-tenant (tenant)
+          (postmodern:with-connection *db-spec*
+            (%workflow-sweep-timers)
+            (loop with taken = 0
+                  for n = (%workflow-process-batch)
+                  while (plusp n)
+                  do (incf taken n)
+                  until (>= taken *workflow-batch*))))))))
 
 (defparameter *workflow-timer-claim* 200)
 
@@ -1107,14 +1157,15 @@
               (done '()) (skipped '()) (audits '()))
           (dolist (row rows)
             (handler-case
-                (multiple-value-bind (outcome written drift)
-                    (%wf-react row)
-                  (%workflow-log row outcome written)
-                  (%wf-count-outcome outcome)
-                  (if (eq outcome :skipped)
-                      (push (first row) skipped)
-                      (progn (push (first row) done)
-                             (push (list row written drift) audits))))
+                (postmodern:with-savepoint wf-event
+                  (multiple-value-bind (outcome written drift)
+                      (%wf-react row)
+                    (%workflow-log row outcome written)
+                    (%wf-count-outcome outcome)
+                    (if (eq outcome :skipped)
+                        (push (first row) skipped)
+                        (progn (push (first row) done)
+                               (push (list row written drift) audits)))))
               (error (e) (%workflow-fail (first row) e))))
           (when audits (%wf-write-audits (nreverse audits)))
           (%wf-mark done "done")
@@ -1227,7 +1278,9 @@
                       (error () '()))))
         (when result
           (push (format nil "~a=~a" (car pair)
-                        (%fp-value->json (first result)))
+                        (%as-url-encode
+                         (princ-to-string
+                          (%fp-value->json (first result)))))
                 clauses))))
     (push (format nil "_count=~d" *workflow-input-count*) clauses)
     (format nil "~{~a~^&~}" clauses)))
@@ -1293,6 +1346,15 @@
                       (type-of result)))))))
 
 (defun %wf-arm-timers (trigger rtype rid rversion depth)
+  (let ((next (1+ depth)))
+    (when (> next +workflow-max-depth+)
+      (incf (svref *workflow-stats* 6))
+      (format *error-output*
+              "~&[workflow] ~a: cascade depth ~d past the cap on ~a/~a ~
+               (~a) - no timer armed~%"
+              (tenant-name *tenant*) next rtype rid
+              (wf-trigger-plan-url trigger))
+      (return-from %wf-arm-timers)))
   (dolist (timer (wf-trigger-timers trigger))
     (%dynamic-query
      (format nil "INSERT INTO ~a.wf_timer ~
@@ -1302,7 +1364,7 @@
                           $2, $3, $4, $5, $6, $7)"
              *schema*)
      (list (float (car timer) 1d0) (wf-trigger-plan-url trigger)
-           (cdr timer) rtype rid rversion depth))
+           (cdr timer) rtype rid rversion (1+ depth)))
     (incf (svref *workflow-stats* 7))))
 
 (defun %wf-react (row)
