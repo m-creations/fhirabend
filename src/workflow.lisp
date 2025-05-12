@@ -80,7 +80,10 @@
   (kind "" :type string)
   (canonical "" :type string)
   ;; #((path-segments . value-ast) ...) - paths split at build time
-  (values #() :type simple-vector))
+  (values #() :type simple-vector)
+  ;; the compiled cql-produce expression, or NIL: with one, the action
+  ;; writes one resource per element the expression evaluates to
+  produce)
 
 (defstruct (wf-input (:constructor %make-wf-input))
   ;; action.input.id, the name its result binds to as %<id>
@@ -177,15 +180,44 @@
 (defun %wf-parse-expression (expression where)
   (let ((text (%get expression "expression"))
         (language (%get expression "language")))
-    (when (and (stringp text)
-               (or (null language) (equal language "text/fhirpath")))
-      (handler-case (fhirpath:parse text)
-        (error (e)
-          (fhir-error 422 "workflow definition rejected: ~a is not ~
-                           parsable FHIRPath (~a)" where e))))))
+    (cond
+      ((not (stringp text)) nil)
+      ((equal language "text/cql")
+       ;; schematicl signals CQL-ERROR for syntax errors and for constructs
+       ;; outside the subset alike; its text names which
+       (handler-case (cql:compile-expression (cql:parse text))
+         (error (e)
+           (fhir-error 422 "workflow definition rejected: ~a is not CQL ~
+                            this engine compiles (~a)" where e))))
+      ((or (null language) (equal language "text/fhirpath"))
+       (handler-case (fhirpath:parse text)
+         (error (e)
+           (fhir-error 422 "workflow definition rejected: ~a is not ~
+                            parsable FHIRPath (~a)" where e)))))))
 
 (defparameter +wf-expression-filter+
   "http://fhirabend.org/StructureDefinition/expression-filter")
+
+(defparameter +wf-cql-produce+
+  "http://fhirabend.org/StructureDefinition/cql-produce")
+
+(defun %wf-produce-extension (root)
+  (find-if (lambda (extension)
+             (equal (%get extension "url") +wf-cql-produce+))
+           (%elements (%get root "extension"))))
+
+(defun %wf-produce-expression (root where)
+  (let ((extension (%wf-produce-extension root)))
+    (when extension
+      (let ((expression (%get extension "valueExpression")))
+        (unless (equal (%get expression "language") "text/cql")
+          (fhir-error 422 "workflow definition rejected: the ~a ~
+                           extension needs a valueExpression in ~
+                           text/cql" +wf-cql-produce+))
+        (or (%wf-parse-expression expression where)
+            (fhir-error 422 "workflow definition rejected: the ~a ~
+                             extension carries no expression"
+                        +wf-cql-produce+))))))
 
 (defun %wf-sub-extension (extension url key)
   (loop for sub in (%elements (%get extension "extension"))
@@ -226,9 +258,15 @@
         (%wf-check-search-param
          rtype (%wf-sub-extension extension "searchParam" "valueString")
          id)
-        (%wf-parse-expression
-         (%wf-sub-extension extension "expression" "valueExpression")
-         "an input expression filter")))))
+        ;; an input filter is FHIRPath: the query is built before the CQL
+        ;; environment exists
+        (when (functionp
+               (%wf-parse-expression
+                (%wf-sub-extension extension "expression" "valueExpression")
+                "an input expression filter"))
+          (fhir-error 422 "workflow definition rejected: action.input ~
+                           ~a filters with text/cql, and an input ~
+                           expression filter is FHIRPath only" id))))))
 
 (defparameter +wf-time-units+
   '(("s" . 1) ("min" . 60) ("h" . 3600) ("d" . 86400) ("wk" . 604800)
@@ -314,12 +352,15 @@
                             "an applicability condition"))))
 
 (defun %wf-check-activity (root)
-  (let ((values (%elements (%get root "dynamicValue"))))
-    (when values
+  (let ((values (%elements (%get root "dynamicValue")))
+        (produce (%wf-produce-extension root)))
+    (%wf-produce-expression root "a cql-produce expression")
+    (when (or values produce)
       (let ((kind (%get root "kind")))
         (unless kind
           (fhir-error 422 "workflow definition rejected: an ~
                            ActivityDefinition carrying dynamicValue ~
+                           or a cql-produce expression ~
                            must name a kind"))
         ;; the kind is the type to create: the store needs a table for it
         (unless (gethash kind *resource-types*)
@@ -376,6 +417,7 @@
     (when (stringp kind)
       (%make-wf-activity
        :kind kind :canonical canonical
+       :produce (%wf-produce-expression root "a cql-produce expression")
        :values
        (coerce
         (loop for value in (%elements (%get root "dynamicValue"))
@@ -414,7 +456,7 @@
                     (%wf-sub-extension extension "expression"
                                        "valueExpression")
                     "an input expression filter")))
-          (when (and (stringp param) ast)
+          (when (and (stringp param) ast (not (functionp ast)))
             (push (cons param ast) dynamic))))
       (%make-wf-input :id id :rtype rtype
                       :fixed (nreverse fixed)
@@ -422,8 +464,12 @@
 
 (defun %wf-mentions-previous-p (action activity-root)
   (flet ((mentions (expression)
-           (let ((text (%get expression "expression")))
-             (and (stringp text) (search "%previous" text) t))))
+           ;; CQL binds the name without the % sigil
+           (let ((text (%get expression "expression"))
+                 (name (if (equal (%get expression "language") "text/cql")
+                           "previous"
+                           "%previous")))
+             (and (stringp text) (search name text) t))))
     (or (some (lambda (condition)
                 (mentions (%get condition "expression")))
               (%elements (%get action "condition")))
@@ -435,7 +481,11 @@
                       (%wf-expression-filters (%get input "requirement"))))
               (%elements (%get action "input")))
         (some (lambda (value) (mentions (%get value "expression")))
-              (%elements (%get activity-root "dynamicValue"))))))
+              (%elements (%get activity-root "dynamicValue")))
+        (let ((extension (and activity-root
+                              (%wf-produce-extension activity-root))))
+          (and extension
+               (mentions (%get extension "valueExpression")))))))
 
 (defun %wf-action-key (plan-url action-id)
   (format nil "~a|~a" plan-url action-id))
@@ -765,6 +815,70 @@
       (%wf-write-cascade-audit (car override) (cdr override)))
     (%build-workflow-registry (%effective-tenant))))
 
+(setf cql:*valueset-member* #'%schematicl-membership)
+
+(defun %wf-cql-value (value)
+  (typecase value
+    (hash-table (let ((tuple (make-hash-table
+                              :test #'equal
+                              :size (max 1 (hash-table-count value)))))
+                  (maphash (lambda (key child)
+                             (setf (gethash key tuple)
+                                   (%wf-cql-value child)))
+                           value)
+                  tuple))
+    (string value)
+    (float (fhirpath:make-fp-decimal (rationalize value)))
+    ((and vector (not string)) (map 'simple-vector #'%wf-cql-value value))
+    (t (if (eq value :null) cql:+null+ value))))
+
+(defun %wf-cql->json (value)
+  (cond ((cql:nullp value) :absent)
+        ((hash-table-p value)
+         (let ((object (make-hash-table :test #'equal)))
+           (maphash (lambda (key child)
+                      (let ((json (%wf-cql->json child)))
+                        (unless (eq json :absent)
+                          (setf (gethash key object) json))))
+                    value)
+           object))
+        ((and (vectorp value) (not (stringp value)))
+         (remove :absent (map 'simple-vector #'%wf-cql->json value)))
+        (t (%fp-value->json value))))
+
+(defun %wf-cql-inputs (trigger vars)
+  (loop for input in (wf-trigger-inputs trigger)
+        collect (list (wf-input-id input) (wf-input-rtype input)
+                      (map 'simple-vector #'%wf-cql-value
+                           (gethash (wf-input-id input) vars)))))
+
+(defun %wf-cql-retrieve (inputs)
+  (lambda (type code-path terminology)
+    (declare (ignore code-path terminology))
+    (let ((input (find type inputs :key #'second :test #'equal)))
+      (cond (input (third input))
+            (t (format *error-output*
+                       "~&[workflow] ~a: a CQL retrieve names ~a, which ~
+                        the action does not declare as an input - ~
+                        answering empty~%"
+                       (tenant-name *tenant*) type)
+               #())))))
+
+(defun %wf-cql-evaluate (function trigger current vars)
+  (let* ((inputs (when trigger (%wf-cql-inputs trigger vars)))
+         (previous (first (gethash "previous" vars)))
+         (environment
+           (cql:make-environment
+            :parameters
+            (list* (cons "current" (%wf-cql-value current))
+                   (cons "previous" (if previous
+                                        (%wf-cql-value previous)
+                                        cql:+null+))
+                   (loop for (id nil instances) in inputs
+                         collect (cons id instances)))))
+         (cql:*retrieve* (%wf-cql-retrieve inputs)))
+    (funcall (the function function) environment)))
+
 (defun %wf-materialise (node)
   (case (jaysimd:json-type node)
     (:object (let ((table (make-hash-table :test #'equal)))
@@ -790,13 +904,15 @@
         (or (equal kind "data-added") (equal kind "data-changed"))
         (or (equal kind "data-modified") (equal kind "data-changed")))))
 
-(defun %wf-true-p (ast current vars)
+(defun %wf-true-p (ast current vars &optional trigger)
   (or (null ast)
       (handler-case
-          (eq t (fhirpath:boolean-value
-                 (fhirpath:evaluate
-                  ast (fhirpath:make-environment :resource current
-                                                 :vars vars))))
+          (if (functionp ast)
+              (eq t (%wf-cql-evaluate ast trigger current vars))
+              (eq t (fhirpath:boolean-value
+                     (fhirpath:evaluate
+                      ast (fhirpath:make-environment :resource current
+                                                     :vars vars)))))
         (error () nil))))
 
 (defun %wf-vars (current previous)
@@ -867,7 +983,7 @@
                                               (when previous
                                                 (jaysimd:parse previous)))))
                        (when (%wf-true-p (wf-trigger-condition trigger)
-                                         current vars)
+                                         current vars trigger)
                          (incf (svref *workflow-stats* 0))
                          (%wf-enqueue trigger rtype id version
                                       previous)))))))))
@@ -1067,7 +1183,7 @@
     (declare (ignore prev-j))
     (format *error-output*
             "~&[workflow] ~a: event ~d - ~a fired~@[ action ~a~] on ~
-             ~a/~a v~d (~a, depth ~d) - ~(~a~)~@[ ~a~]~%"
+             ~a/~a v~d (~a, depth ~d) - ~(~a~)~@[ ~{~a~^, ~}~]~%"
             (tenant-name *tenant*) id plan-url
             (unless (eq action-id :null) action-id)
             rtype rid rversion trigger-kind depth outcome written)))
@@ -1138,19 +1254,43 @@
                 (tenant-name *tenant*) (wf-input-id input) e)
         '()))))
 
-(defun %wf-build (activity current vars)
-  (let ((resource (make-hash-table :test #'equal))
+(defun %wf-build (activity current vars trigger &optional element)
+  (let ((resource (or element (make-hash-table :test #'equal)))
         (environment (fhirpath:make-environment :resource current
                                                 :vars vars)))
     (setf (gethash "resourceType" resource) (wf-activity-kind activity))
     (loop for pair across (wf-activity-values activity)
-          for result = (handler-case (fhirpath:evaluate (cdr pair)
-                                                        environment)
-                         (error () '()))
-          do (when result
-               (%wf-set-path resource (car pair)
-                             (%fp-value->json (first result)))))
+          for value = (handler-case
+                          (if (functionp (cdr pair))
+                              (%wf-cql->json
+                               (%wf-cql-evaluate (cdr pair) trigger
+                                                 current vars))
+                              (let ((result (fhirpath:evaluate (cdr pair)
+                                                               environment)))
+                                (if result
+                                    (%fp-value->json (first result))
+                                    :absent)))
+                        (error () :absent))
+          do (unless (eq value :absent)
+               (%wf-set-path resource (car pair) value)))
     resource))
+
+(defun %wf-produce (activity trigger current vars)
+  (flet ((object (element)
+           (unless (hash-table-p element)
+             (error "a cql-produce expression yielded ~a, and every ~
+                     element has to be a tuple or an instance"
+                    (if (cql:nullp element) "null" (type-of element))))
+           (%wf-cql->json element)))
+    (let ((result (%wf-cql-evaluate (wf-activity-produce activity)
+                                    trigger current vars)))
+      (cond ((cql:nullp result) '())
+            ((hash-table-p result) (list (object result)))
+            ((and (vectorp result) (not (stringp result)))
+             (map 'list #'object result))
+            (t (error "a cql-produce expression must evaluate to a ~
+                       tuple or a list of tuples, not ~a"
+                      (type-of result)))))))
 
 (defun %wf-arm-timers (trigger rtype rid rversion depth)
   (dolist (timer (wf-trigger-timers trigger))
@@ -1186,29 +1326,36 @@
             (setf (gethash (wf-input-id input) vars)
                   (%wf-run-input input vars)))
           (unless (%wf-true-p (wf-trigger-applicability trigger)
-                              current vars)
+                              current vars trigger)
             (return-from %wf-react (values :skipped nil nil)))
           (%wf-arm-timers trigger rtype rid rversion depth)
           (unless (wf-trigger-activity trigger)
             (return-from %wf-react (values :logged nil nil)))
           (let* ((activity (wf-trigger-activity trigger))
                  (kind (wf-activity-kind activity))
-                 (json (%json-string (%wf-build activity current vars)))
-                 (doc (jaysimd:parse-document json))
-                 (root (jaysimd:document-root doc))
                  (drift (unless (eql stored-version rversion)
-                          stored-version)))
-            ;; the same validation a client POST passes
-            (%maybe-validate-parsed kind root)
-            (let ((new-id (let ((*workflow-depth* (1+ depth)))
-                            (%ingest-resource doc root kind
-                                              :committed t))))
-              (%wf-write-provenance
-               (format nil "~a/~a" kind new-id)
-               (format nil "~a/~a" rtype rid) rversion plan-url
-               (wf-activity-canonical activity))
-              (values :applied (format nil "~a/~a" kind new-id)
-                      drift))))))))
+                          stored-version))
+                 ;; without cql-produce: one NIL element, so exactly one resource
+                 (elements (if (wf-activity-produce activity)
+                               (%wf-produce activity trigger current vars)
+                               (list nil)))
+                 (written '()))
+            (dolist (element elements)
+              (let* ((json (%json-string (%wf-build activity current vars
+                                                    trigger element)))
+                     (doc (jaysimd:parse-document json))
+                     (root (jaysimd:document-root doc)))
+                ;; the same validation a client POST passes
+                (%maybe-validate-parsed kind root)
+                (let ((new-id (let ((*workflow-depth* (1+ depth)))
+                                (%ingest-resource doc root kind
+                                                  :committed t))))
+                  (%wf-write-provenance
+                   (format nil "~a/~a" kind new-id)
+                   (format nil "~a/~a" rtype rid) rversion plan-url
+                   (wf-activity-canonical activity))
+                  (push (format nil "~a/~a" kind new-id) written))))
+            (values :applied (nreverse written) drift)))))))
 
 (defparameter +workflow-agent+ "FHIRAbend workflow engine")
 
@@ -1281,24 +1428,28 @@
           (gethash "source" audit)
           (%obj "observer" (%obj "display" +workflow-agent+))
           (gethash "entity" audit)
-          (remove nil
-                  (vector (%obj "what"
-                                (%obj "identifier"
-                                      (%obj "system" "http://fhirabend/PlanDefinition"
-                                            "value" plan-url)
-                                      "display" (if (eq action-id :null)
-                                                    plan-url
-                                                    action-id)))
-                          (%obj "what"
-                                (%obj "reference" (format nil "~a/~a" rtype rid)
-                                      "display"
-                                      (format nil "version ~d~@[ (stored ~d)~], ~a"
-                                              rversion drift trigger-kind)))
-                          (when written
-                            (%obj "what"
-                                  (%obj "reference" written
-                                        "display"
-                                        "written by the action"))))))
+          ;; WRITTEN: every resource the action wrote (none for an empty
+          ;; cql-produce fan-out)
+          (concatenate 'vector
+                       (vector (%obj "what"
+                                     (%obj "identifier"
+                                           (%obj "system" "http://fhirabend/PlanDefinition"
+                                                 "value" plan-url)
+                                           "display" (if (eq action-id :null)
+                                                         plan-url
+                                                         action-id)))
+                               (%obj "what"
+                                     (%obj "reference" (format nil "~a/~a" rtype rid)
+                                           "display"
+                                           (format nil "version ~d~@[ (stored ~d)~], ~a"
+                                                   rversion drift trigger-kind))))
+                       (map 'vector
+                            (lambda (reference)
+                              (%obj "what"
+                                    (%obj "reference" reference
+                                          "display"
+                                          "written by the action")))
+                            written)))
     audit))
 
 (defun %wf-cascade-audit-json (plan justification cycle)

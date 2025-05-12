@@ -4,7 +4,9 @@
   (:use #:cl)
   ;; validation runs through schematicl
   (:local-nicknames (#:fhirpath #:schematicl-fhirpath)
-                    (#:fhirprofile #:schematicl-fhirprofile))
+                    (#:fhirprofile #:schematicl-fhirprofile)
+                    ;; the CQL subset the workflow engine evaluates
+                    (#:cql #:schematicl-cql))
   (:export #:start
            #:main
            #:migrate

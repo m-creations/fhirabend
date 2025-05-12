@@ -11,6 +11,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                "cl-sesame" "cl-sesame/provider"
                ;; validation, with its regex evaluator adapters
                "schematicl-fhirprofile"
+               ;; the CQL subset for workflow conditions
+               "schematicl-cql"
                ;; regex ladder: trex first, omrn behind it, ppcre last
                "schematicl-evaluator/trex"
                "schematicl-evaluator/omrn"
