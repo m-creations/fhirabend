@@ -99,6 +99,9 @@
   (kind "" :type string)
   ;; parsed FHIRPath AST, or NIL for an unconditional trigger
   condition
+  ;; the same condition lowered to tape-native code, or NIL when it
+  ;; does not lower whole. See %WF-LOWER-CONDITION.
+  lowered
   ;; the firing PlanDefinition as url or url|version
   (plan-url "" :type string)
   action-id
@@ -194,6 +197,20 @@
          (error (e)
            (fhir-error 422 "workflow definition rejected: ~a is not ~
                             parsable FHIRPath (~a)" where e)))))))
+
+(defparameter +wf-overlay-elements+ '("id" "meta" "reference"))
+
+(defvar *wf-lowering-tally* nil)
+
+(defun %wf-lower-condition (condition rtype)
+  (let ((text (%get condition "expression"))
+        (language (%get condition "language")))
+    (when (and (stringp text)
+               (or (null language) (equal language "text/fhirpath")))
+      (ignore-errors
+       (fhirprofile:compile-condition text text rtype
+                                      :model (%tenant-model)
+                                      :refused-names +wf-overlay-elements+)))))
 
 (defparameter +wf-expression-filter+
   "http://fhirabend.org/StructureDefinition/expression-filter")
@@ -788,9 +805,19 @@
                      (dolist (requirement (%elements (%get trigger "data")))
                        (let ((rtype (%get requirement "type")))
                          (when (stringp rtype)
-                           (let ((copy (copy-wf-trigger compiled)))
+                           (let ((copy (copy-wf-trigger compiled))
+                                 ;; lowering is per resource type
+                                 (lowered
+                                   (when (consp ast)
+                                     (%wf-lower-condition
+                                      (%get trigger "condition") rtype))))
+                             (when (and ast *wf-lowering-tally*)
+                               (if lowered
+                                   (incf (car *wf-lowering-tally*))
+                                   (incf (cdr *wf-lowering-tally*))))
                              (setf (wf-trigger-kind copy) kind
-                                   (wf-trigger-condition copy) ast)
+                                   (wf-trigger-condition copy) ast
+                                   (wf-trigger-lowered copy) lowered)
                              (push copy
                                    (gethash rtype by-type-local))))))))))))))
       ;; the plan compiled whole: merge it in, keeping push order
@@ -810,7 +837,8 @@
             (actions (make-hash-table :test #'equal))
             (activities nil)
             (nodes '())
-            (rows '()))
+            (rows '())
+            (*wf-lowering-tally* (cons 0 0)))
         (when table
           (postmodern:with-connection *db-spec*
             (setf activities (%wf-activity-index)
@@ -831,7 +859,14 @@
                          (~a)~%"
                         (tenant-name tenant) e))))
           ;; the upload check's analysis, for IG-loaded definitions
-          (%wf-degrade-cycles nodes actions by-type))
+          (%wf-degrade-cycles nodes actions by-type)
+          (when (plusp (+ (car *wf-lowering-tally*)
+                          (cdr *wf-lowering-tally*)))
+            (format *error-output*
+                    "~&[workflow] ~a: ~d trigger condition~:p lowered to ~
+                     tape-native code, ~d on the interpreted path~%"
+                    (tenant-name tenant) (car *wf-lowering-tally*)
+                    (cdr *wf-lowering-tally*))))
         (setf (tenant-workflow-actions tenant) actions)
         (setf (tenant-workflow tenant)
               (when (plusp (hash-table-count by-type))
@@ -865,14 +900,12 @@
 
 (defun %wf-cql-value (value)
   (typecase value
-    (hash-table (let ((tuple (make-hash-table
-                              :test #'equal
-                              :size (max 1 (hash-table-count value)))))
+    (hash-table (let ((names '()) (children '()))
                   (maphash (lambda (key child)
-                             (setf (gethash key tuple)
-                                   (%wf-cql-value child)))
+                             (push key names)
+                             (push (%wf-cql-value child) children))
                            value)
-                  tuple))
+                  (cql:make-tuple (nreverse names) (nreverse children))))
     (string value)
     (float (fhirpath:make-fp-decimal (rationalize value)))
     ((and vector (not string)) (map 'simple-vector #'%wf-cql-value value))
@@ -880,13 +913,13 @@
 
 (defun %wf-cql->json (value)
   (cond ((cql:nullp value) :absent)
-        ((hash-table-p value)
+        ((cql:tuplep value)
          (let ((object (make-hash-table :test #'equal)))
-           (maphash (lambda (key child)
-                      (let ((json (%wf-cql->json child)))
-                        (unless (eq json :absent)
-                          (setf (gethash key object) json))))
-                    value)
+           (cql:map-tuple (lambda (key child)
+                            (let ((json (%wf-cql->json child)))
+                              (unless (eq json :absent)
+                                (setf (gethash key object) json))))
+                          value)
            object))
         ((and (vectorp value) (not (stringp value)))
          (remove :absent (map 'simple-vector #'%wf-cql->json value)))
@@ -955,10 +988,13 @@
       (handler-case
           (if (functionp ast)
               (eq t (%wf-cql-evaluate ast trigger current vars))
-              (eq t (fhirpath:boolean-value
-                     (fhirpath:evaluate
-                      ast (fhirpath:make-environment :resource current
-                                                     :vars vars)))))
+              ;; *NULL-ITEMS* NIL: the lowered tier drops null array slots and
+              ;; the two tiers must agree
+              (let ((fhirpath:*null-items* nil))
+                (eq t (fhirpath:boolean-value
+                       (fhirpath:evaluate
+                        ast (fhirpath:make-environment :resource current
+                                                       :vars vars))))))
         (error () nil))))
 
 (defun %wf-vars (current previous)
@@ -1020,19 +1056,31 @@
     (when registry
       (let ((entry (gethash rtype registry)))
         (when entry
-          (let (current vars)
+          (let ((node (when (jaysimd:json-node-p resource)
+                        (jaysimd:json-node-index resource)))
+                tape words strings current vars)
             (loop for trigger across (wf-type-triggers entry)
                   when (%wf-fires-p trigger op)
-                    do (unless vars
-                         (setf current (%wf-materialise resource)
-                               vars (%wf-vars current
-                                              (when previous
-                                                (jaysimd:parse previous)))))
-                       (when (%wf-true-p (wf-trigger-condition trigger)
-                                         current vars trigger)
-                         (incf (svref *workflow-stats* 0))
-                         (%wf-enqueue trigger rtype id version
-                                      previous)))))))))
+                    do (let ((lowered (and node (wf-trigger-lowered trigger))))
+                         (cond
+                           ((and lowered (null tape))
+                            (setf tape (jaysimd:document-tape
+                                        (jaysimd:json-node-document resource))
+                                  words (jaysimd:tape-words tape)
+                                  strings (jaysimd:tape-strings tape)))
+                           ((and (not lowered) (null vars))
+                            (setf current (%wf-materialise resource)
+                                  vars (%wf-vars current
+                                                 (when previous
+                                                   (jaysimd:parse previous))))))
+                         (when (if lowered
+                                   (eq t (funcall (the function lowered)
+                                                  node tape words strings))
+                                   (%wf-true-p (wf-trigger-condition trigger)
+                                               current vars trigger))
+                           (incf (svref *workflow-stats* 0))
+                           (%wf-enqueue trigger rtype id version
+                                        previous))))))))))
 
 (defvar *workflow-worker* nil)
 (defvar *workflow-worker-lock*
@@ -1330,7 +1378,7 @@
 
 (defun %wf-produce (activity trigger current vars)
   (flet ((object (element)
-           (unless (hash-table-p element)
+           (unless (cql:tuplep element)
              (error "a cql-produce expression yielded ~a, and every ~
                      element has to be a tuple or an instance"
                     (if (cql:nullp element) "null" (type-of element))))
@@ -1338,7 +1386,7 @@
     (let ((result (%wf-cql-evaluate (wf-activity-produce activity)
                                     trigger current vars)))
       (cond ((cql:nullp result) '())
-            ((hash-table-p result) (list (object result)))
+            ((cql:tuplep result) (list (object result)))
             ((and (vectorp result) (not (stringp result)))
              (map 'list #'object result))
             (t (error "a cql-produce expression must evaluate to a ~
