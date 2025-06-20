@@ -368,7 +368,7 @@ perf-nightly:
   needs: [fhirabend-image]
   trigger:
     project: $COMPARE_PROJECT
-    branch: kd-perf-matrix
+    branch: main
     # wait for the downstream pipeline; its failure fails the nightly
     strategy: depend
 
@@ -376,7 +376,8 @@ nightly-report:
   stage: report
   rules:
     - <<: *on-nightly
-      when: always
+      # disable job as long as the Zulip side errors
+      when: never
   # python3 builds the webhook's JSON body
   image: ${MIRROR}python:3.11-slim
   dependencies:

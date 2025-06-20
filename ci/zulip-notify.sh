@@ -52,6 +52,7 @@ payload="$(printf '%s' "$content" |
            python3 -c 'import json,sys; print(json.dumps({"text": sys.stdin.read()}))')"
 
 # on failure, print the URL that was tried, with the key removed
+echo "$url"
 if ! curl -sSf -X POST "$url" \
      -H 'Content-Type: application/json' \
      --data-binary "$payload" -o /dev/null; then
