@@ -66,6 +66,93 @@
                              FROM r4.observation WHERE id = $1::uuid"
                             obs-id :single))))))))))
 
+(deftest test-end-to-end-bundle-as-unit ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (setf fhirabend::*validate-writes* t)
+        (unwind-protect
+             (flet ((post (body) (nth-value 0 (curl-rest "POST" "/fhir" body))))
+               ;; bdl-5: an entry with neither resource nor request nor response
+               (multiple-value-bind (status body)
+                   (curl-rest "POST" "/fhir"
+                              "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"fullUrl\":\"urn:uuid:11111111-1111-1111-1111-111111111111\"}]}")
+                 (is (= 422 status))
+                 (is (search "bdl-5" body)))
+               ;; bdl-8: a version-specific fullUrl
+               (multiple-value-bind (status body)
+                   (curl-rest "POST" "/fhir"
+                              "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"fullUrl\":\"http://example.test/fhir/Patient/1/_history/2\",\"resource\":{\"resourceType\":\"Patient\"},\"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}")
+                 (is (= 422 status))
+                 (is (search "bdl-8" body)))
+               ;; Bundle-level structure: an unknown member and a missing required one
+               (is (= 422 (post "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"bogus\":1,\"entry\":[{\"resource\":{\"resourceType\":\"Patient\"},\"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}")))
+               (is (= 422 (post "{\"resourceType\":\"Bundle\",\"entry\":[{\"resource\":{\"resourceType\":\"Patient\"},\"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}")))
+               ;; a conformant transaction still commits
+               (is (= 200 (post "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"fullUrl\":\"urn:uuid:33333333-3333-3333-3333-333333333333\",\"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Unit\"}]},\"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}"))))
+          (setf fhirabend::*validate-writes* nil)))))
+
+(deftest test-end-to-end-bundle-reference-scope ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        ;; dangling urn:uuid: named, with the entry it sits in
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir"
+                       "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                          {\"fullUrl\":\"urn:uuid:44444444-4444-4444-4444-444444444444\",
+                           \"resource\":{\"resourceType\":\"Patient\"},
+                           \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}},
+                          {\"fullUrl\":\"urn:uuid:55555555-5555-5555-5555-555555555555\",
+                           \"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                                         \"code\":{\"text\":\"x\"},
+                                         \"subject\":{\"reference\":\"urn:uuid:99999999-9999-9999-9999-999999999999\"}},
+                           \"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}")
+          (is (= 422 status))
+          (is (search "urn:uuid:99999999-9999-9999-9999-999999999999" body))
+          (is (search "Bundle.entry[1]" body))
+          ;; nothing committed
+          (is (zerop (postmodern:with-connection fhirabend:*db-spec*
+                       (postmodern:query
+                        "SELECT count(*) FROM r4.observation
+                         WHERE j->'subject'->>'reference'
+                               LIKE 'urn:uuid:99999999%'"
+                        :single)))))
+        ;; an absolute fullUrl is a resolution key like any other, and
+        ;; an external http reference is left alone
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir"
+                       "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                          {\"fullUrl\":\"http://example.test/fhir/Patient/1\",
+                           \"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Scope\"}]},
+                           \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}},
+                          {\"fullUrl\":\"urn:uuid:66666666-6666-6666-6666-666666666666\",
+                           \"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                                         \"code\":{\"text\":\"x\"},
+                                         \"subject\":{\"reference\":\"http://example.test/fhir/Patient/1\"},
+                                         \"performer\":[{\"reference\":\"http://nonexistent.invalid/fhir/Practitioner/7\"}]},
+                           \"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}")
+          (is (= 200 status))
+          (let* ((locations (response-locations body))
+                 (obs-id (subseq (second locations)
+                                 (1+ (position #\/ (second locations))))))
+            (is (= 2 (length locations)))
+            (postmodern:with-connection fhirabend:*db-spec*
+              ;; the sibling entry resolved through its absolute fullUrl
+              (is (equal (first locations)
+                         (postmodern:query
+                          "SELECT j->'subject'->>'reference'
+                           FROM r4.observation WHERE id = $1::uuid"
+                          obs-id :single)))
+              ;; the external reference is undecidable, so it stands
+              (is (equal "http://nonexistent.invalid/fhir/Practitioner/7"
+                         (postmodern:query
+                          "SELECT j->'performer'->0->>'reference'
+                           FROM r4.observation WHERE id = $1::uuid"
+                          obs-id :single)))))))))
+
 (deftest test-end-to-end-synthea-bundle ()
   (let ((bundle (first (directory
                         (merge-pathnames "*.json"

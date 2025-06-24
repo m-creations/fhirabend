@@ -59,7 +59,7 @@
 (defun %resource-type (node)
   (%string-member node "resourceType"))
 
-(defun %rewrite-references (node idmap unresolved)
+(defun %rewrite-references (node idmap unresolved &optional entry)
   (case (jaysimd:json-type node)
     (:object
      (let ((members '()))
@@ -75,11 +75,18 @@
                  (cond
                    (new (jaysimd:json-set node "reference" new))
                    ((%local-reference-parts ref)
-                    (setf (gethash ref unresolved) t))))
-               (%rewrite-references value idmap unresolved))))))
+                    (setf (gethash ref unresolved) t))
+                   ((and (> (length ref) 4)
+                         (string-equal "urn:" ref :end2 4))
+                    (fhir-error
+                     422 "unresolvable reference ~a~@[ in ~
+                          Bundle.entry[~d]~]: no fullUrl in this ~
+                          document matches it" ref entry))))
+               (%rewrite-references value idmap unresolved entry))))))
     (:array
      (jaysimd:map-json-array
-      (lambda (element) (%rewrite-references element idmap unresolved))
+      (lambda (element)
+        (%rewrite-references element idmap unresolved entry))
       node))))
 
 (defun %local-reference-parts (ref)
@@ -123,6 +130,10 @@
                (unless (= found wanted)
                  (error "dangling reference(s) to ~a: ~d of ~d targets ~
                          not stored" rtype (- wanted found) wanted))))))
+
+(defun %entry-already-gated (rtype)
+  (declare (ignore rtype))
+  (lambda (tape pos) (declare (ignore tape pos)) t))
 
 (defun %if-match-version (if-match)
   (when if-match
@@ -238,6 +249,10 @@
         (overrides '()))
     (unless (and entries (eq :array (jaysimd:json-type entries)))
       (error "Bundle without entry array"))
+    ;; the Bundle itself is gated over the pristine tape before planning;
+    ;; %ENTRY-ALREADY-GATED keeps the entries from a second validation
+    (let ((fhirprofile:*contained-validator* #'%entry-already-gated))
+      (%maybe-validate-parsed "Bundle" root))
     ;; the gate runs before planning, on the document as the client
     ;; sent it, without the mutation overlay
     (jaysimd:map-json-array
@@ -269,8 +284,9 @@
                                     (when (eq op :update)
                                       (%rbac-stored-equal table
                                                           id))))))))
-    (dolist (p planned)
-      (%rewrite-references (fourth p) idmap unresolved))
+    (loop for p in planned
+          for i from 0
+          do (%rewrite-references (fourth p) idmap unresolved i))
     (prog1
         (postmodern:with-connection *db-spec*
           (postmodern:with-transaction ()

@@ -172,8 +172,10 @@
                        (is (= 401 (curl-rest "GET" "/fhir/Patient" nil
                                              '("Authorization: Bearer tok-labortest")))))
                   (setf fhirabend:*rbac* nil))))
-         ;; cleanup: restore the config dir, drop the tenants
+         ;; cleanup: restore the config dir, drop the tenants and re-wire, so
+         ;; later tests see the original tenants
          (setf fhirabend:*tenants-dir* old-tenants-dir)
+         (fhirabend::%wire-tenants *test-port*)
          (postmodern:with-connection fhirabend:*db-spec*
            (postmodern:query "DROP SCHEMA IF EXISTS labortest CASCADE")
            (postmodern:query "DROP SCHEMA IF EXISTS hotdir CASCADE")
