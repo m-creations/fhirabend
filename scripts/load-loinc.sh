@@ -1,11 +1,14 @@
-#!/usr/bin/env bash
-# Loads LOINC into a running FHIRAbend as a CodeSystem and
-# recompiles the terminology index. Two modes:
+#!/bin/bash
+# Loads LOINC into a running FHIRAbend and recompiles the terminology
+# index. Two modes:
 #
-#   load-loinc.sh /path/to/Loinc.csv [BASE_URL]
-#       A LOINC release table (Loinc.csv or LoincTableCore.csv from
-#       the zip at https://loinc.org; a licensed account is
-#       required). content: complete. Re-run per release.
+#   load-loinc.sh /path/to/Loinc_2.99.zip|Loinc.csv [BASE_URL]
+#       A LOINC release table (the zip from https://loinc.org, or
+#       the Loinc.csv / LoincTableCore.csv inside it; a registered
+#       account is required). The rows go into the term tables via
+#       fhirabend:load-loinc; a stub CodeSystem (content:
+#       not-present) carries the version and the attribution
+#       LOINC's licence requires. Re-run per release.
 #
 #   load-loinc.sh --from-corpus [BASE_URL]
 #       Extracts the LOINC code/display pairs referenced by the
@@ -14,38 +17,70 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="${1:?usage: load-loinc.sh <Loinc.csv|--from-corpus> [BASE_URL]}"
+SRC="${1:?usage: load-loinc.sh <Loinc.csv|release.zip|--from-corpus> [BASE_URL]}"
 BASE_URL="${2:-http://127.0.0.1:8888/fhir}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+COPYRIGHT='This material contains content from LOINC (http://loinc.org). LOINC is copyright © 1995 Regenstrief Institute, Inc. and the Logical Observation Identifiers Names and Codes (LOINC) Committee and is available at no cost under the license at http://loinc.org/license. LOINC® is a registered United States trademark of Regenstrief Institute, Inc.'
+
 if [ "$SRC" = "--from-corpus" ]; then
     python3 "$HERE/gen-loinc-codesystem.py" --from-server "$BASE_URL" \
             > "$WORK/loinc.json"
-else
-    # release version from the file name (Loinc_2.82.zip -> 2.82)
-    VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
-    case "$SRC" in
-        *.zip)
-            # a LOINC release zip: use the main table
-            unzip -o -q -d "$WORK" "$SRC" LoincTable/Loinc.csv
-            SRC="$WORK/LoincTable/Loinc.csv"
-            ;;
-    esac
-    python3 "$HERE/gen-loinc-codesystem.py" --from-csv "$SRC" \
-            ${VERSION:+--version "$VERSION"} > "$WORK/loinc.json"
+    SIZE=$(stat -c%s "$WORK/loinc.json")
+    echo "posting corpus LOINC fragment ($SIZE bytes) ..."
+    STATUS=$(curl -s -o "$WORK/response.json" -w "%{http_code}" \
+                  --data-binary @"$WORK/loinc.json" "$BASE_URL/CodeSystem")
+    if [ "$STATUS" != "201" ]; then
+        echo "ERROR: CodeSystem POST answered $STATUS:" >&2
+        head -c 500 "$WORK/response.json" >&2; echo >&2
+        exit 1
+    fi
+    echo "extracting and recompiling terminology..."
+    curl -s -X POST "$BASE_URL/\$load-terminology"
+    echo
+    exit 0
 fi
 
-SIZE=$(stat -c%s "$WORK/loinc.json")
-echo "posting LOINC CodeSystem ($SIZE bytes) to $BASE_URL/CodeSystem ..."
-STATUS=$(curl -s -o "$WORK/response.json" -w "%{http_code}" \
-              --data-binary @"$WORK/loinc.json" "$BASE_URL/CodeSystem")
-if [ "$STATUS" != "201" ]; then
-    echo "ERROR: CodeSystem POST answered $STATUS:" >&2
-    head -c 500 "$WORK/response.json" >&2; echo >&2
-    exit 1
-fi
+# release version from the file name (Loinc_2.99.zip -> 2.99)
+VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+case "$SRC" in
+    *.zip)
+        unzip -o -q -d "$WORK" "$SRC" 'LoincTable/Loinc*.csv'
+        SRC=$(ls "$WORK"/LoincTable/Loinc.csv \
+                 "$WORK"/LoincTable/LoincTableCore.csv 2>/dev/null | head -1)
+        [ -n "$SRC" ] || { echo "ERROR: no LoincTable/Loinc*.csv in the zip" >&2; exit 1; }
+        ;;
+esac
+
+export PGHOST="${PGHOST:-$(cd "$HERE/../dev" && pwd)/run}"
+OUT=$(sbcl --dynamic-space-size 8192 --non-interactive \
+  --eval '(ql:quickload "fhirabend" :silent t)' \
+  --eval "(multiple-value-bind (count version)
+              (fhirabend:load-loinc \"$SRC\"
+                                    ${VERSION:+:version \"$VERSION\"})
+            (format t \"~&RESULT ~d ~a~%\" count version))")
+echo "$OUT" | tail -3
+VERSION=$(echo "$OUT" | grep -E '^RESULT ' | awk '{print $3}')
+[ -n "$VERSION" ] || { echo "ERROR: loader reported no version" >&2; exit 1; }
+
+python3 - "$VERSION" "$COPYRIGHT" > "$WORK/stub.json" <<'PY'
+import json, sys
+version, copyright = sys.argv[1], sys.argv[2]
+json.dump({"resourceType": "CodeSystem", "url": "http://loinc.org",
+           "version": version, "name": "LOINC", "title": "LOINC",
+           "status": "active", "content": "not-present",
+           "caseSensitive": False, "copyright": copyright},
+          sys.stdout)
+PY
+STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              --data-binary @"$WORK/stub.json" "$BASE_URL/CodeSystem")
+case "$STATUS" in
+    201) echo "stub CodeSystem stored" ;;
+    409) echo "stub CodeSystem already present" ;;
+    *)   echo "ERROR: stub POST answered $STATUS" >&2; exit 1 ;;
+esac
 
 echo "recompiling terminology index..."
-curl -s -X POST "$BASE_URL/\$load-terminology"
+curl -s -X POST "$BASE_URL/\$compile-terminology"
 echo

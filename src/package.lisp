@@ -16,6 +16,7 @@
            #:load-terminology
            #:compile-terminology
            #:load-snomed
+           #:load-loinc
            #:auto-index-report
            #:promote-content-column
            #:*auto-index*

@@ -1,0 +1,27 @@
+# SYNTHETIC fixture, not LOINC content: every code and name below was
+# invented for this test suite. The codes have the LOINC shape
+# (99999-x, a range LOINC does not assign) and the columns are the
+# LoincTableCore.csv layout, so the loader cannot tell it from a real
+# release table. A real release is licensed and never committed.
+"LOINC_NUM","COMPONENT","PROPERTY","TIME_ASPCT","SYSTEM","SCALE_TYP","METHOD_TYP","CLASS","CLASSTYPE","LONG_COMMON_NAME","SHORTNAME","EXTERNAL_COPYRIGHT_NOTICE","STATUS","VersionFirstReleased","VersionLastChanged"
+"99999-1","Fictional analyte A","MCnc","Pt","Ser/Plas","Qn","","CHEM","1","Fictional analyte A [Mass/volume] in Serum or Plasma","Fict A SerPl-mCnc","","ACTIVE","2.90","2.99"
+"99999-2","Fictional analyte B","MCnc","Pt","Ser/Plas","Qn","","CHEM","1","Fictional analyte B, free [Mass/volume] in Serum or Plasma","Fict B SerPl-mCnc","","ACTIVE","2.90","2.99"
+"99999-3","Fictional analyte C","SCnc","Pt","Bld","Qn","","CHEM","1","","Fict C Bld-sCnc","","ACTIVE","2.90","2.99"
+"99999-4","Fictional analyte D","NCnc","Pt","Urine","Qn","","CHEM","1","","","","ACTIVE","2.90","2.99"
+"99999-5","Fictional panel E","-","Pt","Ser/Plas","-","","PANEL.CHEM","2","Fictional panel E ""short form"" in Serum or Plasma","Fict E Pnl SerPl","","ACTIVE","2.90","2.99"
+"99999-6","Fictional observation F","Type","Pt","^Patient","Nom","","SURVEY","1","Fictional observation F reported by patient
+(second line of a wrapped name)","Fict F","","ACTIVE","2.90","2.99"
+"99999-7","Fictional analyte G","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte G [Mass/volume] in Serum","Fict G Ser-mCnc","","TRIAL","2.95","2.99"
+"99999-8","Fictional analyte H","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte H [Mass/volume] in Serum","Fict H Ser-mCnc","","DISCOURAGED","2.80","2.99"
+"99999-9","Fictional analyte I","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte I [Mass/volume] in Serum","Fict I Ser-mCnc","","DEPRECATED","2.70","2.95"
+"99999-10","Fictional analyte J","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte J [Mass/volume] in Serum","Fict J Ser-mCnc","","DEPRECATED","2.70","2.95"
+"99999-11","Fictional microorganism K","Prid","Pt","Isolate","Nom","Culture","MICRO","1","Fictional microorganism K identified in Isolate by Culture","Fict K Islt Cult","","ACTIVE","2.90","2.99"
+"99999-12","Fictional imaging study L","Find","Pt","Chest","Doc","XR","RAD","1","Fictional imaging study L of Chest by X-ray","Fict L Chest XR","","ACTIVE","2.90","2.99"
+"99999-13","Fictional score M","Score","Pt","^Patient","Qn","","SURVEY","1","Fictional score M total score","Fict M Total","Copyright (c) Nobody, an external notice that is not ours","ACTIVE","2.90","2.99"
+"99999-14","Fictional analyte N","ACnc","Pt","CSF","Qn","","CHEM","1","Fictional analyte N [Moles/volume] in Cerebral spinal fluid","Fict N CSF-aCnc","","ACTIVE","2.90","2.99"
+"99999-15","Fictional analyte O","MCnc","24H","Urine","Qn","","CHEM","1","Fictional analyte O [Mass/time] in 24 hour Urine","Fict O 24h Ur-mRate","","ACTIVE","2.90","2.99"
+"99999-16","Fictional analyte P","MCnc","Pt","Ser/Plas","Qn","","CHEM","1","Fictional analyte P, total [Mass/volume] in Serum or Plasma","Fict P SerPl-mCnc","","ACTIVE","2.90","2.99"
+"99999-17","Fictional attribute Q","Type","Pt","^Patient","Nom","","ADMIN","1","Fictional attribute Q of Patient","Fict Q Pt","","ACTIVE","2.90","2.99"
+"99999-18","Fictional analyte R","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte R [Mass/volume] in Serum","Fict R Ser-mCnc","","ACTIVE","2.90","2.99"
+"99999-19","Fictional analyte S","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte S [Mass/volume] in Serum","Fict S Ser-mCnc","","ACTIVE","2.90","2.99"
+"99999-20","Fictional analyte T","MCnc","Pt","Ser","Qn","","CHEM","1","Fictional analyte T [Mass/volume] in Serum","Fict T Ser-mCnc","","ACTIVE","2.90","2.99"

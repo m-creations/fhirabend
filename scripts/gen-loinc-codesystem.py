@@ -1,21 +1,10 @@
 #!/usr/bin/env python3
-import csv
 import json
 import sys
 import urllib.request
 import urllib.parse
 
 LOINC = "http://loinc.org"
-
-
-def concepts_from_csv(path):
-    with open(path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            code = row.get("LOINC_NUM")
-            display = row.get("LONG_COMMON_NAME") or row.get("COMPONENT")
-            if code:
-                yield code, display or ""
 
 
 def concepts_from_server(base_url):
@@ -52,16 +41,10 @@ def concepts_from_server(base_url):
 
 def main():
     mode, arg = sys.argv[1], sys.argv[2]
-    version = sys.argv[4] if (len(sys.argv) > 4
-                              and sys.argv[3] == "--version") else None
-    if mode == "--from-csv":
-        concepts = list(concepts_from_csv(arg))
-        content = "complete"
-    elif mode == "--from-server":
-        concepts = list(concepts_from_server(arg))
-        content = "fragment"
-    else:
+    if mode != "--from-server":
         sys.exit(f"unknown mode {mode}")
+    concepts = list(concepts_from_server(arg))
+    content = "fragment"
     if not concepts:
         sys.exit("no LOINC concepts found")
     cs = {
@@ -73,8 +56,6 @@ def main():
         "content": content,
         "concept": [{"code": c, "display": d} for c, d in concepts],
     }
-    if version:
-        cs["version"] = version
     json.dump(cs, sys.stdout)
     print(f"\n{len(concepts)} LOINC concepts ({content})",
           file=sys.stderr)
