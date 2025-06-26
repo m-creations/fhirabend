@@ -85,7 +85,7 @@
                         (format nil "~a (~a)" (first v) (fourth v)))
                       errors)))
 
-(defvar *gate-stats* (vector 0 0 0 0 0 0))
+(defvar *gate-stats* (vector 0 0 0 0 0 0 0 0))
 
 (defun %gate-schematicl (rtype resource)
   (multiple-value-bind (conformant decided) (%conformant-p resource rtype)
@@ -292,6 +292,205 @@
                   (values nil nil)
                   (values (and (gethash code set) t) t))))))))
 
+(defparameter +base-sd-prefix+ "http://hl7.org/fhir/StructureDefinition/")
+
+(defvar *reference-constraints* (make-hash-table :test #'eq :synchronized t))
+
+(defun %constraint-table (rtype profile-urls)
+  (let ((per-tenant (or (gethash *tenant* *reference-constraints*)
+                        (setf (gethash *tenant* *reference-constraints*)
+                              (make-hash-table :test #'equal
+                                               :synchronized t))))
+        (key (%validator-key rtype profile-urls)))
+    (or (gethash key per-tenant)
+        (setf (gethash key per-tenant)
+              (make-hash-table :test #'equal :synchronized t)))))
+
+(defun %target-alternative (url)
+  (let ((tail (and (> (length url) (length +base-sd-prefix+))
+                   (string= +base-sd-prefix+ url
+                            :end2 (length +base-sd-prefix+))
+                   (subseq url (length +base-sd-prefix+)))))
+    (if (and tail (or (gethash tail *resource-types*)
+                      (member tail '("Resource" "DomainResource")
+                              :test #'equal)))
+        (cons tail nil)
+        (let ((profile (%schematicl-profile url)))
+          (when profile (cons (fhirprofile:profile-base profile) url))))))
+
+(defun %build-element-constraint (path profile-urls)
+  (let ((sets '()))
+    (flet ((add (urls)
+             (let ((alternatives
+                     (loop for url in urls
+                           for alternative = (%target-alternative url)
+                           unless alternative do (return nil)
+                             collect alternative)))
+               (when alternatives (push alternatives sets)))))
+      (add (ignore-errors
+            (fhirpath:element-target-profiles (%tenant-model) path)))
+      (dolist (url profile-urls)
+        (let ((profile (%schematicl-profile url)))
+          (when profile
+            (multiple-value-bind (urls source)
+                (fhirprofile:element-target-profiles path :profile profile)
+              ;; :MODEL restates the base set, which ADD already has
+              (when (eq source :profile) (add urls)))))))
+    (or sets :none)))
+
+(defun %element-constraint (table path profile-urls)
+  (multiple-value-bind (cached presentp) (gethash path table)
+    (cond (presentp (unless (eq cached :none) cached))
+          (t (let ((built (%build-element-constraint path profile-urls)))
+               (setf (gethash path table) built)
+               (unless (eq built :none) built))))))
+
+(defun %reference-constraint-table (node)
+  (when *validate-writes*
+    (let ((rtype (%resource-type node)))
+      (when rtype
+        (let ((urls (%declared-profiles node)))
+          (values (%constraint-table rtype urls) urls))))))
+
+(defun %target-type-matches-p (expected actual)
+  (or (equal expected actual)
+      ;; Reference(Any) is spelled as a target of Resource
+      (equal expected "Resource")
+      (equal expected "DomainResource")))
+
+(defun %check-reference-target (constraint path reference target-type)
+  (let ((pending '()))
+    (incf (svref *gate-stats* 6))
+    (dolist (set constraint)
+      (let ((matching (remove-if-not
+                       (lambda (alternative)
+                         (%target-type-matches-p (car alternative)
+                                                 target-type))
+                       set)))
+        (cond ((null matching)
+               (incf (svref *gate-stats* 7))
+               (fhir-error 422 "~a: reference to ~a, but the element ~
+                                may only point at ~{~a~^, ~}"
+                           path reference
+                           (remove-duplicates (mapcar #'car set)
+                                              :test #'equal)))
+              ((notany (lambda (alternative) (null (cdr alternative)))
+                       matching)
+               (push (mapcar #'cdr matching) pending)))))
+    pending))
+
+(defun %claim-satisfied-p (required declared)
+  (some (lambda (url) (member url declared :test #'equal)) required))
+
+(defun %check-stored-claims (rtype rows claims)
+  (let ((profiles (make-hash-table :test #'equal)))
+    (loop for (id json) in rows
+          do (setf (gethash id profiles)
+                   (when json
+                     (loop for url in (%elements
+                                       (ignore-errors (jaysimd:parse json)))
+                           when (stringp url) collect url))))
+    (dolist (claim claims)
+      (destructuring-bind (kind reference path required) claim
+        (when (eq kind :stored)
+          (multiple-value-bind (ctype id) (%local-reference-parts reference)
+            (when (equal ctype rtype)
+              (unless (%claim-satisfied-p required (gethash id profiles))
+                (incf (svref *gate-stats* 7))
+                (fhir-error 422 "~a: ~a does not claim ~{~a~^ or ~}, ~
+                                 which the element requires"
+                            path reference required)))))))))
+
+(defun %check-bundle-claims (claims planned)
+  (when claims
+   (let ((by-location (make-hash-table :test #'equal))
+         ;; several references usually name the same entry, and reading
+         ;; meta.profile off a planned entry goes through the overlay
+         (declared (make-hash-table :test #'equal)))
+    (dolist (plan planned)
+      (setf (gethash (fifth plan) by-location) plan))
+    (dolist (claim claims)
+      (destructuring-bind (kind location path required) claim
+        (when (eq kind :bundle)
+          (let* ((plan (gethash location by-location))
+                 (resource (fourth plan)))
+            (when (and resource
+                       (not (%claim-satisfied-p
+                             required
+                             (multiple-value-bind (cached presentp)
+                                 (gethash location declared)
+                               (if presentp
+                                   cached
+                                   (setf (gethash location declared)
+                                         (%declared-profiles resource)))))))
+              (%validate-entry-against-profile resource required
+                                               path location)))))))))
+
+(defun %validate-entry-against-profile (resource required path location)
+  (let* ((url (find-if #'%schematicl-profile required))
+         (profile (and url (%schematicl-profile url))))
+    (unless profile
+      (incf (svref *gate-stats* 7))
+      (fhir-error 422 "~a: ~a claims none of ~{~a~^, ~}, and none of ~
+                       those profiles is available on this endpoint"
+                  path location required))
+    (let ((errors (remove-if-not
+                   (lambda (issue)
+                     (eq :error (fhirprofile:issue-severity issue)))
+                   (fhirprofile:validate-resource
+                    (if (jaysimd:json-node-p resource)
+                        (jaysimd:json-value resource)
+                        resource)
+                    :model (%tenant-model) :profile profile))))
+      (when errors
+        (incf (svref *gate-stats* 7))
+        (fhir-error 422 "~a: ~a does not conform to ~a, which the ~
+                         element requires (~a)"
+                    path location url
+                    (fhirprofile:issue-message (first errors)))))))
+
+(defun %bundle-scope-map ()
+  (or (cdr *bundle-scope*)
+      (setf (cdr *bundle-scope*)
+            (let ((map (make-hash-table :test #'equal)))
+              (jaysimd:map-json-array
+               (lambda (entry)
+                 (let ((url (%string-member entry "fullUrl"))
+                       (resource (and (eq :object (jaysimd:json-type entry))
+                                      (jaysimd:json-get entry "resource"))))
+                   (when (and url resource)
+                     (setf (gethash url map) resource)
+                     ;; a RESTful fullUrl also answers to its relative Type/id form
+                     (let* ((slash (position #\/ url :from-end t))
+                            (previous (and slash
+                                           (position #\/ url :from-end t
+                                                             :end slash))))
+                       (when previous
+                         (setf (gethash (subseq url (1+ previous)) map)
+                               resource))))))
+               (car *bundle-scope*))
+              map))))
+
+(defun %resolve-reference-target (reference context)
+  (declare (ignore context))
+  (let ((sibling (and *bundle-scope* (gethash reference (%bundle-scope-map)))))
+    (cond
+      (sibling (values (jaysimd:json-value sibling) :resolved))
+      (t
+       (multiple-value-bind (rtype id) (%local-reference-parts reference)
+         (cond
+           ((and rtype (%uuid-string-p id))
+            (let ((*rbac* nil))
+              (handler-case (values (%stored-resource rtype id) :resolved)
+                (fhir-error () (values nil :missing))
+                (error () (values nil :unknown)))))
+           ((and (> (length reference) 4)
+                 (string-equal "urn:" reference :end2 4))
+            (values nil :missing))
+           (t (values nil :unknown))))))))
+
+(setf fhirprofile:*reference-resolver* #'%resolve-reference-target)
+
 (defvar *validate-profiles* t)
 
 (defun preseed-validation-caches ()
@@ -375,10 +574,12 @@
   (format stream
           "~&[gate] ~d compiled-accept, ~d compiled-reject, ~d ~
            interpreted (~d validator-not-built, ~d not-a-node), ~
+           ~d reference-target check~:p (~d rejected), ~
            ~,1fs interpreting, ~d validator~:p built in ~,1fs~%"
           (svref *gate-stats* 0) (svref *gate-stats* 1)
           (svref *gate-stats* 2) (svref *gate-stats* 5)
           (svref *gate-stats* 4)
+          (svref *gate-stats* 6) (svref *gate-stats* 7)
           (/ (svref *gate-stats* 3) internal-time-units-per-second)
           (car *validator-compiles*)
           (/ (cdr *validator-compiles*) internal-time-units-per-second))

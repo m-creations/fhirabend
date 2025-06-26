@@ -81,6 +81,15 @@
                         "content_text"
                         "jsonb_path_query_array(j, '$.** ? (@.type() == \"string\")')::text"))))))
 
+(defun %profile-index-candidate (rtype)
+  (let ((table (gethash rtype *resource-types*)))
+    (when table
+      (let ((name (format nil "~a_metaprofile_gin" table)))
+        (%make-index-candidate
+         :name name :schema *schema* :table table
+         :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" USING gin ((j->'meta'->'profile') jsonb_path_ops)"
+                      name *schema* table))))))
+
 (defun %maintenance-connection ()
   (destructuring-bind (db user password host &key (port 5432)
                        &allow-other-keys)

@@ -59,35 +59,72 @@
 (defun %resource-type (node)
   (%string-member node "resourceType"))
 
-(defun %rewrite-references (node idmap unresolved &optional entry)
-  (case (jaysimd:json-type node)
-    (:object
-     (let ((members '()))
-       (jaysimd:map-json-object
-        (lambda (key value) (push (cons key value) members))
-        node)
-       (dolist (member (nreverse members))
-         (destructuring-bind (key . value) member
-           (if (and (equal key "reference")
-                    (eq :string (jaysimd:json-type value)))
-               (let* ((ref (jaysimd:json-value value))
-                      (new (gethash ref idmap)))
-                 (cond
-                   (new (jaysimd:json-set node "reference" new))
-                   ((%local-reference-parts ref)
-                    (setf (gethash ref unresolved) t))
-                   ((and (> (length ref) 4)
-                         (string-equal "urn:" ref :end2 4))
-                    (fhir-error
-                     422 "unresolvable reference ~a~@[ in ~
-                          Bundle.entry[~d]~]: no fullUrl in this ~
-                          document matches it" ref entry))))
-               (%rewrite-references value idmap unresolved entry))))))
-    (:array
-     (jaysimd:map-json-array
-      (lambda (element)
-        (%rewrite-references element idmap unresolved entry))
-      node))))
+(defun %dotted-path (reversed)
+  (let* ((length (loop for segment in reversed
+                       sum (1+ (length segment))))
+         (path (make-string (1- length)))
+         (position (1- length)))
+    (loop for (segment . more) on reversed
+          do (decf position (length segment))
+             (replace path segment :start1 position)
+             (when more (setf (char path (decf position)) #\.)))
+    path))
+
+(defvar *bundle-scope* nil)
+
+(defun %rewrite-references (node idmap unresolved &optional entry claims)
+  (multiple-value-bind (table profile-urls)
+      (and claims (%reference-constraint-table node))
+    (labels
+        ((note (reference reversed target-type kind key)
+           (let* ((path (%dotted-path reversed))
+                  (constraint (%element-constraint table path profile-urls)))
+             (when constraint
+               (dolist (required (%check-reference-target
+                                  constraint path reference target-type))
+                 (push (list kind key path required) (car claims))))))
+         (walk (node path)
+           (case (jaysimd:json-type node)
+             (:object
+              (let ((members '()))
+                (jaysimd:map-json-object
+                 (lambda (key value) (push (cons key value) members))
+                 node)
+                (dolist (member (nreverse members))
+                  (destructuring-bind (key . value) member
+                    (cond
+                      ((and (equal key "reference")
+                            (eq :string (jaysimd:json-type value)))
+                       (let* ((ref (jaysimd:json-value value))
+                              (new (gethash ref idmap)))
+                         (cond
+                           (new
+                            (jaysimd:json-set node "reference" new)
+                            (when table
+                              (note ref path (%local-reference-parts new)
+                                    :bundle new)))
+                           (t
+                            (let ((ltype (%local-reference-parts ref)))
+                              (cond
+                                (ltype
+                                 (setf (gethash ref unresolved) t)
+                                 (when table
+                                   (note ref path ltype :stored ref)))
+                                ((and (> (length ref) 4)
+                                      (string-equal "urn:" ref :end2 4))
+                                 (fhir-error
+                                  422 "unresolvable reference ~a~@[ in ~
+                                       Bundle.entry[~d]~]: no fullUrl in ~
+                                       this document matches it"
+                                  ref entry))))))))
+                      ;; only objects and arrays can carry a reference
+                      ((member (jaysimd:json-type value) '(:object :array))
+                       (walk value (and table (cons key path)))))))))
+             (:array
+              (jaysimd:map-json-array
+               (lambda (element) (walk element path))
+               node)))))
+      (walk node (and table (list (%resource-type node)))))))
 
 (defun %local-reference-parts (ref)
   (let ((slash (position #\/ ref)))
@@ -108,8 +145,12 @@
                         (char= ch #\-)
                         (digit-char-p ch 16)))))
 
-(defun %check-external-references (unresolved)
-  (let ((by-type (make-hash-table :test #'equal)))
+(defun %check-external-references (unresolved &optional claims)
+  (let ((by-type (make-hash-table :test #'equal))
+        (claimed (make-hash-table :test #'equal)))
+    (dolist (claim claims)
+      (when (eq :stored (first claim))
+        (setf (gethash (%local-reference-parts (second claim)) claimed) t)))
     (loop for ref being the hash-keys of unresolved
           do (multiple-value-bind (rtype id) (%local-reference-parts ref)
                ;; non-uuid ids cannot exist in our tables: dangling
@@ -118,18 +159,34 @@
                (push id (gethash rtype by-type))))
     (loop for rtype being the hash-keys of by-type
             using (hash-value ids)
-          do (let* ((found (postmodern:query
-                            (format nil "SELECT count(*) FROM ~a ~
-                                         WHERE id = ANY($1::uuid[])"
-                                    (%qtable (gethash rtype
-                                                      *resource-types*)))
-                            (coerce (remove-duplicates ids :test #'equal)
-                                    'vector)
-                            :single))
-                    (wanted (length (remove-duplicates ids :test #'equal))))
+          do (let* ((wanted-ids (remove-duplicates ids :test #'equal))
+                    (wanted (length wanted-ids))
+                    (table (%qtable (gethash rtype *resource-types*)))
+                    (parameter (coerce wanted-ids 'vector))
+                    (rows (when (gethash rtype claimed)
+                            (postmodern:query
+                             (format nil "SELECT id::text, ~
+                                                 j->'meta'->'profile' ~
+                                          FROM ~a ~
+                                          WHERE id = ANY($1::uuid[])"
+                                     table)
+                             parameter)))
+                    (found (if (gethash rtype claimed)
+                               (length rows)
+                               (postmodern:query
+                                (format nil "SELECT count(*) FROM ~a ~
+                                             WHERE id = ANY($1::uuid[])"
+                                        table)
+                                parameter :single))))
+               ;; existence first: a dangling target has no claims to compare
                (unless (= found wanted)
                  (error "dangling reference(s) to ~a: ~d of ~d targets ~
-                         not stored" rtype (- wanted found) wanted))))))
+                         not stored" rtype (- wanted found) wanted))
+               (when (gethash rtype claimed)
+                 ;; a table whose claims are read proposes the expression index that
+                 ;; _profile search needs
+                 (%note-index-candidate (%profile-index-candidate rtype))
+                 (%check-stored-claims rtype rows claims))))))
 
 (defun %entry-already-gated (rtype)
   (declare (ignore rtype))
@@ -243,29 +300,32 @@
   (let ((entries (jaysimd:json-get root "entry"))
         (idmap (make-hash-table :test #'equal))
         (unresolved (make-hash-table :test #'equal))
+        (claims (list '()))
         (planned '())
         ;; the cascade-cycle overrides this bundle's definitions rely on are
         ;; audited after the commit
         (overrides '()))
     (unless (and entries (eq :array (jaysimd:json-type entries)))
       (error "Bundle without entry array"))
-    ;; the Bundle itself is gated over the pristine tape before planning;
-    ;; %ENTRY-ALREADY-GATED keeps the entries from a second validation
-    (let ((fhirprofile:*contained-validator* #'%entry-already-gated))
-      (%maybe-validate-parsed "Bundle" root))
-    ;; the gate runs before planning, on the document as the client
-    ;; sent it, without the mutation overlay
-    (jaysimd:map-json-array
-     (lambda (entry)
-       (when (eq :object (jaysimd:json-type entry))
-         (let* ((resource (jaysimd:json-get entry "resource"))
-                (rtype (%resource-type resource)))
-           ;; entries without resourceType fail in %plan-entry
-           (when rtype
-             (let ((override (%guard-workflow-parsed rtype resource)))
-               (when override (push override overrides)))
-             (%maybe-validate-parsed rtype resource)))))
-     entries)
+    ;; the Bundle itself is gated over the pristine tape before planning,
+    ;; entries excepted (%ENTRY-ALREADY-GATED); one resolution scope lets
+    ;; resolve() see the sibling entries, not just the store
+    (let ((*bundle-scope* (cons entries nil)))
+      (let ((fhirprofile:*contained-validator* #'%entry-already-gated))
+        (%maybe-validate-parsed "Bundle" root))
+      ;; the gate runs before planning, on the document as the client
+      ;; sent it, without the mutation overlay
+      (jaysimd:map-json-array
+       (lambda (entry)
+         (when (eq :object (jaysimd:json-type entry))
+           (let* ((resource (jaysimd:json-get entry "resource"))
+                  (rtype (%resource-type resource)))
+             ;; entries without resourceType fail in %plan-entry
+             (when rtype
+               (let ((override (%guard-workflow-parsed rtype resource)))
+                 (when override (push override overrides)))
+               (%maybe-validate-parsed rtype resource)))))
+       entries))
     (jaysimd:map-json-array
      (lambda (entry) (push (%plan-entry entry idmap) planned))
      entries)
@@ -286,11 +346,13 @@
                                                           id))))))))
     (loop for p in planned
           for i from 0
-          do (%rewrite-references (fourth p) idmap unresolved i))
+          do (%rewrite-references (fourth p) idmap unresolved i claims))
+    ;; sibling targets are decided in memory, before the transaction opens
+    (%check-bundle-claims (car claims) planned)
     (prog1
         (postmodern:with-connection *db-spec*
           (postmodern:with-transaction ()
-            (%check-external-references unresolved)
+            (%check-external-references unresolved (car claims))
             (loop for p in planned
                   collect (cons (%store-plan p) (fifth p)))))
       ;; a bundle may carry definitions too
@@ -307,19 +369,26 @@
         (plan (%rbac-plan rtype))
         (id (%v4-uuid))
         (idmap (make-hash-table :test #'equal))
-        (unresolved (make-hash-table :test #'equal)))
+        (unresolved (make-hash-table :test #'equal))
+        (claims (list '())))
     (%rbac-require plan :create rtype)
     (%rbac-validate-write plan rtype root)
     (jaysimd:json-set root "id" id)
+    ;; before the stamp overwrites meta: the walk reads the declared
+    ;; profiles to find the narrowed reference elements
+    (%rewrite-references root idmap unresolved nil claims)
     ;; stamp ingestion metadata through the overlay, without
-    ;; materialising the document
-    (jaysimd:json-set root "meta"
-                      (let ((meta (make-hash-table :test #'equal)))
-                        (setf (gethash "source" meta) "fhirabend")
-                        meta))
-    (%rewrite-references root idmap unresolved)
+    ;; materialising the document; meta.profile is kept
+    (let ((profiles (%declared-profiles root)))
+      (jaysimd:json-set root "meta"
+                        (let ((meta (make-hash-table :test #'equal)))
+                          (setf (gethash "source" meta) "fhirabend")
+                          (when profiles
+                            (setf (gethash "profile" meta)
+                                  (coerce profiles 'vector)))
+                          meta)))
     (flet ((store ()
-             (%check-external-references unresolved)
+             (%check-external-references unresolved (car claims))
              (postmodern:query
               (format nil "INSERT INTO ~a (id, j) ~
                            VALUES ($1, binary_jsonb($2))" (%qtable table))
@@ -453,13 +522,14 @@
          (body-type (%resource-type root))
          (expected (%if-match-version *request-if-match*))
          (idmap (make-hash-table :test #'equal))
-         (unresolved (make-hash-table :test #'equal)))
+         (unresolved (make-hash-table :test #'equal))
+         (claims (list '())))
     (unless (equal body-type rtype)
       (fhir-error 400 "resourceType ~a does not match URL type ~a"
                   body-type rtype))
     (%rbac-require plan :update rtype)
     (jaysimd:json-set root "id" id)
-    (%rewrite-references root idmap unresolved)
+    (%rewrite-references root idmap unresolved nil claims)
     (postmodern:with-connection *db-spec*
       ;; runs on the connection: a violating element is tolerated when it
       ;; round-trips the stored value
@@ -467,7 +537,7 @@
         (%rbac-validate-write plan rtype root
                               (%rbac-stored-equal table id)))
       (postmodern:with-transaction ()
-        (%check-external-references unresolved)
+        (%check-external-references unresolved (car claims))
         (let* (;; %previous is read before the UPDATE
                ;; overwrites it, and only for a type some trigger
                ;; compares old against new
