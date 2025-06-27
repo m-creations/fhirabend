@@ -101,8 +101,8 @@
       (postmodern:with-connection *db-spec*
         (let ((system-id (%ensure-uri +snomed-uri+ version
                                       "SNOMED CT" "active")))
-          (dolist (table '("term_refset" "term_rel" "term_edge"
-                           "term_concept"))
+          (dolist (table '("term_property" "term_refset" "term_rel"
+                           "term_edge" "term_concept"))
             (%dynamic-query
              (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
                      *schema* table)

@@ -13,6 +13,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                "schematicl-fhirprofile"
                ;; the CQL subset for workflow conditions
                "schematicl-cql"
+               ;; UCUM engine for http://unitsofmeasure.org
+               "schematicl-ucum"
                ;; regex ladder: trex first, omrn behind it, ppcre last
                "schematicl-evaluator/trex"
                "schematicl-evaluator/omrn"

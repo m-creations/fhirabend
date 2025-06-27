@@ -28,6 +28,14 @@
     (is (= 200 status))
     (and (search "\"valueBoolean\":true" body) t)))
 
+(defun %loinc-property-count (version)
+  (postmodern:with-connection fhirabend::*db-spec*
+    (postmodern:query
+     "SELECT count(*) FROM r4.term_property p JOIN r4.term_uri u
+       ON u.id = p.system_id
+       WHERE u.uri = 'http://loinc.org' AND u.version = $1"
+     version :single)))
+
 (defun %loinc-concept-count (version)
   (postmodern:with-connection fhirabend::*db-spec*
     (postmodern:query
@@ -101,6 +109,37 @@
           (is (plusp (fhirabend:compile-terminology)))
           (is (equal "Fictional analyte A, edited"
                      (%lookup-display loinc "99999-1")))
+          ;; the property columns land in term_property and a
+          ;; SCALE_TYP = DOC compose reads them, case-insensitively
+          (is (= (* 18 3) (%loinc-property-count version)))
+          (let ((vs-url (format nil "http://example.org/vs-loinc-doc~d"
+                                (get-universal-time))))
+            (is (= 201 (curl-rest "POST" "/fhir/ValueSet"
+                                  (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\",\"version\":\"~a\",\"filter\":[{\"property\":\"SCALE_TYP\",\"op\":\"=\",\"value\":\"DOC\"}]}]}}"
+                                          vs-url loinc version))))
+            ;; exactly the one Doc-scale code of the fixture
+            (multiple-value-bind (status body)
+                (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a"
+                                         (url-encode vs-url)))
+              (is (= 200 status))
+              (is (= 1 (fetch-total body)))
+              (is (search "\"code\":\"99999-12\"" body)))
+            (flet ((in-vs (code)
+                     (multiple-value-bind (status body)
+                         (curl-rest "GET" (format nil "/fhir/ValueSet/$validate-code?url=~a&system=~a&code=~a"
+                                                  (url-encode vs-url)
+                                                  (url-encode loinc) code))
+                       (is (= 200 status))
+                       (and (search "\"valueBoolean\":true" body) t))))
+              (is (in-vs "99999-12"))
+              (is (not (in-vs "99999-1"))))
+            ;; a property the system does not store is refused by name
+            (multiple-value-bind (status body)
+                (curl-rest "POST" "/fhir/ValueSet"
+                           (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a-noprop\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\",\"version\":\"~a\",\"filter\":[{\"property\":\"NO_SUCH_COLUMN\",\"op\":\"=\",\"value\":\"x\"}]}]}}"
+                                   vs-url loinc version))
+              (is (= 400 status))
+              (is (search "NO_SUCH_COLUMN" body))))
           ;; leave the shared tenant terminology as it was
           (postmodern:with-connection fhirabend::*db-spec*
             (fhirabend::%remove-term-system loinc version))

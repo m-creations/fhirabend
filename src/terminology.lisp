@@ -84,6 +84,22 @@
                (%walk-cs-concepts children code collect)))))))
    array))
 
+(defun %term-property-ddl (schema)
+  (postmodern:query
+   (format nil "CREATE TABLE IF NOT EXISTS ~a.term_property (~
+                  system_id integer NOT NULL ~
+                    REFERENCES ~a.term_uri(id), ~
+                  code text NOT NULL, ~
+                  property text NOT NULL, ~
+                  value text NOT NULL, ~
+                  PRIMARY KEY (system_id, code, property))"
+           schema schema))
+  ;; the filter query is (system, property, value) -> codes
+  (postmodern:query
+   (format nil "CREATE INDEX IF NOT EXISTS term_property_value_idx ~
+                ON ~a.term_property (system_id, property, lower(value))"
+           schema)))
+
 (defun %ensure-uri (uri version name status)
   (caar (%dynamic-query
          (format nil "INSERT INTO ~a.term_uri (uri, version, name, status) ~
@@ -122,8 +138,8 @@
     (when (and url concepts
                (eq :array (jaysimd:json-type concepts)))
       (let ((system-id (%ensure-uri url version name status)))
-        (dolist (table '("term_refset" "term_rel" "term_edge"
-                         "term_concept"))
+        (dolist (table '("term_property" "term_refset" "term_rel"
+                         "term_edge" "term_concept"))
           (%dynamic-query
            (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
                    *schema* table)
@@ -155,8 +171,8 @@
          (list url (or version "")))))
 
 (defun %remove-term-system (url version)
-  (dolist (table '("term_refset" "term_rel" "term_edge"
-                   "term_concept"))
+  (dolist (table '("term_property" "term_refset" "term_rel"
+                   "term_edge" "term_concept"))
     (%dynamic-query
      (format nil "DELETE FROM ~a.~a t USING ~a.term_uri u ~
                   WHERE t.system_id = u.id ~
@@ -806,6 +822,28 @@
                    (< (aref entries descendant)
                       (aref (term-index-exits index) ancestor))))))))
 
+(defun %term-property-codes (system-id property value)
+  (postmodern:with-connection *db-spec*
+    (let ((codes (mapcar #'first
+                         (%dynamic-query
+                          (format nil "SELECT code FROM ~a.term_property ~
+                                       WHERE system_id = $1 ~
+                                         AND property = $2 ~
+                                         AND lower(value) = lower($3)"
+                                  *schema*)
+                          (list system-id property value)))))
+      (or codes
+          (progn
+            (unless (%dynamic-query
+                     (format nil "SELECT 1 FROM ~a.term_property ~
+                                  WHERE system_id = $1 AND property = $2 ~
+                                  LIMIT 1" *schema*)
+                     (list system-id property))
+              (fhir-error 400 "unsupported ValueSet filter ~a =: the ~
+                               system stores no such property"
+                          property))
+            '())))))
+
 (defun %term-required (query-alist name)
   (or (cdr (assoc name query-alist :test #'equal))
       (fhir-error 400 "missing parameter ~a" name)))
@@ -827,16 +865,42 @@
                  (:code (format s "{\"name\":\"~a\",\"valueCode\":\"~a\"}"
                                 name (%json-escape v)))
                  (:boolean (format s "{\"name\":\"~a\",\"valueBoolean\":~a}"
-                                   name (if v "true" "false"))))))
+                                   name (if v "true" "false")))
+                 ;; a resource-valued parameter, V already JSON text
+                 (:resource (format s "{\"name\":\"~a\",\"resource\":~a}"
+                                    name v)))))
     (write-string "]}" s)))
 
-(defun %term-lookup (query)
+(defun %issues-outcome (severity text &optional expression)
+  (format nil "{\"resourceType\":\"OperationOutcome\",\"issue\":~
+               [{\"severity\":\"~a\",\"code\":\"invalid\",~
+                 \"details\":{\"text\":\"~a\"}~
+                 ~@[,\"expression\":[\"~a\"]~]}]}"
+          severity (%json-escape text) expression))
+
+(defparameter +ucum-uri+ "http://unitsofmeasure.org")
+
+(defun %ucum-uri-p (system)
+  (equal +ucum-uri+ (%parse-canonical system)))
+
+(defun %term-lookup (params)
   (let* ((index (%require-index))
-         (params (%parse-query-string query))
          (system (%term-required params "system"))
          (version (cdr (assoc "version" params :test #'equal)))
          (code (%term-required params "code"))
          (slot (%term-slot index system code version)))
+    (when (and (null slot) (%ucum-uri-p system))
+      ;; the canonical form is the only display a unit term has
+      (multiple-value-bind (valid message) (ucum:validate-unit code)
+        (unless valid
+          (fhir-error 404 "~a is not a valid UCUM unit: ~a" code message))
+        (return-from %term-lookup
+          (list :status 200 :reason "OK"
+                :headers *fhir-content-type*
+                :body (%parameters-json
+                       "name" '(:string . "UCUM")
+                       "display" (cons :string
+                                       (ucum:canonical-form code)))))))
     (unless slot
       (fhir-error 404 "code ~a not found in system ~a" code system))
     (list :status 200 :reason "OK"
@@ -850,9 +914,8 @@
                  "display" (cons :string
                                  (aref (term-index-displays index) slot))))))
 
-(defun %term-subsumes (query)
+(defun %term-subsumes (params)
   (let* ((index (%require-index))
-         (params (%parse-query-string query))
          (system (%term-required params "system"))
          (version (cdr (assoc "version" params :test #'equal)))
          (code-a (%term-required params "codeA"))
@@ -878,24 +941,36 @@
                               "subsumed-by")
                              (t "not-subsumed")))))))
 
-(defun %term-validate-code (rtype query)
+(defun %term-validate-code (rtype params &optional inline)
   (let* ((index (%require-index))
-         (params (%parse-query-string query))
-         (url (%term-required params "url"))
+         (url (if inline
+                  (or (cdr (assoc "url" params :test #'equal))
+                      (%string-member inline "url"))
+                  (%term-required params "url")))
          (version (cdr (assoc "version" params :test #'equal)))
          (code (%term-required params "code")))
-    (multiple-value-bind (result display)
+    (multiple-value-bind (result display message undecided)
         (if (equal rtype "CodeSystem")
             (let ((slot (%term-slot index url code version)))
-              (values (and slot t)
-                      (and slot (aref (term-index-displays index) slot))))
+              (cond (slot (values t (aref (term-index-displays index) slot)))
+                    ;; miss path: UCUM is decided by the engine, not by loaded content
+                    ((%ucum-uri-p url)
+                     (multiple-value-bind (valid message)
+                         (ucum:validate-unit code)
+                       (values valid
+                               (and valid (ucum:canonical-form code))
+                               message)))
+                    (t (values nil nil))))
             ;; ValueSet: membership in the computed expansion. A versionless
             ;; coding matches under any loaded version of its system.
             (let ((system (%term-required params "system"))
                   (sys-version (cdr (assoc "systemVersion" params
                                            :test #'equal))))
-              (multiple-value-bind (bits literals)
-                  (%valueset-bitset index url :version version)
+              (multiple-value-bind (bits literals unloaded)
+                  (if inline
+                      (%compose-bitset index inline
+                                       (or url "the supplied ValueSet"))
+                      (%valueset-bitset index url :version version))
                 (multiple-value-bind (uri piped) (%parse-canonical system)
                   (let* ((pin (or piped sys-version))
                          (slot
@@ -905,21 +980,79 @@
                                      for s = (%slot-of index id code)
                                      when (and s (plusp (sbit bits s)))
                                        return s
-                                     finally (return (%term-slot index uri code))))))
-                    (values (or (and slot (plusp (sbit bits slot)))
-                                (and (find (list uri code) literals
-                                           :test #'equal)
-                                     t))
-                            (and slot
-                                 (aref (term-index-displays index)
-                                       slot))))))))
-      (list :status 200 :reason "OK"
-            :headers *fhir-content-type*
-            :body (if result
-                      (%parameters-json "result" '(:boolean . t)
-                                        "display" (cons :string
-                                                        (or display "")))
-                      (%parameters-json "result" '(:boolean . nil)))))))
+                                     finally (return (%term-slot index uri code)))))
+                         (member-p (or (and slot (plusp (sbit bits slot)))
+                                       (and (find (list uri code) literals
+                                                  :test #'equal)
+                                            t))))
+                    ;; nothing of this coding's system is loaded and the compose named
+                    ;; it: membership is undecidable, not false
+                    (let ((undecided
+                            (and (not member-p)
+                                 (null (gethash uri (term-index-uri-index
+                                                     index)))
+                                 unloaded
+                                 (find uri unloaded :test #'equal)
+                                 (format nil "~a is not loaded: the ~
+                                              expansion of ~a is ~
+                                              unclosed over it and ~
+                                              membership of ~a was ~
+                                              not decided"
+                                         uri url code))))
+                      (values (or member-p (and undecided t))
+                              (and slot
+                                   (aref (term-index-displays index) slot))
+                              nil
+                              undecided)))))))
+      ;; a rejection always names its reason
+      (let ((supplied (cdr (assoc "display" params :test #'equal))))
+        (list
+         :status 200 :reason "OK"
+         :headers *fhir-content-type*
+         :body
+         (cond
+           (undecided
+            (%parameters-json
+             "result" '(:boolean . t)
+             "message" (cons :string undecided)
+             "issues" (cons :resource
+                            (%issues-outcome "warning" undecided))))
+           ((and result supplied display
+                 (not (equal supplied display)))
+            ;; wrong display, right code: a warning, not a rejection
+            (%parameters-json
+             "result" '(:boolean . t)
+             "display" (cons :string display)
+             "message" (cons :string
+                             (format nil "the display for ~a is ~s, ~
+                                          not ~s"
+                                     code display supplied))
+             "issues" (cons :resource
+                            (%issues-outcome
+                             "warning"
+                             (format nil "the display for ~a is ~s, ~
+                                          not ~s"
+                                     code display supplied)
+                             "Coding.display"))))
+           (result
+            (%parameters-json "result" '(:boolean . t)
+                              "display" (cons :string (or display ""))))
+           (t
+            (%parameters-json
+             "result" '(:boolean . nil)
+             "message" (cons :string
+                             (or message
+                                 (if (equal rtype "CodeSystem")
+                                     (format nil "unknown code ~a in ~
+                                                  code system ~a"
+                                             code url)
+                                     (format nil "code ~a from system ~
+                                                  ~a is not in value ~
+                                                  set ~a"
+                                             code
+                                             (cdr (assoc "system" params
+                                                         :test #'equal))
+                                             url))))))))))))
 
 (defun %valueset-compose (url &key version)
   (multiple-value-bind (url piped) (%parse-canonical url)
@@ -990,7 +1123,12 @@
                  (when code
                    (vector-push-extend (list system code) literals))))
              concepts))
-            (vector-push-extend system unloaded))
+          ;; a UCUM include that is not an enumeration is refused by name
+          (if (%ucum-uri-p system)
+              (fhir-error 400 "~a cannot be enumerated: UCUM is a ~
+                               grammar, only enumerated codes compose ~
+                               over it" system)
+              (vector-push-extend system unloaded)))
         (return-from %apply-include))
       (cond
         ((and concepts (eq :array (jaysimd:json-type concepts)))
@@ -1027,6 +1165,14 @@
                    (dotimes (slot (term-index-capacity index))
                      (when (plusp (sbit ecl-bits slot))
                        (setf (sbit bits slot) set)))))
+                ;; a concept property the loader stored (LOINC SCALE_TYP, CLASS,
+                ;; CLASSTYPE); "concept" is the hierarchy and is excluded
+                ((and (equal op "=") property value
+                      (not (equal property "concept")))
+                 (dolist (code (%term-property-codes system-id property
+                                                     value))
+                   (let ((slot (%slot-of index system-id code)))
+                     (when slot (setf (sbit bits slot) set)))))
                 (t (fhir-error 400 "unsupported ValueSet filter ~a ~a"
                                property op)))))
           filters))
@@ -1070,7 +1216,12 @@
                    (fhir-error 400 "invalid ~a ~a" name value)))
         default)))
 
-(defun %expand-body-params (body)
+(defun %operation-params (method query body)
+  (if (equal method "POST")
+      (%operation-body-params body)
+      (%parse-query-string query)))
+
+(defun %operation-body-params (body)
   (let ((root (jaysimd:document-root (jaysimd:parse-document body)))
         (params '())
         (inline nil))

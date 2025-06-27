@@ -6,7 +6,9 @@
   (:local-nicknames (#:fhirpath #:schematicl-fhirpath)
                     (#:fhirprofile #:schematicl-fhirprofile)
                     ;; the CQL subset the workflow engine evaluates
-                    (#:cql #:schematicl-cql))
+                    (#:cql #:schematicl-cql)
+                    ;; the UCUM unit engine
+                    (#:ucum #:schematicl-ucum))
   (:export #:start
            #:main
            #:migrate

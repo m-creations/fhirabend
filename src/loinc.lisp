@@ -4,6 +4,8 @@
 
 (defparameter +loinc-uri+ "http://loinc.org")
 
+(defparameter +loinc-properties+ '("SCALE_TYP" "CLASS" "CLASSTYPE"))
+
 (defun %csv-map-rows (stream fn)
   (let ((row '())
         (field (make-string-output-stream))
@@ -64,8 +66,8 @@
     (format t "~&[loinc] ~a ~a~%" +loinc-uri+ version)
     (postmodern:with-connection *db-spec*
       (let ((system-id (%ensure-uri +loinc-uri+ version "LOINC" "active")))
-        (dolist (table '("term_refset" "term_rel" "term_edge"
-                         "term_concept"))
+        (dolist (table '("term_property" "term_refset" "term_rel"
+                         "term_edge" "term_concept"))
           (%dynamic-query
            (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
                    *schema* table)
@@ -74,8 +76,11 @@
                        postmodern:*database*
                        (format nil "~a.term_concept" *schema*)
                        '("system_id" "code" "display")))
+              ;; buffered: one connection carries one COPY at a time
+              (prop-rows (make-array 0 :adjustable t :fill-pointer t))
               (code-col nil) (long-col nil) (short-col nil)
               (component-col nil) (status-col nil)
+              (prop-cols '())
               (seen (make-hash-table :test #'equal)))
           (flet ((column (fields index)
                    (let ((value (and index (nth index fields))))
@@ -100,7 +105,12 @@
                                            (error "no LOINC_NUM column in ~a"
                                                   path))
                               long-col long short-col short
-                              component-col component status-col status)))
+                              component-col component status-col status))
+                      (setf prop-cols
+                            (loop for name in +loinc-properties+
+                                  for index in (%column-indexes
+                                                fields +loinc-properties+)
+                                  when index collect (cons name index))))
                      (t
                       (let ((code (column fields code-col))
                             (status (column fields status-col)))
@@ -115,7 +125,22 @@
                                  (or (column fields long-col)
                                      (column fields short-col)
                                      (column fields component-col)
-                                     :null))))))))))))
-          (cl-postgres:close-db-writer writer))))
+                                     :null)))
+                          (loop for (name . index) in prop-cols
+                                for value = (column fields index)
+                                when value
+                                  do (vector-push-extend
+                                      (list system-id code name value)
+                                      prop-rows)))))))))))
+          (cl-postgres:close-db-writer writer)
+          (let ((props (cl-postgres:open-db-writer
+                        postmodern:*database*
+                        (format nil "~a.term_property" *schema*)
+                        '("system_id" "code" "property" "value"))))
+            (loop for row across prop-rows
+                  do (cl-postgres:db-write-row props row))
+            (cl-postgres:close-db-writer props)
+            (format t "~&[loinc] ~d property rows~%"
+                    (length prop-rows))))))
     (format t "~&[loinc] ~d concepts loaded~%" count)
     (values count version)))

@@ -779,6 +779,14 @@
                         (fhir-error 400 "nested _elements path ~a is ~
                                          not supported" el))
                       (push rest elements)))))))
+            ;; _summary=false is what a search returns anyway; count is
+            ;; served; the projecting modes are refused by name
+            ((equal name "_summary")
+             (cond ((equal value "false"))
+                   ((equal value "count")
+                    (setf page-size 0 total-mode "accurate"))
+                   (t (fhir-error 400 "unsupported _summary ~a"
+                                  value))))
             ((equal name "_include") (push value includes))
             ((equal name "_revinclude") (push value revincludes))
             ;; whole-word full-text with the AND/OR/NOT/parens grammar,
