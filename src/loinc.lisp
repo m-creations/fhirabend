@@ -11,8 +11,12 @@
         (field (make-string-output-stream))
         (quoted nil))
     (loop for line = (read-line stream nil)
+          for first-line = t then nil
           while line
-          do (let ((end (length line))
+          do (when (and first-line (plusp (length line))
+                        (char= (code-char #xfeff) (char line 0)))
+               (setf line (subseq line 1)))
+             (let ((end (length line))
                    (i 0))
                (when (and (plusp end)
                           (char= #\Return (char line (1- end))))
@@ -38,7 +42,10 @@
                    (progn
                      (push (get-output-stream-string field) row)
                      (funcall fn (nreverse row))
-                     (setf row '())))))))
+                     (setf row '()))))
+          finally (when quoted
+                    (error "CSV ends inside a quoted field: the last ~
+                            row is incomplete")))))
 
 (defun %column-indexes (header names)
   (mapcar (lambda (name)
@@ -81,58 +88,85 @@
               (code-col nil) (long-col nil) (short-col nil)
               (component-col nil) (status-col nil)
               (prop-cols '())
+              (rows 0)
+              (closed nil)
               (seen (make-hash-table :test #'equal)))
           (flet ((column (fields index)
                    (let ((value (and index (nth index fields))))
                      (when (and value (plusp (length value))) value))))
-            (with-open-file (stream path :external-format :utf-8)
-              (%csv-map-rows
-               stream
-               (lambda (fields)
-                 (let ((first-field (first fields)))
-                   (cond
-                     ;; blank lines and the fixture's `#` comment
-                     ((or (null first-field)
-                          (zerop (length first-field))
-                          (char= #\# (char first-field 0))))
-                     ((null code-col)   ; the header row
-                      (destructuring-bind (code long short component status)
-                          (%column-indexes fields
-                                           '("LOINC_NUM" "LONG_COMMON_NAME"
-                                             "SHORTNAME" "COMPONENT"
-                                             "STATUS"))
-                        (setf code-col (or code
-                                           (error "no LOINC_NUM column in ~a"
-                                                  path))
-                              long-col long short-col short
-                              component-col component status-col status))
-                      (setf prop-cols
-                            (loop for name in +loinc-properties+
-                                  for index in (%column-indexes
-                                                fields +loinc-properties+)
-                                  when index collect (cons name index))))
-                     (t
-                      (let ((code (column fields code-col))
-                            (status (column fields status-col)))
-                        (when (and code
-                                   (not (string-equal "DEPRECATED" status))
-                                   (not (gethash code seen)))
-                          (setf (gethash code seen) t)
-                          (incf count)
-                          (cl-postgres:db-write-row
-                           writer
-                           (list system-id code
-                                 (or (column fields long-col)
-                                     (column fields short-col)
-                                     (column fields component-col)
-                                     :null)))
-                          (loop for (name . index) in prop-cols
-                                for value = (column fields index)
-                                when value
-                                  do (vector-push-extend
-                                      (list system-id code name value)
-                                      prop-rows)))))))))))
-          (cl-postgres:close-db-writer writer)
+            (unwind-protect
+                 (with-open-file (stream path :external-format :utf-8)
+                   (%csv-map-rows
+                    stream
+                    (lambda (fields)
+                      (let ((first-field (first fields)))
+                        (cond
+                          ;; blank lines and the fixture's `#` comment
+                          ((or (null first-field)
+                               (zerop (length first-field))
+                               (char= #\# (char first-field 0))))
+                          ((null code-col) ; the header row
+                           (destructuring-bind (code long short component
+                                                status)
+                               (%column-indexes fields
+                                                '("LOINC_NUM"
+                                                  "LONG_COMMON_NAME"
+                                                  "SHORTNAME" "COMPONENT"
+                                                  "STATUS"))
+                             (setf code-col (or code
+                                                (error "no LOINC_NUM ~
+                                                        column in ~a"
+                                                       path))
+                                   long-col long short-col short
+                                   component-col component
+                                   status-col status))
+                           (setf prop-cols
+                                 (loop for name in +loinc-properties+
+                                       for index in (%column-indexes
+                                                     fields
+                                                     +loinc-properties+)
+                                       when index collect (cons name index))))
+                          (t
+                           (incf rows)
+                           (let ((code (column fields code-col))
+                                 (status (column fields status-col)))
+                             (when (and code
+                                        (not (string-equal "DEPRECATED"
+                                                           status))
+                                        (not (gethash code seen)))
+                               (setf (gethash code seen) t)
+                               (incf count)
+                               (cl-postgres:db-write-row
+                                writer
+                                (list system-id code
+                                      (or (column fields long-col)
+                                          (column fields short-col)
+                                          (column fields component-col)
+                                          :null)))
+                               (loop for (name . index) in prop-cols
+                                     for value = (column fields index)
+                                     when value
+                                       do (vector-push-extend
+                                           (list system-id code name value)
+                                           prop-rows)))))))))
+                   ;; a table that yields nothing is not a successful load; a CR-only
+                   ;; export is the usual cause
+                   (cond ((null code-col)
+                          (error "no header row in ~a: no line carried ~
+                                  a LOINC_NUM column - a CR-only ~
+                                  (classic Mac) line ending is the ~
+                                  usual cause" path))
+                         ((zerop rows)
+                          (error "no data rows in ~a: the header parsed ~
+                                  but nothing followed it - a CR-only ~
+                                  (classic Mac) line ending is the ~
+                                  usual cause" path)))
+                   (cl-postgres:close-db-writer writer)
+                   (setf closed t))
+              ;; an error inside the walk would leave the COPY open on the
+              ;; connection
+              (unless closed
+                (ignore-errors (cl-postgres:close-db-writer writer)))))
           (let ((props (cl-postgres:open-db-writer
                         postmodern:*database*
                         (format nil "~a.term_property" *schema*)

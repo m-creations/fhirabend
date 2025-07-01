@@ -17,6 +17,7 @@
            #:*export-spool-dir*
            #:load-terminology
            #:compile-terminology
+           #:prune-superseded-term-systems
            #:load-snomed
            #:load-loinc
            #:auto-index-report

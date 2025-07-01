@@ -126,6 +126,8 @@
                   '()))
       (%extract-codesystem
        (jaysimd:document-root (jaysimd:parse-document (first row)))))
+    ;; a versionless row shadowed by a versioned one is a leftover
+    (prune-superseded-term-systems)
     (%compile-terminology)))
 
 (defun %extract-codesystem (root)
@@ -183,6 +185,33 @@
    (format nil "DELETE FROM ~a.term_uri ~
                 WHERE uri = $1 AND version = $2" *schema*)
    (list url (or version ""))))
+
+(defun prune-superseded-term-systems (&key dry-run)
+  (postmodern:with-connection *db-spec*
+    (let* ((codesystems (%qtable (gethash "CodeSystem" *resource-types*)))
+           (uris (mapcar #'first
+                         (%dynamic-query
+                          (format nil
+                                  "SELECT u.uri FROM ~a.term_uri u ~
+                                   WHERE u.version = '' ~
+                                     AND EXISTS (SELECT 1 ~
+                                                   FROM ~a.term_uri v ~
+                                                  WHERE v.uri = u.uri ~
+                                                    AND v.version <> '') ~
+                                     AND NOT EXISTS (SELECT 1 FROM ~a c ~
+                                                      WHERE c.j->>'url' = ~
+                                                            u.uri ~
+                                                        AND c.j->>'version' ~
+                                                            IS NULL)"
+                                  *schema* *schema* codesystems)
+                          '()))))
+      (unless dry-run
+        (dolist (uri uris) (%remove-term-system uri "")))
+      (when uris
+        (format t "~&[terminology] ~:[pruned~;would prune~] ~d ~
+                   superseded versionless system~:p~%"
+                dry-run (length uris)))
+      (values (length uris) uris))))
 
 (defvar *full-compiles* 0)
 
@@ -884,11 +913,11 @@
   (equal +ucum-uri+ (%parse-canonical system)))
 
 (defun %term-lookup (params)
-  (let* ((index (%require-index))
+  (let* ((index (%current-term-index))
          (system (%term-required params "system"))
          (version (cdr (assoc "version" params :test #'equal)))
          (code (%term-required params "code"))
-         (slot (%term-slot index system code version)))
+         (slot (and index (%term-slot index system code version))))
     (when (and (null slot) (%ucum-uri-p system))
       ;; the canonical form is the only display a unit term has
       (multiple-value-bind (valid message) (ucum:validate-unit code)
@@ -901,6 +930,8 @@
                        "name" '(:string . "UCUM")
                        "display" (cons :string
                                        (ucum:canonical-form code)))))))
+    ;; past the UCUM branch, an answer needs loaded content
+    (unless index (%require-index))
     (unless slot
       (fhir-error 404 "code ~a not found in system ~a" code system))
     (list :status 200 :reason "OK"
@@ -942,7 +973,7 @@
                              (t "not-subsumed")))))))
 
 (defun %term-validate-code (rtype params &optional inline)
-  (let* ((index (%require-index))
+  (let* ((index (%current-term-index))
          (url (if inline
                   (or (cdr (assoc "url" params :test #'equal))
                       (%string-member inline "url"))
@@ -951,7 +982,7 @@
          (code (%term-required params "code")))
     (multiple-value-bind (result display message undecided)
         (if (equal rtype "CodeSystem")
-            (let ((slot (%term-slot index url code version)))
+            (let ((slot (and index (%term-slot index url code version))))
               (cond (slot (values t (aref (term-index-displays index) slot)))
                     ;; miss path: UCUM is decided by the engine, not by loaded content
                     ((%ucum-uri-p url)
@@ -960,10 +991,12 @@
                        (values valid
                                (and valid (ucum:canonical-form code))
                                message)))
-                    (t (values nil nil))))
+                    ;; not UCUM: deciding needs loaded content
+                    (t (%require-index) (values nil nil))))
             ;; ValueSet: membership in the computed expansion. A versionless
             ;; coding matches under any loaded version of its system.
-            (let ((system (%term-required params "system"))
+            (let ((index (%require-index))
+                  (system (%term-required params "system"))
                   (sys-version (cdr (assoc "systemVersion" params
                                            :test #'equal))))
               (multiple-value-bind (bits literals unloaded)

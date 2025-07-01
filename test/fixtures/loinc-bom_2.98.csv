@@ -1,0 +1,7 @@
+﻿# SYNTHETIC fixture, not LOINC content: invented codes in the
+# LoincTableCore.csv layout. This one carries a UTF-8 byte order
+# mark, which several LOINC exports do and which used to make the
+# header lookup miss the first column.
+"LOINC_NUM","COMPONENT","SCALE_TYP","CLASS","CLASSTYPE","LONG_COMMON_NAME","SHORTNAME","STATUS"
+"99999-21","Fictional analyte U","Qn","CHEM","1","Fictional analyte U [Mass/volume]","Fict U","ACTIVE"
+"99999-22","Fictional analyte V","Qn","CHEM","1","Fictional analyte V [Mass/volume]","Fict V","ACTIVE"

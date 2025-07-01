@@ -24,6 +24,8 @@
                           "code" "informational"
                           "diagnostics" "validation passed")))))
 
+(defvar *resolve-stored-references* t)
+
 (defun %rest-validate (rtype id body)
   (%rbac-require (%rbac-plan rtype) :read rtype)
   (unless (gethash rtype *resource-types*)
@@ -35,8 +37,9 @@
     (unless (equal declared rtype)
       (fhir-error 400 "resource is a ~a, endpoint expects ~a"
                   declared rtype))
-    (%resource-response
-     (%operation-outcome (%resource-violations rtype resource)))))
+    (let ((*resolve-stored-references* nil))
+      (%resource-response
+       (%operation-outcome (%resource-violations rtype resource))))))
 
 (defvar *check-search-fidelity* nil)
 
@@ -386,7 +389,7 @@
   (let ((profiles (make-hash-table :test #'equal)))
     (loop for (id json) in rows
           do (setf (gethash id profiles)
-                   (when json
+                   (unless (or (null json) (eq :null json))
                      (loop for url in (%elements
                                        (ignore-errors (jaysimd:parse json)))
                            when (stringp url) collect url))))
@@ -395,7 +398,10 @@
         (when (eq kind :stored)
           (multiple-value-bind (ctype id) (%local-reference-parts reference)
             (when (equal ctype rtype)
-              (unless (%claim-satisfied-p required (gethash id profiles))
+              ;; PostgreSQL answers id::text in lower case, so an uppercase-hex
+              ;; reference would miss its own row here
+              (unless (%claim-satisfied-p
+                       required (gethash (string-downcase id) profiles))
                 (incf (svref *gate-stats* 7))
                 (fhir-error 422 "~a: ~a does not claim ~{~a~^ or ~}, ~
                                  which the element requires"
@@ -427,27 +433,33 @@
                                                path location)))))))))
 
 (defun %validate-entry-against-profile (resource required path location)
-  (let* ((url (find-if #'%schematicl-profile required))
-         (profile (and url (%schematicl-profile url))))
-    (unless profile
+  (let ((resolvable (remove-if-not #'%schematicl-profile required))
+        (first-url nil)
+        (first-errors nil))
+    (unless resolvable
       (incf (svref *gate-stats* 7))
       (fhir-error 422 "~a: ~a claims none of ~{~a~^, ~}, and none of ~
                        those profiles is available on this endpoint"
                   path location required))
-    (let ((errors (remove-if-not
-                   (lambda (issue)
-                     (eq :error (fhirprofile:issue-severity issue)))
-                   (fhirprofile:validate-resource
-                    (if (jaysimd:json-node-p resource)
-                        (jaysimd:json-value resource)
-                        resource)
-                    :model (%tenant-model) :profile profile))))
-      (when errors
-        (incf (svref *gate-stats* 7))
-        (fhir-error 422 "~a: ~a does not conform to ~a, which the ~
-                         element requires (~a)"
-                    path location url
-                    (fhirprofile:issue-message (first errors)))))))
+    (dolist (url resolvable)
+      (let ((errors (remove-if-not
+                     (lambda (issue)
+                       (eq :error (fhirprofile:issue-severity issue)))
+                     (fhirprofile:validate-resource
+                      (if (jaysimd:json-node-p resource)
+                          (jaysimd:json-value resource)
+                          resource)
+                      :model (%tenant-model)
+                      :profile (%schematicl-profile url)))))
+        (unless errors
+          (return-from %validate-entry-against-profile))
+        (unless first-errors
+          (setf first-url url first-errors errors))))
+    (incf (svref *gate-stats* 7))
+    (fhir-error 422 "~a: ~a does not conform to ~a, which the ~
+                     element requires (~a)"
+                path location first-url
+                (fhirprofile:issue-message (first first-errors)))))
 
 (defun %bundle-scope-map ()
   (or (cdr *bundle-scope*)
@@ -480,11 +492,13 @@
        (multiple-value-bind (rtype id) (%local-reference-parts reference)
          (cond
            ((and rtype (%uuid-string-p id))
+            (unless *resolve-stored-references*
+              (return-from %resolve-reference-target (values nil :unknown)))
             (let ((*rbac* nil))
               (handler-case (values (%stored-resource rtype id) :resolved)
                 (fhir-error () (values nil :missing))
                 (error () (values nil :unknown)))))
-           ((and (> (length reference) 4)
+           ((and (>= (length reference) 4)
                  (string-equal "urn:" reference :end2 4))
             (values nil :missing))
            (t (values nil :unknown))))))))

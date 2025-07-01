@@ -83,14 +83,19 @@
                (dolist (required (%check-reference-target
                                   constraint path reference target-type))
                  (push (list kind key path required) (car claims))))))
-         (walk (node path)
+         (walk (node path reject)
            (case (jaysimd:json-type node)
              (:object
               (let ((members '()))
                 (jaysimd:map-json-object
                  (lambda (key value) (push (cons key value) members))
                  node)
-                (dolist (member (nreverse members))
+                (setf members (nreverse members))
+                ;; a nested Bundle carries its own fullUrl scope: its urn: references
+                ;; are not this transaction's
+                (when (and reject (%bundle-object-p members))
+                  (setf reject nil))
+                (dolist (member members)
                   (destructuring-bind (key . value) member
                     (cond
                       ((and (equal key "reference")
@@ -110,7 +115,8 @@
                                  (setf (gethash ref unresolved) t)
                                  (when table
                                    (note ref path ltype :stored ref)))
-                                ((and (> (length ref) 4)
+                                ((and reject
+                                      (>= (length ref) 4)
                                       (string-equal "urn:" ref :end2 4))
                                  (fhir-error
                                   422 "unresolvable reference ~a~@[ in ~
@@ -119,12 +125,20 @@
                                   ref entry))))))))
                       ;; only objects and arrays can carry a reference
                       ((member (jaysimd:json-type value) '(:object :array))
-                       (walk value (and table (cons key path)))))))))
+                       (walk value (and table (cons key path))
+                             reject)))))))
              (:array
               (jaysimd:map-json-array
-               (lambda (element) (walk element path))
+               (lambda (element) (walk element path reject))
                node)))))
-      (walk node (and table (list (%resource-type node)))))))
+      (walk node (and table (list (%resource-type node)))
+            (and entry t)))))
+
+(defun %bundle-object-p (members)
+  (let ((rtype (cdr (assoc "resourceType" members :test #'equal))))
+    (and rtype
+         (eq :string (jaysimd:json-type rtype))
+         (equal "Bundle" (jaysimd:json-value rtype)))))
 
 (defun %local-reference-parts (ref)
   (let ((slash (position #\/ ref)))
@@ -190,7 +204,9 @@
 
 (defun %entry-already-gated (rtype)
   (declare (ignore rtype))
-  (lambda (tape pos) (declare (ignore tape pos)) t))
+  (lambda (tape pos &optional root)
+    (declare (ignore tape pos root))
+    t))
 
 (defun %if-match-version (if-match)
   (when if-match
@@ -325,30 +341,30 @@
                (let ((override (%guard-workflow-parsed rtype resource)))
                  (when override (push override overrides)))
                (%maybe-validate-parsed rtype resource)))))
-       entries))
-    (jaysimd:map-json-array
-     (lambda (entry) (push (%plan-entry entry idmap) planned))
-     entries)
-    (setf planned (nreverse planned))
-    ;; gate every entry before any touches the DB; update entries are
-    ;; compared with the stored rows, hence the connection
-    (when (some (lambda (p) (%rbac-plan (seventh p))) planned)
-      (postmodern:with-connection *db-spec*
-        (dolist (p planned)
-          (destructuring-bind (op table id resource location if-match
-                               rtype) p
-            (declare (ignore location if-match))
-            (let ((rbac (%rbac-plan rtype)))
-              (%rbac-require rbac op rtype)
-              (%rbac-validate-write rbac rtype resource
-                                    (when (eq op :update)
-                                      (%rbac-stored-equal table
-                                                          id))))))))
-    (loop for p in planned
-          for i from 0
-          do (%rewrite-references (fourth p) idmap unresolved i claims))
-    ;; sibling targets are decided in memory, before the transaction opens
-    (%check-bundle-claims (car claims) planned)
+       entries)
+      (jaysimd:map-json-array
+       (lambda (entry) (push (%plan-entry entry idmap) planned))
+       entries)
+      (setf planned (nreverse planned))
+      ;; gate every entry before any touches the DB; update entries are
+      ;; compared with the stored rows, hence the connection
+      (when (some (lambda (p) (%rbac-plan (seventh p))) planned)
+        (postmodern:with-connection *db-spec*
+          (dolist (p planned)
+            (destructuring-bind (op table id resource location if-match
+                                 rtype) p
+              (declare (ignore location if-match))
+              (let ((rbac (%rbac-plan rtype)))
+                (%rbac-require rbac op rtype)
+                (%rbac-validate-write rbac rtype resource
+                                      (when (eq op :update)
+                                        (%rbac-stored-equal table
+                                                            id))))))))
+      (loop for p in planned
+            for i from 0
+            do (%rewrite-references (fourth p) idmap unresolved i claims))
+      ;; sibling targets are decided in memory, before the transaction opens
+      (%check-bundle-claims (car claims) planned))
     (prog1
         (postmodern:with-connection *db-spec*
           (postmodern:with-transaction ()
@@ -413,12 +429,16 @@
       (error "not a FHIR resource: no resourceType member"))
     (if (equal "Bundle" rtype)
         (values :bundle (%ingest-bundle root))
-        ;; a definition posted to the base URL meets the same gate and
-        ;; rebuilds the same registry as the typed path
-        (let ((override (%guard-workflow-parsed rtype root)))
-          (multiple-value-prog1
-              (values :resource rtype (%ingest-resource doc root rtype))
-            (%after-workflow-write rtype override))))))
+        ;; a resource posted to the base URL meets the same gates and
+        ;; after-hooks as the typed POST in %DISPATCH-REST
+        (progn
+          (%guard-terminology-write rtype body)
+          (let ((override (%guard-workflow-parsed rtype root)))
+            (%maybe-validate-parsed rtype root)
+            (multiple-value-prog1
+                (values :resource rtype (%ingest-resource doc root rtype))
+              (%after-terminology-write rtype body nil)
+              (%after-workflow-write rtype override)))))))
 
 (define-condition fhir-error (simple-error)
   ((status :initarg :status :reader fhir-error-status)))

@@ -93,6 +93,15 @@
                (is (= 200 (post "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"fullUrl\":\"urn:uuid:33333333-3333-3333-3333-333333333333\",\"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Unit\"}]},\"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}"))))
           (setf fhirabend::*validate-writes* nil)))))
 
+(defun document-bundle ()
+  "{\"resourceType\":\"Bundle\",\"type\":\"document\",\"entry\":[
+     {\"fullUrl\":\"urn:uuid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",
+      \"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Doc\"}]}},
+     {\"fullUrl\":\"urn:uuid:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",
+      \"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                    \"code\":{\"text\":\"x\"},
+                    \"subject\":{\"reference\":\"urn:uuid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"}}}]}")
+
 (deftest test-end-to-end-bundle-reference-scope ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
@@ -151,7 +160,42 @@
                          (postmodern:query
                           "SELECT j->'performer'->0->>'reference'
                            FROM r4.observation WHERE id = $1::uuid"
-                          obs-id :single)))))))))
+                          obs-id :single))))))
+        ;; a Bundle stored as a resource keeps its internal urn: references:
+        ;; here through the typed POST ...
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Bundle" (document-bundle))
+          (is (= 201 status))
+          (let ((id (fetch-json-string "id" body)))
+            (is (equal "urn:uuid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                       (postmodern:with-connection fhirabend:*db-spec*
+                         (postmodern:query
+                          "SELECT j->'entry'->1->'resource'->'subject'
+                                   ->>'reference'
+                           FROM r4.bundle WHERE id = $1::uuid"
+                          id :single))))))
+        ;; ... and here as one entry of a transaction, whose own scope
+        ;; stops at the nested Bundle
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir"
+                       (format nil
+                               "{\"resourceType\":\"Bundle\",~
+                                 \"type\":\"transaction\",\"entry\":[~
+                                 {\"resource\":~a,~
+                                  \"request\":{\"method\":\"POST\",~
+                                               \"url\":\"Bundle\"}}]}"
+                               (document-bundle)))
+          (is (= 200 status))
+          (let ((location (first (response-locations body))))
+            (is location)
+            (is (equal "urn:uuid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                       (postmodern:with-connection fhirabend:*db-spec*
+                         (postmodern:query
+                          "SELECT j->'entry'->1->'resource'->'subject'
+                                   ->>'reference'
+                           FROM r4.bundle WHERE id = $1::uuid"
+                          (subseq location (1+ (position #\/ location)))
+                          :single)))))))))
 
 (deftest test-end-to-end-synthea-bundle ()
   (let ((bundle (first (directory

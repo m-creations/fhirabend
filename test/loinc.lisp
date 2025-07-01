@@ -146,6 +146,33 @@
           (is (plusp (fhirabend:compile-terminology)))
           (is (null (%lookup-display loinc "99999-1")))))))
 
+(deftest test-loinc-loader-malformed-tables ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((loinc "http://loinc.org"))
+        (ensure-server)
+        (unwind-protect
+             (multiple-value-bind (count version)
+                 (fhirabend:load-loinc
+                  (asdf:system-relative-pathname
+                   "fhirabend" "test/fixtures/loinc-bom_2.98.csv"))
+               (is (= 2 count))
+               (is (equal "2.98" version)))
+          (postmodern:with-connection fhirabend::*db-spec*
+            (fhirabend::%remove-term-system loinc "2.98")))
+        ;; the CR-only table errors instead of loading nothing
+        (multiple-value-bind (value error)
+            (ignore-errors
+             (fhirabend:load-loinc
+              (asdf:system-relative-pathname
+               "fhirabend" "test/fixtures/loinc-cr_2.97.csv")))
+          (is (null value))
+          (is error)
+          (is (search "CR-only" (princ-to-string error))))
+        (postmodern:with-connection fhirabend::*db-spec*
+          (fhirabend::%remove-term-system loinc "2.97"))
+        (is (plusp (fhirabend:compile-terminology))))))
+
 (defun %replace-substring (text old new)
   (let ((pos (search old text)))
     (if pos
