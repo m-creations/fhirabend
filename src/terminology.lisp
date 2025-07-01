@@ -111,11 +111,13 @@
          (list uri (or version "") (or name :null) (or status :null)))))
 
 (defun compile-terminology ()
-  (postmodern:with-connection *db-spec*
-    (%compile-terminology)))
+  (with-tenant ((%require-effective-tenant))
+    (postmodern:with-connection *db-spec*
+      (%compile-terminology))))
 
 (defun load-terminology ()
-  (postmodern:with-connection *db-spec*
+  (with-tenant ((%require-effective-tenant))
+    (postmodern:with-connection *db-spec*
     ;; received ASC: of duplicate url|version rows the latest wins;
     ;; distinct versions each get their own system id
     (dolist (row (%dynamic-query
@@ -128,7 +130,7 @@
        (jaysimd:document-root (jaysimd:parse-document (first row)))))
     ;; a versionless row shadowed by a versioned one is a leftover
     (prune-superseded-term-systems)
-    (%compile-terminology)))
+    (%compile-terminology))))
 
 (defun %extract-codesystem (root)
   (let ((url (%string-member root "url"))
@@ -438,10 +440,41 @@
                                  :capacity capacity :live live))
               live)))))))
 
+(defun %report-term-leniency (index tenant)
+  (let ((pins (tenant-term-version-pins tenant))
+        (versions (term-index-uri-versions index)))
+    (when pins
+      (loop for uri being the hash-keys of pins using (hash-value pin)
+            do (if (gethash (cons uri pin) (term-index-uri-ids index))
+                   (format t "~&[terminology] ~a: versionless queries ~
+                              pinned to version ~a~%" uri pin)
+                   (format t "~&[terminology] ~a: pinned version ~a is ~
+                              not loaded; versionless queries treat ~
+                              the system as unknown~%" uri pin))))
+    (when (eq :prefer-latest-loaded
+              (tenant-term-version-preference tenant))
+      (loop for uri being the hash-keys
+              of (term-index-uri-index index) using (hash-value ids)
+            when (and (rest ids)
+                      (not (and pins (gethash uri pins))))
+              do (handler-case
+                     (%pick-latest uri (%uri-candidates index ids))
+                   (fhir-error ()
+                     (format t "~&[terminology] ~a: incomparable ~
+                                versions; versionless queries answer ~
+                                version ~a (prefer-latest-loaded)~%"
+                             uri
+                             (aref versions (reduce #'max ids)))))))))
+
 (defun %swap-term-index (index)
   (let ((tenant (%effective-tenant)))
     (if tenant
-        (setf (tenant-term-index tenant) index)
+        (progn
+          (setf (tenant-term-index tenant) index)
+          (when (or (tenant-term-version-pins tenant)
+                    (eq :prefer-latest-loaded
+                        (tenant-term-version-preference tenant)))
+            (%report-term-leniency index tenant)))
         (setf *term-index* index)))
   index)
 
@@ -785,32 +818,48 @@
                                                       "true"))))))))
        (write-string "]}" s)))))
 
+(defun %uri-candidates (index ids)
+  (loop for id in ids
+        collect (make-canonical-candidate
+                 :version (let ((v (aref (term-index-uri-versions index) id)))
+                            (if (zerop (length v)) nil v))
+                 :status (aref (term-index-uri-statuses index) id)
+                 :payload id)))
+
 (defun %term-system-id (index system-uri &optional version)
   (multiple-value-bind (uri piped) (%parse-canonical system-uri)
-    (let ((version (or version piped)))
-      (if (and version (not (%version-pattern-p version)))
-          (gethash (cons uri version) (term-index-uri-ids index))
-          (let ((ids (gethash uri (term-index-uri-index index))))
-            ;; a version pattern ("*", "1.0.x") narrows the loaded
-            ;; versions first; versionless keeps them all
-            (when version
-              (setf ids (remove-if-not
-                         (lambda (id)
-                           (%version-matches-p
-                            (aref (term-index-uri-versions index) id)
-                            version))
-                         ids)))
-            (cond ((null ids) nil)
-                  ((null (rest ids)) (first ids))
-                  (t (canonical-candidate-payload
-                      (%pick-latest
-                       uri
-                       (loop for id in ids
-                             collect (make-canonical-candidate
-                                      :version (let ((v (aref (term-index-uri-versions index) id)))
-                                                 (if (zerop (length v)) nil v))
-                                      :status (aref (term-index-uri-statuses index) id)
-                                      :payload id)))))))))))
+    (let* ((version (or version piped))
+           (tenant (unless version (%effective-tenant)))
+           (pin (and tenant
+                     (let ((pins (tenant-term-version-pins tenant)))
+                       (and pins (gethash uri pins))))))
+      (cond
+        (pin (gethash (cons uri pin) (term-index-uri-ids index)))
+        ((and version (not (%version-pattern-p version)))
+         (gethash (cons uri version) (term-index-uri-ids index)))
+        (t
+         (let ((ids (gethash uri (term-index-uri-index index))))
+           ;; a version pattern ("*", "1.0.x") narrows the loaded
+           ;; versions first; versionless keeps them all
+           (when version
+             (setf ids (remove-if-not
+                        (lambda (id)
+                          (%version-matches-p
+                           (aref (term-index-uri-versions index) id)
+                           version))
+                        ids)))
+           (cond ((null ids) nil)
+                 ((null (rest ids)) (first ids))
+                 (t (handler-case
+                        (canonical-candidate-payload
+                         (%pick-latest uri (%uri-candidates index ids)))
+                      (fhir-error (e)
+                        (if (and tenant
+                                 (eq :prefer-latest-loaded
+                                     (tenant-term-version-preference
+                                      tenant)))
+                            (reduce #'max ids)
+                            (error e))))))))))))
 
 (defun %slot-of (index system-id code)
   (let ((phashes (term-index-phashes index)))
