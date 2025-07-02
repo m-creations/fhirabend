@@ -83,6 +83,11 @@
                (dolist (required (%check-reference-target
                                   constraint path reference target-type))
                  (push (list kind key path required) (car claims))))))
+         (note-contained (reference reversed)
+           (let* ((path (%dotted-path reversed))
+                  (constraint (%element-constraint table path profile-urls)))
+             (when constraint
+               (%check-contained-target node reference path constraint))))
          (walk (node path reject)
            (case (jaysimd:json-type node)
              (:object
@@ -108,6 +113,9 @@
                             (when table
                               (note ref path (%local-reference-parts new)
                                     :bundle new)))
+                           ((and table (plusp (length ref))
+                                 (char= (char ref 0) #\#))
+                            (note-contained ref path))
                            (t
                             (let ((ltype (%local-reference-parts ref)))
                               (cond

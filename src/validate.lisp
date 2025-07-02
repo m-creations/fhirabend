@@ -336,7 +336,8 @@
         (let ((profile (%schematicl-profile url)))
           (when profile
             (multiple-value-bind (urls source)
-                (fhirprofile:element-target-profiles path :profile profile)
+                (fhirprofile:element-target-profiles
+                 path :profile profile :model (%tenant-model))
               ;; :MODEL restates the base set, which ADD already has
               (when (eq source :profile) (add urls)))))))
     (or sets :none)))
@@ -432,7 +433,8 @@
               (%validate-entry-against-profile resource required
                                                path location)))))))))
 
-(defun %validate-entry-against-profile (resource required path location)
+(defun %validate-entry-against-profile (resource required path location
+                                        &optional root)
   (let ((resolvable (remove-if-not #'%schematicl-profile required))
         (first-url nil)
         (first-errors nil))
@@ -450,6 +452,7 @@
                           (jaysimd:json-value resource)
                           resource)
                       :model (%tenant-model)
+                      :root (when root (lambda () (jaysimd:json-value root)))
                       :profile (%schematicl-profile url)))))
         (unless errors
           (return-from %validate-entry-against-profile))
@@ -460,6 +463,27 @@
                      element requires (~a)"
                 path location first-url
                 (fhirprofile:issue-message (first first-errors)))))
+
+(defun %contained-entry (node id)
+  (let ((contained (and node (eq :object (jaysimd:json-type node))
+                        (jaysimd:json-get node "contained"))))
+    (when (and contained (eq :array (jaysimd:json-type contained)))
+      (block found
+        (jaysimd:map-json-array
+         (lambda (entry)
+           (when (equal id (%string-member entry "id"))
+             (return-from found entry)))
+         contained)
+        nil))))
+
+(defun %check-contained-target (node reference path constraint)
+  (let* ((target (%contained-entry node (subseq reference 1)))
+         (ctype (and target (%resource-type target))))
+    (when ctype
+      (dolist (required (%check-reference-target constraint path
+                                                 reference ctype))
+        (%validate-entry-against-profile target required path reference
+                                         node)))))
 
 (defun %bundle-scope-map ()
   (or (cdr *bundle-scope*)
