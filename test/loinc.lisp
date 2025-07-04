@@ -179,3 +179,53 @@
         (concatenate 'string (subseq text 0 pos) new
                      (subseq text (+ pos (length old))))
         text)))
+
+(deftest test-loinc-answer-lists ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((loinc "http://loinc.org")
+            (answers (asdf:system-relative-pathname
+                      "fhirabend" "test/fixtures/loinc-answers-mini.csv")))
+        (ensure-server)
+        (unwind-protect
+             (multiple-value-bind (count version)
+                 (fhirabend:load-loinc (%loinc-fixture)
+                                       :answer-lists answers)
+               ;; 18 from the main table, plus 4 distinct answers and
+               ;; 2 answer lists: a code repeated across lists is
+               ;; written once
+               (is (= 24 count))
+               (is (= 24 (%loinc-concept-count version)))
+               (is (plusp (fhirabend:compile-terminology)))
+               ;; the answer code, its display, and the answer list
+               (is (equal "Fictional yes"
+                          (%lookup-display loinc "LA99991-1")))
+               (is (equal "Fictional no"
+                          (%lookup-display loinc "LA99992-9")))
+               ;; DisplayText empty: the external display answers
+               (is (equal "Fictional external display"
+                          (%lookup-display loinc "LA99993-7")))
+               (is (equal "Fictional yes/no answer list"
+                          (%lookup-display loinc "LL99990-1")))
+               (is (%validate-code-p loinc "LA99995-2"))
+               (is (not (%validate-code-p loinc "LA00000-0")))
+               ;; the main table is untouched by the second pass
+               (is (%validate-code-p loinc "99999-1"))
+               ;; and the answer codes are ordinary members of a
+               ;; ValueSet over the system
+               (let ((vs-url (format nil "http://example.org/vs-answers~d"
+                                     (get-universal-time))))
+                 (is (= 201 (curl-rest
+                             "POST" "/fhir/ValueSet"
+                             (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\",\"version\":\"~a\",\"concept\":[{\"code\":\"LA99991-1\"},{\"code\":\"LA99992-9\"}]}]}}"
+                                     vs-url loinc version))))
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (format nil "/fhir/ValueSet/$validate-code?url=~a&system=~a&code=LA99991-1"
+                                              (url-encode vs-url)
+                                              (url-encode loinc)))
+                   (is (= 200 status))
+                   (is (search "\"valueBoolean\":true" body)))))
+          (postmodern:with-connection fhirabend::*db-spec*
+            (fhirabend::%remove-term-system loinc "2.99")))
+        (is (plusp (fhirabend:compile-terminology)))
+        (is (null (%lookup-display loinc "LA99991-1"))))))

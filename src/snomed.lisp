@@ -83,21 +83,23 @@
                     (equal language-refset (nth 4 fields))
                     (equal +snomed-preferred+ (nth 6 fields)))
            (setf (gethash (nth 5 fields) preferred) t))))
-      ;; pass 2: concept -> preferred synonym (FSN as fallback)
+      ;; pass 2: concept -> preferred synonym (FSN as fallback); an
+      ;; inactive concept takes its inactive FSN
       (%rf2-map-lines
        description-file
        (lambda (fields)
          ;; id effectiveTime active moduleId conceptId languageCode
          ;; typeId term caseSignificanceId
-         (when (equal "1" (nth 2 fields))
-           (let ((concept (nth 4 fields))
-                 (type (nth 6 fields))
-                 (term (nth 7 fields)))
-             (cond ((and (equal type +snomed-synonym+)
-                         (gethash (nth 0 fields) preferred))
-                    (setf (gethash concept displays) term))
-                   ((equal type +snomed-fsn+)
-                    (setf (gethash concept fsns) term)))))))
+         (let ((active (equal "1" (nth 2 fields)))
+               (concept (nth 4 fields))
+               (type (nth 6 fields))
+               (term (nth 7 fields)))
+           (cond ((and active (equal type +snomed-synonym+)
+                       (gethash (nth 0 fields) preferred))
+                  (setf (gethash concept displays) term))
+                 ((and (equal type +snomed-fsn+)
+                       (or active (not (gethash concept fsns))))
+                  (setf (gethash concept fsns) term))))))
       (postmodern:with-connection *db-spec*
         (let ((system-id (%ensure-uri +snomed-uri+ version
                                       "SNOMED CT" "active")))
@@ -107,26 +109,40 @@
              (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
                      *schema* table)
              (list system-id)))
-          ;; pass 3: active concepts -> term_concept (COPY)
+          ;; pass 3: every concept -> term_concept (COPY), inactive ones
+          ;; flagged in term_property. CONCEPTS stays the active set.
           (let ((writer (cl-postgres:open-db-writer
                          postmodern:*database*
                          (format nil "~a.term_concept" *schema*)
-                         '("system_id" "code" "display"))))
+                         '("system_id" "code" "display")))
+                (inactive '()))
             (%rf2-map-lines
              concept-file
              (lambda (fields)
                ;; id effectiveTime active moduleId definitionStatusId
-               (when (equal "1" (nth 2 fields))
-                 (let ((code (nth 0 fields)))
-                   (setf (gethash code concepts) t)
-                   (incf count)
-                   (cl-postgres:db-write-row
-                    writer
-                    (list system-id code
-                          (or (gethash code displays)
-                              (gethash code fsns)
-                              :null)))))))
-            (cl-postgres:close-db-writer writer))
+               (let ((code (nth 0 fields)))
+                 (if (equal "1" (nth 2 fields))
+                     (setf (gethash code concepts) t)
+                     (push code inactive))
+                 (incf count)
+                 (cl-postgres:db-write-row
+                  writer
+                  (list system-id code
+                        (or (gethash code displays)
+                            (gethash code fsns)
+                            :null))))))
+            (cl-postgres:close-db-writer writer)
+            (when inactive
+              (let ((props (cl-postgres:open-db-writer
+                            postmodern:*database*
+                            (format nil "~a.term_property" *schema*)
+                            '("system_id" "code" "property" "value"))))
+                (dolist (code inactive)
+                  (cl-postgres:db-write-row
+                   props (list system-id code "inactive" "true")))
+                (cl-postgres:close-db-writer props))
+              (format t "~&[snomed] ~d inactive concepts flagged~%"
+                      (length inactive))))
           ;; pass 4: active inferred rows: is-a into term_edge, other
           ;; attributes into term_rel; inactive and duplicate rows are dropped
           (let ((edge-writer (cl-postgres:open-db-writer

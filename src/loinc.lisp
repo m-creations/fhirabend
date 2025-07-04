@@ -67,7 +67,69 @@
                         (return run)))
                     (setf start nil))))))
 
-(defun load-loinc (path &key version)
+(defun %load-loinc-answers (path system-id seen)
+  (let ((writer (cl-postgres:open-db-writer
+                 postmodern:*database*
+                 (format nil "~a.term_concept" *schema*)
+                 '("system_id" "code" "display")))
+        (answer-col nil) (display-col nil) (ext-display-col nil)
+        (list-col nil) (list-name-col nil)
+        (count 0)
+        (closed nil))
+    (labels ((column (fields index)
+               (let ((value (and index (nth index fields))))
+                 (when (and value (plusp (length value))) value)))
+             (add (code display)
+               (when (and code (not (gethash code seen)))
+                 (setf (gethash code seen) t)
+                 (incf count)
+                 (cl-postgres:db-write-row
+                  writer (list system-id code (or display :null))))))
+      (unwind-protect
+           (progn
+             (with-open-file (stream path :external-format :utf-8)
+               (%csv-map-rows
+                stream
+                (lambda (fields)
+                  (let ((first-field (first fields)))
+                    (cond
+                      ((or (null first-field)
+                           (zerop (length first-field))
+                           (char= #\# (char first-field 0))))
+                      ((null answer-col) ; the header row
+                       (destructuring-bind (list-id list-name answer
+                                            display ext)
+                           (%column-indexes fields
+                                            '("AnswerListId"
+                                              "AnswerListName"
+                                              "AnswerStringId"
+                                              "DisplayText"
+                                              "ExtCodeDisplayName"))
+                         (setf answer-col
+                               (or answer
+                                   (error "no AnswerStringId column ~
+                                           in ~a" path))
+                               display-col display
+                               ext-display-col ext
+                               list-col list-id
+                               list-name-col list-name)))
+                      (t
+                       (add (column fields answer-col)
+                            (or (column fields display-col)
+                                (column fields ext-display-col)))
+                       (add (column fields list-col)
+                            (column fields list-name-col))))))))
+             (unless answer-col
+               (error "no header row in ~a: no line carried an ~
+                       AnswerStringId column" path))
+             (cl-postgres:close-db-writer writer)
+             (setf closed t))
+        (unless closed
+          (ignore-errors (cl-postgres:close-db-writer writer)))))
+    (format t "~&[loinc] ~d answer-list concepts~%" count)
+    count))
+
+(defun load-loinc (path &key version answer-lists)
   (let ((version (or version (%loinc-file-version path) ""))
         (count 0))
     (format t "~&[loinc] ~a ~a~%" +loinc-uri+ version)
@@ -167,6 +229,9 @@
               ;; connection
               (unless closed
                 (ignore-errors (cl-postgres:close-db-writer writer)))))
+          (when answer-lists
+            (incf count (%load-loinc-answers answer-lists system-id
+                                             seen)))
           (let ((props (cl-postgres:open-db-writer
                         postmodern:*database*
                         (format nil "~a.term_property" *schema*)

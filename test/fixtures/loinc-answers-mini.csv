@@ -1,0 +1,9 @@
+# SYNTHETIC fixture, not LOINC content: every code and name below was
+# invented for this test suite. The columns are the AnswerList.csv
+# ones a LOINC release ships under AccessoryFiles/AnswerFile/.
+"AnswerListId","AnswerListName","AnswerListOID","ExtDefinedYN","ExtDefinedAnswerListCodeSystem","ExtDefinedAnswerListLink","AnswerStringId","LocalAnswerCode","LocalAnswerCodeSystem","SequenceNumber","DisplayText","ExtCodeId","ExtCodeDisplayName","ExtCodeSystem","ExtCodeSystemVersion","ExtCodeSystemCopyrightNotice","SubsequentTextPrompt","Description","Score"
+"LL99990-1","Fictional yes/no answer list","1.2.3.4.5","N","","","LA99991-1","1","","1","Fictional yes","","","","","","","",""
+"LL99990-1","Fictional yes/no answer list","1.2.3.4.5","N","","","LA99992-9","2","","2","Fictional no","","","","","","","",""
+"LL99990-1","Fictional yes/no answer list","1.2.3.4.5","N","","","LA99993-7","3","","3","","373067005","Fictional external display","http://snomed.info/sct","","","","",""
+"LL99994-5","Fictional frequency answer list","1.2.3.4.6","N","","","LA99991-1","1","","1","Fictional yes","","","","","","","",""
+"LL99994-5","Fictional frequency answer list, ""quoted"" and long","1.2.3.4.6","N","","","LA99995-2","2","","2","Fictional often, and then some","","","","","","","",""

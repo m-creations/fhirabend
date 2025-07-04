@@ -922,6 +922,15 @@
                           property))
             '())))))
 
+(defun %term-inactive-p (system-id code)
+  (postmodern:with-connection *db-spec*
+    (and (%dynamic-query
+          (format nil "SELECT 1 FROM ~a.term_property ~
+                       WHERE system_id = $1 AND code = $2 ~
+                         AND property = 'inactive' LIMIT 1" *schema*)
+          (list system-id code))
+         t)))
+
 (defun %term-required (query-alist name)
   (or (cdr (assoc name query-alist :test #'equal))
       (fhir-error 400 "missing parameter ~a" name)))
@@ -983,16 +992,21 @@
     (unless index (%require-index))
     (unless slot
       (fhir-error 404 "code ~a not found in system ~a" code system))
-    (list :status 200 :reason "OK"
-          :headers *fhir-content-type*
-          :body (%parameters-json
-                 "name" (cons :string
-                              (let ((name (aref (term-index-uri-names index)
-                                                (aref (term-index-systems index)
-                                                      slot))))
-                                (if (plusp (length name)) name system)))
-                 "display" (cons :string
-                                 (aref (term-index-displays index) slot))))))
+    (let ((system-id (aref (term-index-systems index) slot)))
+      (list :status 200 :reason "OK"
+            :headers *fhir-content-type*
+            :body (apply #'%parameters-json
+                         "name" (cons :string
+                                      (let ((name (aref (term-index-uri-names
+                                                         index)
+                                                        system-id)))
+                                        (if (plusp (length name))
+                                            name system)))
+                         "display" (cons :string
+                                         (aref (term-index-displays index)
+                                               slot))
+                         (when (%term-inactive-p system-id code)
+                           (list "inactive" '(:boolean . t))))))))
 
 (defun %term-subsumes (params)
   (let* ((index (%require-index))
@@ -1021,6 +1035,75 @@
                               "subsumed-by")
                              (t "not-subsumed")))))))
 
+(defun %expansion-systems (ev literals unresolved)
+  (let ((uris '()))
+    (flet ((note (uri)
+             ;; an include without a system names no uri at all
+             (when uri (pushnew uri uris :test #'equal))))
+      (loop for (uri . nil) in (expand-versions-used ev) do (note uri))
+      (loop for literal across literals do (note (first literal)))
+      (loop for entry across unresolved do (note (cdr entry))))
+    uris))
+
+(defun %unresolved-blame (index unresolved system)
+  (loop for entry across unresolved
+        when (or (eq :valueset (car entry))
+                 (null system)
+                 (null (gethash system (term-index-uri-index index))))
+          return entry))
+
+(defun %vs-verdict (index bits literals unresolved system code
+                    &key pin candidate-systems)
+  (multiple-value-bind (system pin)
+      (if system
+          (multiple-value-bind (uri piped) (%parse-canonical system)
+            (values uri (or piped pin)))
+          (values nil pin))
+    (let* ((slot
+             (cond ((null system) nil)
+                   (pin (%term-slot index system code pin))
+                   (t (loop for id in (gethash
+                                       system
+                                       (term-index-uri-index index))
+                            for s = (%slot-of index id code)
+                            when (and s (plusp (sbit bits s)))
+                              return s
+                            finally (return (%term-slot index system
+                                                        code))))))
+           (member-p
+             (cond
+               (system (or (and slot (plusp (sbit bits slot)))
+                           (and (find (list system code) literals
+                                      :test #'equal)
+                                t)))
+               ;; a candidate whose versionless resolution is ambiguous is skipped
+               (t (loop for candidate in candidate-systems
+                        for s = (ignore-errors
+                                 (%term-slot index candidate code))
+                        when (and s (plusp (sbit bits s)))
+                          do (setf slot s) (return t)
+                        finally (return
+                                  (and (find code literals :key #'second
+                                                           :test #'equal)
+                                       t)))))))
+      (if member-p
+          (values :in slot nil)
+          (let ((blame (%unresolved-blame index unresolved system)))
+            (if blame
+                (values :undecidable slot blame)
+                (values :out slot nil)))))))
+
+(defun %undecidable-message (blame url code)
+  (ecase (car blame)
+    (:system (format nil "~a is not loaded: the expansion of ~a is ~
+                          unclosed over it and membership of ~a was ~
+                          not decided"
+                     (cdr blame) url code))
+    (:valueset (format nil "~a imports ~a, which is not available ~
+                            here: the expansion is unclosed over it ~
+                            and membership of ~a was not decided"
+                       url (cdr blame) code))))
+
 (defun %term-validate-code (rtype params &optional inline)
   (let* ((index (%current-term-index))
          (url (if inline
@@ -1029,10 +1112,18 @@
                   (%term-required params "url")))
          (version (cdr (assoc "version" params :test #'equal)))
          (code (%term-required params "code")))
-    (multiple-value-bind (result display message undecided)
+    (multiple-value-bind (result display message undecided inactive)
         (if (equal rtype "CodeSystem")
             (let ((slot (and index (%term-slot index url code version))))
-              (cond (slot (values t (aref (term-index-displays index) slot)))
+              (cond (slot
+                     ;; a retired code is valid and reported as inactive
+                     (values t (aref (term-index-displays index) slot)
+                             nil nil
+                             (when (%term-inactive-p
+                                    (aref (term-index-systems index) slot)
+                                    code)
+                               (format nil "~a is inactive in ~a"
+                                       code url))))
                     ;; miss path: UCUM is decided by the engine, not by loaded content
                     ((%ucum-uri-p url)
                      (multiple-value-bind (valid message)
@@ -1043,49 +1134,34 @@
                     ;; not UCUM: deciding needs loaded content
                     (t (%require-index) (values nil nil))))
             ;; ValueSet: membership in the computed expansion. A versionless
-            ;; coding matches under any loaded version of its system.
-            (let ((index (%require-index))
-                  (system (%term-required params "system"))
-                  (sys-version (cdr (assoc "systemVersion" params
-                                           :test #'equal))))
-              (multiple-value-bind (bits literals unloaded)
+            ;; coding matches any loaded version; unclosed is undecidable.
+            (let* ((index (%require-index))
+                   ;; the system is optional; the expansion then decides which system
+                   ;; the code belongs to
+                   (system (cdr (assoc "system" params :test #'equal)))
+                   (sys-version (cdr (assoc "systemVersion" params
+                                            :test #'equal)))
+                   (ev (make-expand-versions)))
+              (multiple-value-bind (bits literals unresolved)
                   (if inline
                       (%compose-bitset index inline
-                                       (or url "the supplied ValueSet"))
-                      (%valueset-bitset index url :version version))
-                (multiple-value-bind (uri piped) (%parse-canonical system)
-                  (let* ((pin (or piped sys-version))
-                         (slot
-                           (if pin
-                               (%term-slot index uri code pin)
-                               (loop for id in (gethash uri (term-index-uri-index index))
-                                     for s = (%slot-of index id code)
-                                     when (and s (plusp (sbit bits s)))
-                                       return s
-                                     finally (return (%term-slot index uri code)))))
-                         (member-p (or (and slot (plusp (sbit bits slot)))
-                                       (and (find (list uri code) literals
-                                                  :test #'equal)
-                                            t))))
-                    ;; nothing of this coding's system is loaded and the compose named
-                    ;; it: membership is undecidable, not false
-                    (let ((undecided
-                            (and (not member-p)
-                                 (null (gethash uri (term-index-uri-index
-                                                     index)))
-                                 unloaded
-                                 (find uri unloaded :test #'equal)
-                                 (format nil "~a is not loaded: the ~
-                                              expansion of ~a is ~
-                                              unclosed over it and ~
-                                              membership of ~a was ~
-                                              not decided"
-                                         uri url code))))
-                      (values (or member-p (and undecided t))
-                              (and slot
-                                   (aref (term-index-displays index) slot))
-                              nil
-                              undecided)))))))
+                                       (or url "the supplied ValueSet")
+                                       ev)
+                      (%valueset-bitset index url :version version :ev ev))
+                (multiple-value-bind (verdict slot blame)
+                    (%vs-verdict index bits literals unresolved system code
+                                 :pin sys-version
+                                 :candidate-systems
+                                 (%expansion-systems ev literals
+                                                     unresolved))
+                  (let ((undecided
+                          (when (eq verdict :undecidable)
+                            (%undecidable-message blame url code))))
+                    (values (or (eq verdict :in) (and undecided t))
+                            (and slot
+                                 (aref (term-index-displays index) slot))
+                            nil
+                            undecided))))))
       ;; a rejection always names its reason
       (let ((supplied (cdr (assoc "display" params :test #'equal))))
         (list
@@ -1099,6 +1175,14 @@
              "message" (cons :string undecided)
              "issues" (cons :resource
                             (%issues-outcome "warning" undecided))))
+           (inactive
+            (%parameters-json
+             "result" '(:boolean . t)
+             "display" (cons :string (or display ""))
+             "inactive" '(:boolean . t)
+             "message" (cons :string inactive)
+             "issues" (cons :resource
+                            (%issues-outcome "warning" inactive))))
            ((and result supplied display
                  (not (equal supplied display)))
             ;; wrong display, right code: a warning, not a rejection
@@ -1128,13 +1212,18 @@
                                      (format nil "unknown code ~a in ~
                                                   code system ~a"
                                              code url)
-                                     (format nil "code ~a from system ~
-                                                  ~a is not in value ~
-                                                  set ~a"
-                                             code
+                                     (let ((system
                                              (cdr (assoc "system" params
-                                                         :test #'equal))
-                                             url))))))))))))
+                                                         :test #'equal))))
+                                       (if system
+                                           (format nil "code ~a from ~
+                                                        system ~a is ~
+                                                        not in value ~
+                                                        set ~a"
+                                                   code system url)
+                                           (format nil "code ~a is not ~
+                                                        in value set ~a"
+                                                   code url))))))))))))))
 
 (defun %valueset-compose (url &key version)
   (multiple-value-bind (url piped) (%parse-canonical url)
@@ -1190,28 +1279,103 @@
       (let ((explicit (or piped (%string-member include "version"))))
         (values (%resolved-system-id index uri explicit ev) uri)))))
 
+(defparameter +valueset-import-depth+ 8)
+
+(defun %include-imports (include)
+  (let ((imports (jaysimd:json-get include "valueSet")))
+    (case (and imports (jaysimd:json-type imports))
+      (:array (let ((urls '()))
+                (jaysimd:map-json-array
+                 (lambda (url)
+                   (when (eq :string (jaysimd:json-type url))
+                     (push (jaysimd:json-value url) urls)))
+                 imports)
+                (nreverse urls)))
+      (:string (list (jaysimd:json-value imports)))
+      (t nil))))
+
+(defun %imported-bitset (index url unloaded ev depth)
+  (if (>= depth +valueset-import-depth+)
+      (progn (vector-push-extend (cons :valueset url) unloaded)
+             (values nil nil nil))
+      (handler-case
+          (multiple-value-bind (bits lits sub-unloaded)
+              (%valueset-bitset index url :ev ev :depth (1+ depth))
+            ;; what the import could not close over, the importer cannot either
+            (loop for entry across sub-unloaded
+                  do (vector-push-extend entry unloaded))
+            (values bits (coerce lits 'list) t))
+        (fhir-error ()
+          (vector-push-extend (cons :valueset url) unloaded)
+          (values nil nil nil)))))
+
+(defun %apply-import-include (index include imports bits set literals
+                              unloaded ev depth)
+  (let* ((capacity (term-index-capacity index))
+         (own (make-array capacity :element-type 'bit :initial-element 0))
+         ;; :ALL until the first arm constrains them; the literals of an
+         ;; import intersect like the bits do
+         (own-literals :all))
+    (if (%string-member include "system")
+        (let ((v (make-array 0 :adjustable t :fill-pointer t)))
+          (%apply-plain-include index include own 1 v unloaded ev)
+          (setf own-literals (coerce v 'list)))
+        (fill own 1))
+    (dolist (url imports)
+      (multiple-value-bind (import-bits import-literals resolved)
+          (%imported-bitset index url unloaded ev depth)
+        (cond (resolved
+               (bit-and own import-bits own)
+               (setf own-literals
+                     (if (eq own-literals :all)
+                         import-literals
+                         (intersection own-literals import-literals
+                                       :test #'equal))))
+              (t
+               ;; the import contributes nothing; UNLOADED carries the reason
+               (fill own 0)
+               (setf own-literals '())))))
+    (if (plusp set)
+        (bit-ior bits own bits)
+        (bit-andc2 bits own bits))
+    (when (plusp set)
+      (dolist (literal (if (eq own-literals :all) '() own-literals))
+        (vector-push-extend literal literals)))))
+
 (defun %apply-include (index include bits set literals unloaded
-                       &optional ev)
+                       &optional ev (depth 0))
+  (let ((imports (%include-imports include)))
+    (if imports
+        (%apply-import-include index include imports bits set literals
+                               unloaded ev depth)
+        (%apply-plain-include index include bits set literals unloaded
+                              ev))))
+
+(defun %apply-plain-include (index include bits set literals unloaded
+                             &optional ev)
   (multiple-value-bind (system-id system)
       (%include-system-id index include ev)
     (let* ((concepts (jaysimd:json-get include "concept"))
            (filters (jaysimd:json-get include "filter")))
       (unless system-id
-      (if (and concepts (eq :array (jaysimd:json-type concepts)))
-          (when (plusp set)
-            (jaysimd:map-json-array
-             (lambda (concept)
-               (let ((code (%string-member concept "code")))
-                 (when code
-                   (vector-push-extend (list system code) literals))))
-             concepts))
+        (cond
+          ;; an include naming no system selects nothing and blames nothing
+          ((null system))
+          ((and concepts (eq :array (jaysimd:json-type concepts)))
+           (when (plusp set)
+             (jaysimd:map-json-array
+              (lambda (concept)
+                (let ((code (%string-member concept "code")))
+                  (when code
+                    (vector-push-extend (list system code) literals))))
+              concepts)))
           ;; a UCUM include that is not an enumeration is refused by name
-          (if (%ucum-uri-p system)
-              (fhir-error 400 "~a cannot be enumerated: UCUM is a ~
-                               grammar, only enumerated codes compose ~
-                               over it" system)
-              (vector-push-extend system unloaded)))
-        (return-from %apply-include))
+          ((%ucum-uri-p system)
+           (fhir-error 400 "~a cannot be enumerated: UCUM is a ~
+                            grammar, only enumerated codes compose ~
+                            over it" system))
+          (t (vector-push-extend (cons :system system) unloaded)))
+        (return-from %apply-plain-include))
       (cond
         ((and concepts (eq :array (jaysimd:json-type concepts)))
          (jaysimd:map-json-array
@@ -1263,7 +1427,7 @@
            (when (= system-id (aref (term-index-systems index) slot))
              (setf (sbit bits slot) set))))))))
 
-(defun %compose-bitset (index root url &optional ev)
+(defun %compose-bitset (index root url &optional ev (depth 0))
   (let ((bits (make-array (term-index-capacity index)
                           :element-type 'bit :initial-element 0))
         (literals (make-array 0 :adjustable t :fill-pointer t))
@@ -1275,21 +1439,23 @@
         (when (and includes (eq :array (jaysimd:json-type includes)))
           (jaysimd:map-json-array
            (lambda (include)
-             (%apply-include index include bits 1 literals unloaded ev))
+             (%apply-include index include bits 1 literals unloaded ev
+                             depth))
            includes)))
       (let ((excludes (jaysimd:json-get compose "exclude")))
         (when (and excludes (eq :array (jaysimd:json-type excludes)))
           (jaysimd:map-json-array
            (lambda (exclude)
-             (%apply-include index exclude bits 0 literals unloaded ev))
+             (%apply-include index exclude bits 0 literals unloaded ev
+                             depth))
            excludes))))
     (values bits literals unloaded)))
 
-(defun %valueset-bitset (index url &key version ev)
+(defun %valueset-bitset (index url &key version ev (depth 0))
   (if (%parse-implicit-valueset url)
       (%implicit-valueset-bitset index url :version version :ev ev)
       (%compose-bitset index (%valueset-compose url :version version)
-                       url ev)))
+                       url ev depth)))
 
 (defun %expand-integer (params name default)
   (let ((value (cdr (assoc name params :test #'equal))))
@@ -1385,11 +1551,16 @@
         (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],"))
       (let ((entries
               (append
-               (loop for system in (remove-duplicates
-                                    (coerce unloaded 'list)
-                                    :test #'equal)
-                     collect (format nil "{\"name\":\"excluded-system\",\"valueUri\":\"~a\"}"
-                                     (%json-escape system)))
+               ;; what the expansion could not close over, by kind: an unloaded
+               ;; code system or an imported value set this server does not hold
+               (loop for (kind . uri) in (remove-duplicates
+                                          (coerce unloaded 'list)
+                                          :test #'equal)
+                     collect (format nil "{\"name\":\"~a\",\"valueUri\":\"~a\"}"
+                                     (ecase kind
+                                       (:system "excluded-system")
+                                       (:valueset "excluded-valueset"))
+                                     (%json-escape uri)))
                ;; report the system versions the expansion drew from
                (loop for (uri . version) in (expand-versions-used ev)
                      collect (format nil "{\"name\":\"used-codesystem\",\"valueUri\":\"~a\"}"

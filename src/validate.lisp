@@ -153,37 +153,17 @@
 (defvar *binding-lock* (sb-thread:make-mutex :name "fhirabend-bindings"))
 
 (defun %invalidate-binding-cache (url)
+  (declare (ignore url))
   (let ((index (ignore-errors (%current-term-index))))
     (when index
       (sb-thread:with-mutex (*binding-lock*)
-        (let ((per-index (gethash index *binding-caches*)))
-          (when per-index
-            (let ((stale '()))
-              (loop for key being the hash-keys of per-index
-                    when (and (stringp key)
-                              (or (equal key url)
-                                  (let ((bar (position #\| key)))
-                                    (and bar (= bar (length url))
-                                         (string= key url :end1 bar)))))
-                      do (push key stale))
-              (dolist (key stale) (remhash key per-index)))))))))
-
-(defparameter *binding-code-set-limit* 20000)
+        (remhash index *binding-caches*)))))
 
 (defstruct (%vs-entry (:constructor %make-vs-entry))
-  bits literals
-  codes    ; hash, :skip, or NIL (not yet built)
-  systems) ; the code-system uris this resolution drew on
-
-(defun %vs-systems (ev literals unloaded)
-  (let ((uris '()))
-    (flet ((note (uri)
-             ;; an include without a system names no uri at all
-             (when uri (pushnew uri uris :test #'equal))))
-      (loop for (uri . nil) in (expand-versions-used ev) do (note uri))
-      (loop for literal across literals do (note (first literal)))
-      (loop for uri across unloaded do (note uri)))
-    uris))
+  bits
+  literals
+  unresolved ; what the expansion could not close over, see %VS-VERDICT
+  systems)   ; the uris this resolution drew on
 
 (defun %vs-resolution (index vs-url)
   (let ((per-index
@@ -198,12 +178,14 @@
                     ;; the collector is carried only for its USED list: the systems
                     ;; this resolution depends on
                     (let ((ev (make-expand-versions)))
-                      (multiple-value-bind (bits literals unloaded)
+                      (multiple-value-bind (bits literals unresolved)
                           (%valueset-bitset index vs-url :ev ev)
                         (%make-vs-entry
                          :bits bits
                          :literals (coerce literals 'list)
-                         :systems (%vs-systems ev literals unloaded))))
+                         :unresolved unresolved
+                         :systems (%expansion-systems ev literals
+                                                      unresolved))))
                   (error () :unresolvable))))
           (sb-thread:with-mutex (*binding-lock*)
             (or (gethash vs-url per-index)
@@ -218,7 +200,7 @@
                                              :initial-element 0)
                         bits)
          :literals (%vs-entry-literals entry)
-         :codes (%vs-entry-codes entry)
+         :unresolved (%vs-entry-unresolved entry)
          :systems (%vs-entry-systems entry)))))
 
 (defun %swap-term-index/carry (old-index new-index uris)
@@ -246,28 +228,6 @@
       (%swap-term-index new-index))
     (values kept dropped)))
 
-(defun %vs-entry-code-set (index entry)
-  (or (%vs-entry-codes entry)
-      (setf (%vs-entry-codes entry)
-            (let* ((bits (%vs-entry-bits entry))
-                   (literals (%vs-entry-literals entry))
-                   (n (+ (count 1 bits) (length literals))))
-              (if (or (zerop n) (> n *binding-code-set-limit*))
-                  :skip
-                  (let ((h (make-hash-table :test #'equal)))
-                    (loop with slot = (position 1 bits)
-                          while slot
-                          do (setf (gethash (aref (term-index-codes
-                                                   index)
-                                                  slot)
-                                            h)
-                                   t)
-                             (setf slot (position 1 bits
-                                                  :start (1+ slot))))
-                    (dolist (l literals)
-                      (setf (gethash (second l) h) t))
-                    h))))))
-
 (defun %vs-membership (vs-url system code)
   (let ((index (ignore-errors (%current-term-index))))
     (unless index
@@ -275,25 +235,15 @@
     (let ((entry (%vs-resolution index vs-url)))
       (when (eq entry :unresolvable)
         (return-from %vs-membership (values nil nil)))
-      (let ((bits (%vs-entry-bits entry))
-            (literals (%vs-entry-literals entry)))
-        (if system
-            (let ((slot (%term-slot index system code)))
-              (cond
-                ((and (null slot)
-                      (not (find system literals
-                                 :key #'first :test #'equal)))
-                 (values nil nil))
-                (t
-                 (values (or (and slot (plusp (sbit bits slot)))
-                             (and (find (list system code) literals
-                                        :test #'equal)
-                                  t))
-                         t))))
-            (let ((set (%vs-entry-code-set index entry)))
-              (if (eq set :skip)
-                  (values nil nil)
-                  (values (and (gethash code set) t) t))))))))
+      (ecase (%vs-verdict index
+                          (%vs-entry-bits entry)
+                          (%vs-entry-literals entry)
+                          (%vs-entry-unresolved entry)
+                          system code
+                          :candidate-systems (%vs-entry-systems entry))
+        (:in (values t t))
+        (:out (values nil t))
+        (:undecidable (values nil nil))))))
 
 (defparameter +base-sd-prefix+ "http://hl7.org/fhir/StructureDefinition/")
 

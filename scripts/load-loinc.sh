@@ -46,19 +46,27 @@ fi
 VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
 case "$SRC" in
     *.zip)
-        unzip -o -q -d "$WORK" "$SRC" 'LoincTable/Loinc*.csv'
+        unzip -o -q -d "$WORK" "$SRC" 'LoincTable/Loinc*.csv' \
+              'AccessoryFiles/AnswerFile/AnswerList.csv' || true
         SRC=$(ls "$WORK"/LoincTable/Loinc.csv \
                  "$WORK"/LoincTable/LoincTableCore.csv 2>/dev/null | head -1)
         [ -n "$SRC" ] || { echo "ERROR: no LoincTable/Loinc*.csv in the zip" >&2; exit 1; }
+        ANSWERS="$WORK/AccessoryFiles/AnswerFile/AnswerList.csv"
         ;;
 esac
+
+# answer codes (LA...); a LoincTableCore export ships without
+# them. ANSWER_LIST overrides the path.
+ANSWERS="${ANSWER_LIST:-${ANSWERS:-}}"
+[ -n "$ANSWERS" ] && [ -f "$ANSWERS" ] || ANSWERS=""
 
 export PGHOST="${PGHOST:-$(cd "$HERE/../dev" && pwd)/run}"
 OUT=$(sbcl --dynamic-space-size 8192 --non-interactive \
   --eval '(ql:quickload "fhirabend" :silent t)' \
   --eval "(multiple-value-bind (count version)
               (fhirabend:load-loinc \"$SRC\"
-                                    ${VERSION:+:version \"$VERSION\"})
+                                    ${VERSION:+:version \"$VERSION\"}
+                                    ${ANSWERS:+:answer-lists \"$ANSWERS\"})
             (format t \"~&RESULT ~d ~a~%\" count version))")
 echo "$OUT" | tail -3
 VERSION=$(echo "$OUT" | grep -E '^RESULT ' | awk '{print $3}')

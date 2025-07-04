@@ -1,8 +1,10 @@
-# Wildcard-edge semantics beyond ADR 16 scope (terminology v2):
-# 1.x-pattern ValueSets expected to error on ambiguity, and
-# check/force interactions with wildcard composes + versionless
-# codings. A test listed here failing is expected; one NOT listed
-# failing is a regression (run.py exits non-zero).
+# Tests expected to fail. One listed here failing is expected; one NOT
+# listed failing is a regression (run.py exits non-zero).
+#
+# 1. Wildcard-edge semantics beyond ADR 16 scope (terminology v2):
+#    1.x-pattern ValueSets expected to error on ambiguity, and
+#    check/force interactions with wildcard composes + versionless
+#    codings.
 coding-v10-vs1w
 coding-v10-vs1w-default
 coding-v10-vs1w-check
@@ -16,9 +18,15 @@ vs-expand-v-wb
 vs-expand-v-wb-default
 vs-expand-v-n-check-request
 vs-expand-v-wb-check
-indirect-expand-one
-indirect-expand-two
-indirect-expand-zero
+# 2. Version pinning of an IMPORTED value set: these pass
+#    `default-valueset-version` alongside the url, which pins the
+#    version of the value set a compose.include.valueSet names.
+#    $expand's version-parameter family (ADR 16) covers the code
+#    SYSTEM versions only, so the import resolves to the latest loaded
+#    version of the imported value set instead of the pinned one. The
+#    imports themselves are expanded (ADR 29 divergence round); the
+#    unpinned indirect tests pass.
 indirect-expand-zero-pinned
-indirect-validation-two
-indirect-validation-zero
+indirect-expand-zero-pinned-wrong
+indirect-validation-zero-pinned
+indirect-validation-zero-pinned-wrong
