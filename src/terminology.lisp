@@ -958,12 +958,15 @@
                                     name v)))))
     (write-string "]}" s)))
 
-(defun %issues-outcome (severity text &optional expression)
+(defun %issues-outcome (severity text &optional expression tx-issue-type)
   (format nil "{\"resourceType\":\"OperationOutcome\",\"issue\":~
-               [{\"severity\":\"~a\",\"code\":\"invalid\",~
-                 \"details\":{\"text\":\"~a\"}~
+               [{\"severity\":\"~a\",\"code\":\"~a\",~
+                 \"details\":{~
+                   ~@[\"coding\":[{\"system\":\"http://hl7.org/fhir/tools/CodeSystem/tx-issue-type\",\"code\":\"~a\"}],~]~
+                 \"text\":\"~a\"}~
                  ~@[,\"expression\":[\"~a\"]~]}]}"
-          severity (%json-escape text) expression))
+          severity (if tx-issue-type "code-invalid" "invalid")
+          tx-issue-type (%json-escape text) expression))
 
 (defparameter +ucum-uri+ "http://unitsofmeasure.org")
 
@@ -1204,26 +1207,36 @@
             (%parameters-json "result" '(:boolean . t)
                               "display" (cons :string (or display ""))))
            (t
-            (%parameters-json
-             "result" '(:boolean . nil)
-             "message" (cons :string
-                             (or message
-                                 (if (equal rtype "CodeSystem")
-                                     (format nil "unknown code ~a in ~
-                                                  code system ~a"
-                                             code url)
-                                     (let ((system
-                                             (cdr (assoc "system" params
-                                                         :test #'equal))))
-                                       (if system
-                                           (format nil "code ~a from ~
-                                                        system ~a is ~
-                                                        not in value ~
-                                                        set ~a"
-                                                   code system url)
-                                           (format nil "code ~a is not ~
-                                                        in value set ~a"
-                                                   code url))))))))))))))
+            (let ((text
+                    (or message
+                        (if (equal rtype "CodeSystem")
+                            (format nil "unknown code ~a in ~
+                                         code system ~a"
+                                    code url)
+                            (let ((system
+                                    (cdr (assoc "system" params
+                                                :test #'equal))))
+                              (if system
+                                  (format nil "code ~a from ~
+                                               system ~a is ~
+                                               not in value ~
+                                               set ~a"
+                                          code system url)
+                                  (format nil "code ~a is not ~
+                                               in value set ~a"
+                                          code url)))))))
+              ;; a ValueSet rejection is coded not-in-vs, so the asking validator
+              ;; decides severity; a CodeSystem rejection stays uncoded
+              (if (equal rtype "CodeSystem")
+                  (%parameters-json
+                   "result" '(:boolean . nil)
+                   "message" (cons :string text))
+                  (%parameters-json
+                   "result" '(:boolean . nil)
+                   "message" (cons :string text)
+                   "issues" (cons :resource
+                                  (%issues-outcome "error" text nil
+                                                   "not-in-vs"))))))))))))
 
 (defun %valueset-compose (url &key version)
   (multiple-value-bind (url piped) (%parse-canonical url)
