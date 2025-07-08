@@ -133,6 +133,19 @@
                        (and (search "\"valueBoolean\":true" body) t))))
               (is (in-vs "99999-12"))
               (is (not (in-vs "99999-1"))))
+            ;; op `in`: the same property against a comma-separated
+            ;; list, surrounding whitespace trimmed
+            (let ((in-url (format nil "~a-in" vs-url)))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/ValueSet"
+                          (format nil "{\"resourceType\":\"ValueSet\",\"url\":\"~a\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"~a\",\"version\":\"~a\",\"filter\":[{\"property\":\"SCALE_TYP\",\"op\":\"in\",\"value\":\"Doc, Nom\"}]}]}}"
+                                  in-url loinc version))))
+              (multiple-value-bind (status body)
+                  (curl-rest "GET" (format nil "/fhir/ValueSet/$expand?url=~a"
+                                           (url-encode in-url)))
+                (is (= 200 status))
+                ;; one Doc plus three Nom
+                (is (= 4 (fetch-total body)))))
             ;; a property the system does not store is refused by name
             (multiple-value-bind (status body)
                 (curl-rest "POST" "/fhir/ValueSet"
@@ -229,3 +242,33 @@
             (fhirabend::%remove-term-system loinc "2.99")))
         (is (plusp (fhirabend:compile-terminology)))
         (is (null (%lookup-display loinc "LA99991-1"))))))
+
+(deftest test-loinc-parts ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((loinc "http://loinc.org")
+            (parts (asdf:system-relative-pathname
+                    "fhirabend" "test/fixtures/loinc-parts-mini.csv")))
+        (ensure-server)
+        (unwind-protect
+             (multiple-value-bind (count version)
+                 (fhirabend:load-loinc (%loinc-fixture) :parts parts)
+               ;; 18 from the main table plus 3 active parts; the
+               ;; DEPRECATED part is dropped as a DEPRECATED release
+               ;; row is
+               (is (= 21 count))
+               (is (= 21 (%loinc-concept-count version)))
+               (is (plusp (fhirabend:compile-terminology)))
+               (is (equal "Fictional component, displayed"
+                          (%lookup-display loinc "LP99990-1")))
+               ;; no PartDisplayName: the part name answers
+               (is (equal "Fictional property"
+                          (%lookup-display loinc "LP99991-9")))
+               (is (%validate-code-p loinc "LP99992-7"))
+               (is (not (%validate-code-p loinc "LP99993-5")))
+               ;; the main table is untouched by the second pass
+               (is (%validate-code-p loinc "99999-1")))
+          (postmodern:with-connection fhirabend::*db-spec*
+            (fhirabend::%remove-term-system loinc "2.99")))
+        (is (plusp (fhirabend:compile-terminology)))
+        (is (null (%lookup-display loinc "LP99990-1"))))))

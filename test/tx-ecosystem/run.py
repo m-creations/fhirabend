@@ -39,6 +39,9 @@ for suite in j['suites']:
         if 'valueSetVersion' in p:
             url += '|' + p['valueSetVersion']['valueString']
         q.append(('url', url))
+        if 'default-valueset-version' in p:
+            q.append(('default-valueset-version',
+                      p['default-valueset-version']['valueCanonical']))
         if 'profile' in t:
             for pp in load(t['profile']).get('parameter', []):
                 if pp['name'] in ('system-version', 'check-system-version',

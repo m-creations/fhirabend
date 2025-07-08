@@ -1,0 +1,8 @@
+# SYNTHETIC fixture, not LOINC content: every code and name below was
+# invented for this test suite. The columns are the Part.csv ones a
+# LOINC release ships under AccessoryFiles/PartFile/.
+"PartNumber","PartTypeName","PartName","PartDisplayName","Status"
+"LP99990-1","COMPONENT","Fictional component","Fictional component, displayed","ACTIVE"
+"LP99991-9","PROPERTY","Fictional property","","ACTIVE"
+"LP99992-7","SYSTEM","Fictional ""quoted"" system","Fictional quoted system","ACTIVE"
+"LP99993-5","METHOD","Fictional retired part","Fictional retired part","DEPRECATED"

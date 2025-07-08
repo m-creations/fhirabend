@@ -129,7 +129,66 @@
     (format t "~&[loinc] ~d answer-list concepts~%" count)
     count))
 
-(defun load-loinc (path &key version answer-lists)
+(defun %load-loinc-parts (path system-id seen)
+  (let ((writer (cl-postgres:open-db-writer
+                 postmodern:*database*
+                 (format nil "~a.term_concept" *schema*)
+                 '("system_id" "code" "display")))
+        (code-col nil) (name-col nil) (display-col nil) (status-col nil)
+        (count 0)
+        (closed nil))
+    (flet ((column (fields index)
+             (let ((value (and index (nth index fields))))
+               (when (and value (plusp (length value))) value))))
+      (unwind-protect
+           (progn
+             (with-open-file (stream path :external-format :utf-8)
+               (%csv-map-rows
+                stream
+                (lambda (fields)
+                  (let ((first-field (first fields)))
+                    (cond
+                      ((or (null first-field)
+                           (zerop (length first-field))
+                           (char= #\# (char first-field 0))))
+                      ((null code-col) ; the header row
+                       (destructuring-bind (code name display status)
+                           (%column-indexes fields
+                                            '("PartNumber" "PartName"
+                                              "PartDisplayName" "Status"))
+                         (setf code-col
+                               (or code
+                                   (error "no PartNumber column in ~a"
+                                          path))
+                               name-col name
+                               display-col display
+                               status-col status)))
+                      (t
+                       (let ((code (column fields code-col)))
+                         (when (and code
+                                    (not (string-equal
+                                          "DEPRECATED"
+                                          (column fields status-col)))
+                                    (not (gethash code seen)))
+                           (setf (gethash code seen) t)
+                           (incf count)
+                           (cl-postgres:db-write-row
+                            writer
+                            (list system-id code
+                                  (or (column fields display-col)
+                                      (column fields name-col)
+                                      :null)))))))))))
+             (unless code-col
+               (error "no header row in ~a: no line carried a ~
+                       PartNumber column" path))
+             (cl-postgres:close-db-writer writer)
+             (setf closed t))
+        (unless closed
+          (ignore-errors (cl-postgres:close-db-writer writer)))))
+    (format t "~&[loinc] ~d part concepts~%" count)
+    count))
+
+(defun load-loinc (path &key version answer-lists parts)
   (let ((version (or version (%loinc-file-version path) ""))
         (count 0))
     (format t "~&[loinc] ~a ~a~%" +loinc-uri+ version)
@@ -232,6 +291,8 @@
           (when answer-lists
             (incf count (%load-loinc-answers answer-lists system-id
                                              seen)))
+          (when parts
+            (incf count (%load-loinc-parts parts system-id seen)))
           (let ((props (cl-postgres:open-db-writer
                         postmodern:*database*
                         (format nil "~a.term_property" *schema*)

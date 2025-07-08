@@ -47,18 +47,22 @@ VERSION=$(basename "$SRC" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
 case "$SRC" in
     *.zip)
         unzip -o -q -d "$WORK" "$SRC" 'LoincTable/Loinc*.csv' \
-              'AccessoryFiles/AnswerFile/AnswerList.csv' || true
+              'AccessoryFiles/AnswerFile/AnswerList.csv' \
+              'AccessoryFiles/PartFile/Part.csv' || true
         SRC=$(ls "$WORK"/LoincTable/Loinc.csv \
                  "$WORK"/LoincTable/LoincTableCore.csv 2>/dev/null | head -1)
         [ -n "$SRC" ] || { echo "ERROR: no LoincTable/Loinc*.csv in the zip" >&2; exit 1; }
         ANSWERS="$WORK/AccessoryFiles/AnswerFile/AnswerList.csv"
+        PARTS="$WORK/AccessoryFiles/PartFile/Part.csv"
         ;;
 esac
 
-# answer codes (LA...); a LoincTableCore export ships without
-# them. ANSWER_LIST overrides the path.
+# answer codes (LA...) and part codes (LP...); a LoincTableCore
+# export has neither. ANSWER_LIST and PART_FILE override the paths.
 ANSWERS="${ANSWER_LIST:-${ANSWERS:-}}"
 [ -n "$ANSWERS" ] && [ -f "$ANSWERS" ] || ANSWERS=""
+PARTS="${PART_FILE:-${PARTS:-}}"
+[ -n "$PARTS" ] && [ -f "$PARTS" ] || PARTS=""
 
 export PGHOST="${PGHOST:-$(cd "$HERE/../dev" && pwd)/run}"
 OUT=$(sbcl --dynamic-space-size 8192 --non-interactive \
@@ -66,7 +70,8 @@ OUT=$(sbcl --dynamic-space-size 8192 --non-interactive \
   --eval "(multiple-value-bind (count version)
               (fhirabend:load-loinc \"$SRC\"
                                     ${VERSION:+:version \"$VERSION\"}
-                                    ${ANSWERS:+:answer-lists \"$ANSWERS\"})
+                                    ${ANSWERS:+:answer-lists \"$ANSWERS\"}
+                                    ${PARTS:+:parts \"$PARTS\"})
             (format t \"~&RESULT ~d ~a~%\" count version))")
 echo "$OUT" | tail -3
 VERSION=$(echo "$OUT" | grep -E '^RESULT ' | awk '{print $3}')

@@ -80,6 +80,16 @@
     (cl-postgres:exec-prepared conn "" params
                                'cl-postgres:list-row-reader)))
 
+(defun %dynamic-query-rows (sql params fn)
+  (let ((conn postmodern:*database*))
+    (cl-postgres:prepare-query conn "" sql)
+    (cl-postgres:exec-prepared
+     conn "" params
+     (cl-postgres:row-reader (fields)
+       (loop while (cl-postgres:next-row)
+             do (apply fn (loop for field across fields
+                                collect (cl-postgres:next-field field))))))))
+
 (defun %qp (qb value &optional (cast "jsonb"))
   (push value (%qb-params qb))
   (format nil "$~d::~a" (incf (%qb-count qb)) cast))

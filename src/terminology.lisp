@@ -251,8 +251,8 @@
 
 (defun %compile-system-slice (id base limit rows edge-rows systems
                               codes displays entries exits ancestors)
-  (let ((phash (perfect-hash:build (mapcar #'second rows))))
-    (loop for (nil code display) in rows
+  (let ((phash (perfect-hash:build (mapcar #'first rows))))
+    (loop for (code display) in rows
           for slot = (+ base (perfect-hash:lookup phash code))
           do (setf (aref systems slot) id
                    (aref codes slot) code
@@ -266,7 +266,7 @@
             (kids (make-array limit :initial-element '()))
             (dag nil))
         ;; adjacency from term_edge; edges naming unknown codes are ignored
-        (loop for (nil child parent) in edge-rows
+        (loop for (child parent) in edge-rows
               for cslot = (slot-of child)
               for pslot = (slot-of parent)
               when (and cslot pslot)
@@ -356,40 +356,31 @@
                           uri-ids uri-index)
         (%load-term-uris)
       (let* ((n-systems (length uris))
-             (rows (%dynamic-query
-                    (format nil "SELECT system_id, code, ~
-                                        COALESCE(display,'') ~
-                                 FROM ~a.term_concept ~
-                                 ORDER BY system_id, code" *schema*)
-                    '()))
-             (edge-rows (%dynamic-query
-                         (format nil "SELECT system_id, child_code, ~
-                                             parent_code ~
-                                      FROM ~a.term_edge" *schema*)
-                         '()))
-             (by-system (make-array n-systems :initial-element '()))
              (edges-by-system (make-array n-systems :initial-element '()))
              (phashes (make-array n-systems :initial-element nil))
              (bases (make-array n-systems :initial-element nil))
              (limits (make-array n-systems :initial-element 0))
              (live 0)
              (capacity 0))
-        (dolist (row rows)
-          (let ((id (first row)))
-            (when (and (< id n-systems) (aref uris id))
-              (push row (aref by-system id))
-              (incf live))))
-        (dolist (row edge-rows)
-          (let ((id (first row)))
-            (when (< id n-systems)
-              (push row (aref edges-by-system id)))))
-        ;; one contiguous range per system, in id order, each with slack
-        (dotimes (id n-systems)
-          (let ((n (length (aref by-system id))))
-            (when (plusp n)
-              (setf (aref bases id) capacity
-                    (aref limits id) (%system-slack n))
-              (incf capacity (aref limits id)))))
+        ;; the ranges are laid out from the counts alone
+        (%dynamic-query-rows
+         (format nil "SELECT system_id, count(*) FROM ~a.term_concept ~
+                      GROUP BY system_id" *schema*)
+         '()
+         (lambda (id n)
+           (when (and (< id n-systems) (aref uris id) (plusp n))
+             (incf live n)
+             (setf (aref bases id) capacity
+                   (aref limits id) (%system-slack n))
+             (incf capacity (aref limits id)))))
+        (%dynamic-query-rows
+         (format nil "SELECT system_id, child_code, parent_code ~
+                      FROM ~a.term_edge" *schema*)
+         '()
+         (lambda (id child parent)
+           (when (and (< id n-systems) (aref bases id))
+             (push (list child parent)
+                   (aref edges-by-system id)))))
         (let ((systems (make-array capacity :element-type '(unsigned-byte 32)
                                             :initial-element 0))
               (codes (make-array capacity :initial-element nil))
@@ -399,15 +390,34 @@
               (exits (make-array capacity :element-type '(unsigned-byte 32)
                                           :initial-element 0))
               (ancestors (make-array capacity :initial-element nil)))
-          (dotimes (id n-systems)
-            (when (aref bases id)
-              (setf (aref phashes id)
-                    (%compile-system-slice id (aref bases id)
-                                           (aref limits id)
-                                           (aref by-system id)
-                                           (aref edges-by-system id)
-                                           systems codes displays
-                                           entries exits ancestors))))
+          ;; one system at a time: the rows arrive in system order, and each
+          ;; slice is built and its rows dropped before the next arrives
+          (let ((current nil)
+                (buffer '()))
+            (flet ((flush ()
+                     (when (and current (< current n-systems)
+                                (aref bases current))
+                       (setf (aref phashes current)
+                             (%compile-system-slice
+                              current (aref bases current)
+                              (aref limits current)
+                              buffer (aref edges-by-system current)
+                              systems codes displays entries exits
+                              ancestors)
+                             (aref edges-by-system current) nil))
+                     (setf buffer '())))
+              (%dynamic-query-rows
+               (format nil "SELECT system_id, code, COALESCE(display,'') ~
+                            FROM ~a.term_concept ~
+                            ORDER BY system_id, code" *schema*)
+               '()
+               (lambda (id code display)
+                 (unless (eql id current)
+                   (flush)
+                   (setf current id))
+                 (when (and (< id n-systems) (aref bases id))
+                   (push (list code display) buffer))))
+              (flush)))
           (flet ((slot-of (system-id code)
                    (let ((phash (and (< system-id n-systems)
                                      (aref phashes system-id))))
@@ -479,21 +489,20 @@
   index)
 
 (defun %compile-rels-and-refsets (slot-of capacity)
-  (let ((rows (%dynamic-query
-               (format nil "SELECT system_id, source_code, ~
-                                   type_code, target_code, ~
-                                   rel_group ~
-                            FROM ~a.term_rel" *schema*)
-               '()))
-        (per-slot (make-array capacity :initial-element '()))
+  (let ((per-slot (make-array capacity :initial-element '()))
         (total 0))
-    (loop for (system-id source type target group) in rows
-          for sslot = (funcall slot-of system-id source)
-          for tslot = (funcall slot-of system-id type)
-          for vslot = (funcall slot-of system-id target)
-          when (and sslot tslot vslot)
-            do (push (list tslot vslot group) (aref per-slot sslot))
-               (incf total))
+    (%dynamic-query-rows
+     (format nil "SELECT system_id, source_code, type_code, ~
+                         target_code, rel_group ~
+                  FROM ~a.term_rel" *schema*)
+     '()
+     (lambda (system-id source type target group)
+       (let ((sslot (funcall slot-of system-id source))
+             (tslot (funcall slot-of system-id type))
+             (vslot (funcall slot-of system-id target)))
+         (when (and sslot tslot vslot)
+           (push (list tslot vslot group) (aref per-slot sslot))
+           (incf total)))))
     (let ((offsets (make-array (1+ capacity)
                                :element-type '(unsigned-byte 32)))
           (types (make-array total :element-type '(unsigned-byte 32)))
@@ -512,16 +521,15 @@
       (setf (aref offsets capacity) i)
       (let ((refsets (make-hash-table))
             (members (make-hash-table)))
-        (loop for (system-id refset member)
-                in (%dynamic-query
-                    (format nil "SELECT system_id, refset_code, ~
-                                        member_code ~
-                                 FROM ~a.term_refset" *schema*)
-                    '())
-              for rslot = (funcall slot-of system-id refset)
-              for mslot = (funcall slot-of system-id member)
-              when (and rslot mslot)
-                do (push mslot (gethash rslot members)))
+        (%dynamic-query-rows
+         (format nil "SELECT system_id, refset_code, member_code ~
+                      FROM ~a.term_refset" *schema*)
+         '()
+         (lambda (system-id refset member)
+           (let ((rslot (funcall slot-of system-id refset))
+                 (mslot (funcall slot-of system-id member)))
+             (when (and rslot mslot)
+               (push mslot (gethash rslot members))))))
         (loop for rslot being the hash-keys of members
                 using (hash-value slots)
               do (let ((v (sort slots #'<)))
@@ -534,31 +542,29 @@
 (defun %system-rels (id base limit slot-of)
   (let ((per-slot (make-array limit :initial-element '()))
         (total 0))
-    (loop for (source type target group)
-            in (%dynamic-query
-                (format nil "SELECT source_code, type_code, ~
-                                    target_code, rel_group ~
-                             FROM ~a.term_rel WHERE system_id = $1"
-                        *schema*)
-                (list id))
-          for sslot = (funcall slot-of source)
-          for tslot = (funcall slot-of type)
-          for vslot = (funcall slot-of target)
-          when (and sslot tslot vslot)
-            do (push (list tslot vslot group)
-                     (aref per-slot (- sslot base)))
-               (incf total))
+    (%dynamic-query-rows
+     (format nil "SELECT source_code, type_code, target_code, ~
+                         rel_group ~
+                  FROM ~a.term_rel WHERE system_id = $1" *schema*)
+     (list id)
+     (lambda (source type target group)
+       (let ((sslot (funcall slot-of source))
+             (tslot (funcall slot-of type))
+             (vslot (funcall slot-of target)))
+         (when (and sslot tslot vslot)
+           (push (list tslot vslot group)
+                 (aref per-slot (- sslot base)))
+           (incf total)))))
     (let ((members (make-hash-table)))
-      (loop for (refset member)
-              in (%dynamic-query
-                  (format nil "SELECT refset_code, member_code ~
-                               FROM ~a.term_refset WHERE system_id = $1"
-                          *schema*)
-                  (list id))
-            for rslot = (funcall slot-of refset)
-            for mslot = (funcall slot-of member)
-            when (and rslot mslot)
-              do (push mslot (gethash rslot members)))
+      (%dynamic-query-rows
+       (format nil "SELECT refset_code, member_code ~
+                    FROM ~a.term_refset WHERE system_id = $1" *schema*)
+       (list id)
+       (lambda (refset member)
+         (let ((rslot (funcall slot-of refset))
+               (mslot (funcall slot-of member)))
+           (when (and rslot mslot)
+             (push mslot (gethash rslot members))))))
       (values per-slot total
               (loop for rslot being the hash-keys of members
                       using (hash-value slots)
@@ -628,8 +634,7 @@
 (defun %compile-system (id)
   (let* ((index (%current-term-index))
          (rows (%dynamic-query
-                (format nil "SELECT system_id, code, ~
-                                    COALESCE(display,'') ~
+                (format nil "SELECT code, COALESCE(display,'') ~
                              FROM ~a.term_concept ~
                              WHERE system_id = $1 ORDER BY code"
                         *schema*)
@@ -718,8 +723,7 @@
                 (%compile-system-slice
                  id base limit rows
                  (%dynamic-query
-                  (format nil "SELECT system_id, child_code, ~
-                                      parent_code ~
+                  (format nil "SELECT child_code, parent_code ~
                                FROM ~a.term_edge WHERE system_id = $1"
                           *schema*)
                   (list id))
@@ -922,6 +926,13 @@
                           property))
             '())))))
 
+(defun %filter-value-list (value)
+  (remove ""
+          (mapcar (lambda (member)
+                    (string-trim '(#\Space #\Tab) member))
+                  (%split-on #\, value))
+          :test #'equal))
+
 (defun %term-inactive-p (system-id code)
   (postmodern:with-connection *db-spec*
     (and (%dynamic-query
@@ -1114,7 +1125,10 @@
                       (%string-member inline "url"))
                   (%term-required params "url")))
          (version (cdr (assoc "version" params :test #'equal)))
-         (code (%term-required params "code")))
+         (code (%term-required params "code"))
+         ;; activeOnly=true turns the inactive warning into a rejection
+         (active-only (equal "true" (cdr (assoc "activeOnly" params
+                                                :test #'equal)))))
     (multiple-value-bind (result display message undecided inactive)
         (if (equal rtype "CodeSystem")
             (let ((slot (and index (%term-slot index url code version))))
@@ -1144,7 +1158,9 @@
                    (system (cdr (assoc "system" params :test #'equal)))
                    (sys-version (cdr (assoc "systemVersion" params
                                             :test #'equal)))
-                   (ev (make-expand-versions)))
+                   ;; the value-set pin also decides which release of an imported
+                   ;; value set membership is asked of
+                   (ev (%valueset-versions-from-params params)))
               (multiple-value-bind (bits literals unresolved)
                   (if inline
                       (%compose-bitset index inline
@@ -1164,7 +1180,16 @@
                             (and slot
                                  (aref (term-index-displays index) slot))
                             nil
-                            undecided))))))
+                            undecided
+                            ;; the flag is looked up only where a member was found and the
+                            ;; caller asked for active codes
+                            (when (and active-only (eq verdict :in) slot
+                                       (%term-inactive-p
+                                        (aref (term-index-systems index)
+                                              slot)
+                                        code))
+                              (format nil "~a is inactive in ~a"
+                                      code url))))))))
       ;; a rejection always names its reason
       (let ((supplied (cdr (assoc "display" params :test #'equal))))
         (list
@@ -1178,6 +1203,13 @@
              "message" (cons :string undecided)
              "issues" (cons :resource
                             (%issues-outcome "warning" undecided))))
+           ((and inactive active-only)
+            (%parameters-json
+             "result" '(:boolean . nil)
+             "inactive" '(:boolean . t)
+             "message" (cons :string inactive)
+             "issues" (cons :resource
+                            (%issues-outcome "error" inactive))))
            (inactive
             (%parameters-json
              "result" '(:boolean . t)
@@ -1249,6 +1281,7 @@
   (force (make-hash-table :test #'equal))
   (system (make-hash-table :test #'equal))
   (check (make-hash-table :test #'equal))
+  (valueset (make-hash-table :test #'equal))
   (used '()))
 
 (defun %expand-versions-from-params (params)
@@ -1263,8 +1296,25 @@
                             version))
                      ((equal key "check-system-version")
                       (setf (gethash uri (expand-versions-check ev))
+                            version))
+                     ((equal key "default-valueset-version")
+                      (setf (gethash uri (expand-versions-valueset ev))
                             version)))))
     ev))
+
+(defun %valueset-versions-from-params (params)
+  (let ((ev (make-expand-versions)))
+    (loop for (key . value) in params
+          when (equal key "default-valueset-version")
+            do (multiple-value-bind (uri version) (%parse-canonical value)
+                 (setf (gethash uri (expand-versions-valueset ev))
+                       version)))
+    ev))
+
+(defun %valueset-version-pin (url ev)
+  (multiple-value-bind (base piped) (%parse-canonical url)
+    (unless piped
+      (and ev (gethash base (expand-versions-valueset ev))))))
 
 (defun %resolved-system-id (index uri explicit ev)
   (let* ((version (or (and ev (gethash uri (expand-versions-force ev)))
@@ -1319,7 +1369,13 @@
                   do (vector-push-extend entry unloaded))
             (values bits (coerce lits 'list) t))
         (fhir-error ()
-          (vector-push-extend (cons :valueset url) unloaded)
+          (let ((pin (%valueset-version-pin url ev)))
+            (vector-push-extend
+             (if pin
+                 (cons :valueset-missing
+                       (format nil "~a|~a" (%parse-canonical url) pin))
+                 (cons :valueset url))
+             unloaded))
           (values nil nil nil)))))
 
 (defun %apply-import-include (index include imports bits set literals
@@ -1424,14 +1480,26 @@
                    (dotimes (slot (term-index-capacity index))
                      (when (plusp (sbit ecl-bits slot))
                        (setf (sbit bits slot) set)))))
-                ;; a concept property the loader stored (LOINC SCALE_TYP, CLASS,
-                ;; CLASSTYPE); "concept" is the hierarchy and is excluded
-                ((and (equal op "=") property value
-                      (not (equal property "concept")))
-                 (dolist (code (%term-property-codes system-id property
-                                                     value))
+                ;; `concept = code` and `concept in a,b,c` enumerate the concepts
+                ((and (equal property "concept")
+                      (member op '("=" "in") :test #'equal)
+                      value)
+                 (dolist (code (if (equal op "=")
+                                   (list value)
+                                   (%filter-value-list value)))
                    (let ((slot (%slot-of index system-id code)))
                      (when slot (setf (sbit bits slot) set)))))
+                ;; a concept property the loader stored (LOINC SCALE_TYP, CLASS,
+                ;; CLASSTYPE), equal to one value or any of a comma-separated list
+                ((and (member op '("=" "in") :test #'equal)
+                      property value)
+                 (dolist (wanted (if (equal op "=")
+                                     (list value)
+                                     (%filter-value-list value)))
+                   (dolist (code (%term-property-codes system-id property
+                                                       wanted))
+                     (let ((slot (%slot-of index system-id code)))
+                       (when slot (setf (sbit bits slot) set))))))
                 (t (fhir-error 400 "unsupported ValueSet filter ~a ~a"
                                property op)))))
           filters))
@@ -1467,7 +1535,10 @@
 (defun %valueset-bitset (index url &key version ev (depth 0))
   (if (%parse-implicit-valueset url)
       (%implicit-valueset-bitset index url :version version :ev ev)
-      (%compose-bitset index (%valueset-compose url :version version)
+      (%compose-bitset index
+                       (%valueset-compose
+                        url :version (or version
+                                         (%valueset-version-pin url ev)))
                        url ev depth)))
 
 (defun %expand-integer (params name default)
@@ -1534,6 +1605,11 @@
             (%compose-bitset index inline
                              (or url "the supplied ValueSet") ev)
             (%valueset-bitset index url :version vs-version :ev ev))
+      ;; a version-pinned import that is not stored here is an error
+      (loop for (kind . missing) across unloaded
+            when (eq kind :valueset-missing)
+              do (fhir-error 404 "A definition for the value set ~a ~
+                                  could not be found" missing))
       (list
        :status 200 :reason "OK"
        :headers *fhir-content-type*
