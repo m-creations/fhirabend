@@ -346,14 +346,24 @@
                   (rtype (%resource-type resource)))
              ;; entries without resourceType fail in %plan-entry
              (when rtype
-               (let ((override (%guard-workflow-parsed rtype resource)))
-                 (when override (push override overrides)))
+               (%guard-workflow-shape rtype resource)
                (%maybe-validate-parsed rtype resource)))))
        entries)
       (jaysimd:map-json-array
        (lambda (entry) (push (%plan-entry entry idmap) planned))
        entries)
       (setf planned (nreverse planned))
+      ;; the bundle's definitions are analysed as one set, so a cascade
+      ;; cycle across entries is refused; a PUT entry's old row is left out
+      (let ((definitions
+              (loop for (op nil id resource nil nil rtype) in planned
+                    when (member rtype +workflow-definition-types+
+                                 :test #'equal)
+                      collect (list rtype resource
+                                    (when (eq op :update) id)))))
+        (when definitions
+          (let ((override (%guard-workflow-cascade definitions)))
+            (when override (push override overrides)))))
       ;; gate every entry before any touches the DB; update entries are
       ;; compared with the stored rows, hence the connection
       (when (some (lambda (p) (%rbac-plan (seventh p))) planned)
@@ -929,7 +939,9 @@
      (%rest-search rtype query))
     ((and (equal method "PUT") rtype id)
      (%guard-terminology-write rtype body)
-     (let ((override (%guard-workflow-write rtype body)))
+     ;; the row this PUT replaces is left out of the definition set the
+     ;; cascade analysis judges
+     (let ((override (%guard-workflow-write rtype body id)))
        (%maybe-validate-write rtype body)
        (let ((old (%stored-canonical rtype id)))
          (prog1 (%rest-update rtype id body)

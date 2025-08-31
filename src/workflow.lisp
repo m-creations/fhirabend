@@ -50,6 +50,14 @@
    (format nil "ALTER TABLE ~a.wf_event ~
                 ADD COLUMN IF NOT EXISTS depth int NOT NULL DEFAULT 0"
            schema))
+  ;; the retry schedule: when a failed event may be claimed again
+  ;; (NULL is due now), and the error of the last attempt
+  (postmodern:query
+   (format nil "ALTER TABLE ~a.wf_event ~
+                ADD COLUMN IF NOT EXISTS next_attempt timestamptz" schema))
+  (postmodern:query
+   (format nil "ALTER TABLE ~a.wf_event ~
+                ADD COLUMN IF NOT EXISTS error text" schema))
   (postmodern:query
    (format nil "CREATE INDEX IF NOT EXISTS wf_event_pending ~
                 ON ~a.wf_event (id) WHERE status = 'pending'"
@@ -286,16 +294,21 @@
                            expression filter is FHIRPath only" id))))))
 
 (defparameter +wf-time-units+
-  '(("s" . 1) ("min" . 60) ("h" . 3600) ("d" . 86400) ("wk" . 604800)
-    ;; UCUM month and year are taken as 30 and 365 days
-    ("mo" . 2592000) ("a" . 31536000)))
+  '(("s" 0 . 1) ("min" 0 . 60) ("h" 0 . 3600) ("d" 0 . 86400)
+    ("wk" 0 . 604800)
+    ;; UCUM mo and a are armed as PostgreSQL calendar months: same day
+    ;; next month, clamped at a short month's end
+    ("mo" 1 . 0) ("a" 12 . 0)))
 
-(defun %wf-offset-seconds (duration)
+(defun %wf-offset (duration)
   (let* ((value (%get duration "value"))
          (unit (assoc (%get duration "code") +wf-time-units+
                       :test #'equal)))
     (when (and (realp value) (plusp value) unit)
-      (* value (cdr unit)))))
+      (let ((months (* value (second unit)))
+            (seconds (* value (cddr unit))))
+        (when (= months (truncate months))
+          (cons (truncate months) seconds))))))
 
 (defun %wf-related-target (related)
   (or (%get related "targetId") (%get related "actionId")))
@@ -314,11 +327,14 @@
                            relationship ~s is not supported ~
                            (before-start arms a timer, and nothing ~
                            else does)" relationship))
-        (unless (%wf-offset-seconds (%get related "offsetDuration"))
+        (unless (%wf-offset (%get related "offsetDuration"))
           (fhir-error 422 "workflow definition rejected: relatedAction ~
                            ~a needs an offsetDuration with a positive ~
                            value and a UCUM time code ~
-                           (~{~a~^, ~})"
+                           (~{~a~^, ~}), and a mo or a offset must come ~
+                           to a whole number of months - a calendar ~
+                           month has no fixed length to take a ~
+                           fraction of"
                       target (mapcar #'car +wf-time-units+)))))))
 
 (defparameter +wf-cycle-override+
@@ -400,16 +416,20 @@
         (%wf-parse-expression (%get value "expression")
                               "a dynamicValue expression")))))
 
-(defun %guard-workflow-parsed (rtype root)
+(defun %guard-workflow-shape (rtype root)
   (cond ((equal rtype "PlanDefinition") (%wf-check-plan root))
-        ((equal rtype "ActivityDefinition") (%wf-check-activity root)))
-  (when (member rtype +workflow-definition-types+ :test #'equal)
-    (%guard-workflow-cascade rtype root)))
+        ((equal rtype "ActivityDefinition") (%wf-check-activity root))))
 
-(defun %guard-workflow-write (rtype body)
+(defun %guard-workflow-parsed (rtype root &optional target-id)
+  (%guard-workflow-shape rtype root)
+  (when (member rtype +workflow-definition-types+ :test #'equal)
+    (%guard-workflow-cascade (list (list rtype root target-id)))))
+
+(defun %guard-workflow-write (rtype body &optional target-id)
   (when (member rtype +workflow-definition-types+ :test #'equal)
     (%guard-workflow-parsed
-     rtype (jaysimd:document-root (jaysimd:parse-document body)))))
+     rtype (jaysimd:document-root (jaysimd:parse-document body))
+     target-id)))
 
 (defun %wf-plan-canonical (root)
   (let ((url (%get root "url"))
@@ -417,18 +437,23 @@
     (when (stringp url)
       (if (stringp version) (format nil "~a|~a" url version) url))))
 
-(defun %wf-activity-index ()
+(defun %wf-excluded-p (id excluded)
+  (member id excluded :test #'string-equal))
+
+(defun %wf-activity-index (&optional excluded)
   (let ((table (gethash "ActivityDefinition" *resource-types*))
         (index (make-hash-table :test #'equal))
         (by-url (make-hash-table :test #'equal)))
     (when table
       (dolist (row (%dynamic-query
-                    (format nil "SELECT j::text FROM ~a" (%qtable table))
+                    (format nil "SELECT j::text, id::text FROM ~a"
+                            (%qtable table))
                     '()))
         (handler-case
-            (let* ((root (jaysimd:parse (first row)))
-                   (url (%get root "url"))
-                   (version (%get root "version")))
+            (let* ((root (unless (%wf-excluded-p (second row) excluded)
+                           (jaysimd:parse (first row))))
+                   (url (and root (%get root "url")))
+                   (version (and root (%get root "version"))))
               (when (stringp url)
                 (push (make-canonical-candidate
                        :version (and (stringp version) version)
@@ -535,11 +560,11 @@
 
 (defun %wf-compile-timers (action)
   (loop for related in (%elements (%get action "relatedAction"))
-        for seconds = (%wf-offset-seconds (%get related "offsetDuration"))
+        for offset = (%wf-offset (%get related "offsetDuration"))
         for target = (%wf-related-target related)
-        when (and seconds (stringp target)
+        when (and offset (stringp target)
                   (equal (%get related "relationship") "before-start"))
-          collect (cons seconds target)))
+          collect (cons offset target)))
 
 (defstruct (wf-node (:constructor %make-wf-node))
   ;; "<plan canonical>|<action id>", the shape %WF-ACTION-KEY builds
@@ -662,36 +687,43 @@
                           collect (label key) collect type)
                     (list (label (car (first cycle))))))))
 
-(defun %wf-prospective-nodes (rtype root)
+(defun %wf-prospective-nodes (definitions)
   (let ((table (gethash "PlanDefinition" *resource-types*))
+        (excluded (loop for (nil nil id) in definitions
+                        when (stringp id) collect id))
         (activities (make-hash-table :test #'equal))
         (rows '())
         (plans '()))
     (postmodern:with-connection *db-spec*
-      (setf activities (%wf-activity-index))
+      (setf activities (%wf-activity-index excluded))
       (when table
         (setf rows (%dynamic-query
-                    (format nil "SELECT j::text FROM ~a" (%qtable table))
+                    (format nil "SELECT j::text, id::text FROM ~a"
+                            (%qtable table))
                     '()))))
     (dolist (row rows)
-      (handler-case (push (jaysimd:parse (first row)) plans)
-        (error () nil)))
-    (if (equal rtype "PlanDefinition")
-        (setf plans (cons root (remove (%wf-plan-canonical root) plans
-                                       :key #'%wf-plan-canonical
-                                       :test #'equal)))
-        (let ((url (%get root "url"))
-              (version (%get root "version")))
-          (when (stringp url)
-            (setf (gethash url activities) root)
-            (when (stringp version)
-              (setf (gethash (format nil "~a|~a" url version) activities)
-                    root)))))
+      (unless (%wf-excluded-p (second row) excluded)
+        (handler-case (push (jaysimd:parse (first row)) plans)
+          (error () nil))))
+    (loop for (rtype root) in definitions
+          do (if (equal rtype "PlanDefinition")
+                 (setf plans (cons root
+                                   (remove (%wf-plan-canonical root) plans
+                                           :key #'%wf-plan-canonical
+                                           :test #'equal)))
+                 (let ((url (%get root "url"))
+                       (version (%get root "version")))
+                   (when (stringp url)
+                     (setf (gethash url activities) root)
+                     (when (stringp version)
+                       (setf (gethash (format nil "~a|~a" url version)
+                                      activities)
+                             root))))))
     (loop for plan in plans
           append (%wf-plan-nodes plan activities))))
 
-(defun %guard-workflow-cascade (rtype root)
-  (let* ((index (%wf-node-index (%wf-prospective-nodes rtype root)))
+(defun %guard-workflow-cascade (definitions)
+  (let* ((index (%wf-node-index (%wf-prospective-nodes definitions)))
          (unjustified (%wf-find-cycle (%wf-open-index index))))
     (when unjustified
       (fhir-error 422 "workflow definition rejected: this definition ~
@@ -829,6 +861,37 @@
             do (setf (gethash rtype by-type)
                      (append triggers (gethash rtype by-type)))))))
 
+(defun %wf-orphan-abandoned (actions)
+  (flet ((abandoned (sql action-column)
+           (loop for row in (%dynamic-query
+                             (format nil "SELECT id, plan_url, ~a ~
+                                          FROM ~a WHERE status = 'pending'"
+                                     action-column sql)
+                             '())
+                 unless (and (stringp (third row))
+                             (gethash (%wf-action-key (second row)
+                                                      (third row))
+                                      actions))
+                   collect (first row))))
+    (let ((timers (abandoned (%wf-timer-table) "target_action_id"))
+          (events (abandoned (%wf-table) "action_id")))
+      (%wf-timer-mark timers "orphaned")
+      (when events
+        (%dynamic-query
+         (format nil "UPDATE ~a SET status = 'orphaned', ~
+                                    processed = now() ~
+                      WHERE id IN (~{$~d~^, ~})"
+                 (%wf-table)
+                 (loop for i from 1 to (length events) collect i))
+         events))
+      (when (or timers events)
+        (incf (svref *workflow-stats* 9) (length timers))
+        (format *error-output*
+                "~&[workflow] ~a: ~d abandoned timer~:p and ~d event~:p ~
+                 orphaned - the definitions they name are gone~%"
+                (tenant-name *tenant*) (length timers) (length events)))
+      (+ (length timers) (length events)))))
+
 (defun %build-workflow-registry (&optional (tenant (%effective-tenant)))
   (when tenant
     (with-tenant (tenant)
@@ -868,6 +931,9 @@
                     (tenant-name tenant) (car *wf-lowering-tally*)
                     (cdr *wf-lowering-tally*))))
         (setf (tenant-workflow-actions tenant) actions)
+        ;; rows left behind by a definition that is gone
+        (postmodern:with-connection *db-spec*
+          (%wf-orphan-abandoned actions))
         (setf (tenant-workflow tenant)
               (when (plusp (hash-table-count by-type))
                 (let ((registry (make-hash-table :test #'equal)))
@@ -1092,6 +1158,12 @@
 
 (defparameter *workflow-batch* 500)
 
+(defparameter *workflow-max-attempts* 5)
+
+(defparameter *workflow-backoff-seconds* 5)
+
+(defparameter *workflow-backoff-cap-seconds* 300)
+
 (defun %wf-table () (format nil "~a.wf_event" *schema*))
 
 (defun %ensure-workflow-worker ()
@@ -1187,8 +1259,9 @@
 (defun %workflow-claim-sql ()
   (format nil "SELECT id, rtype, rid::text, rversion, plan_url, ~
                       action_id, trigger_kind, prev_j::text, depth ~
-               FROM ~a WHERE status = 'pending' ORDER BY id ~
-               LIMIT $1 FOR UPDATE SKIP LOCKED"
+               FROM ~a WHERE status = 'pending' ~
+                 AND (next_attempt IS NULL OR next_attempt <= now()) ~
+               ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED"
           (%wf-table)))
 
 (defun %wf-count-outcome (outcome)
@@ -1261,19 +1334,37 @@
         t))))
 
 (defun %workflow-fail (id condition)
-  ;; immediate retry, no backoff
-  (postmodern:query
-   (format nil "UPDATE ~a ~
-                   SET attempts = attempts + 1, ~
-                       status = CASE WHEN attempts >= 4 ~
-                                     THEN 'failed' ELSE 'pending' END, ~
-                       processed = CASE WHEN attempts >= 4 ~
-                                        THEN now() ELSE NULL END ~
-                 WHERE id = $1" (%wf-table))
-   id)
-  (incf (svref *workflow-stats* 3))
-  (format *error-output* "~&[workflow] ~a: event ~d failed (~a)~%"
-          (tenant-name *tenant*) id condition))
+  (let ((status
+          (postmodern:query
+           (format nil "UPDATE ~a ~
+                           SET attempts = attempts + 1, ~
+                               error = $2, ~
+                               status = CASE WHEN attempts + 1 >= $3 ~
+                                             THEN 'failed' ~
+                                             ELSE 'pending' END, ~
+                               processed = CASE WHEN attempts + 1 >= $3 ~
+                                                THEN now() ELSE NULL END, ~
+                               next_attempt = ~
+                                 CASE WHEN attempts + 1 >= $3 THEN NULL ~
+                                      ELSE now() + make_interval(~
+                                             secs => LEAST(~
+                                               $4::float8, ~
+                                               $5::float8 ~
+                                               * power(2::float8, ~
+                                                       attempts::float8))) ~
+                                 END ~
+                         WHERE id = $1 RETURNING status" (%wf-table))
+           id (princ-to-string condition) *workflow-max-attempts*
+           (float *workflow-backoff-cap-seconds* 1d0)
+           (float *workflow-backoff-seconds* 1d0)
+           :single)))
+    (incf (svref *workflow-stats* 3))
+    (format *error-output* "~&[workflow] ~a: event ~d ~a (~a)~%"
+            (tenant-name *tenant*) id
+            (if (equal status "failed")
+                "spent its attempt budget - parked as failed"
+                "failed, retry scheduled")
+            condition)))
 
 (defun %workflow-log (row outcome written)
   (destructuring-bind (id rtype rid rversion plan-url action-id
@@ -1404,14 +1495,17 @@
               (wf-trigger-plan-url trigger))
       (return-from %wf-arm-timers)))
   (dolist (timer (wf-trigger-timers trigger))
+    ;; months and seconds separately: a month is a calendar month
     (%dynamic-query
      (format nil "INSERT INTO ~a.wf_timer ~
                     (fires_at, plan_url, target_action_id, ~
                      rtype, rid, rversion, depth) ~
-                  VALUES (now() + make_interval(secs => $1::float8), ~
-                          $2, $3, $4, $5, $6, $7)"
+                  VALUES (now() + make_interval(months => $1::int, ~
+                                                secs => $2::float8), ~
+                          $3, $4, $5, $6, $7, $8)"
              *schema*)
-     (list (float (car timer) 1d0) (wf-trigger-plan-url trigger)
+     (list (car (car timer)) (float (cdr (car timer)) 1d0)
+           (wf-trigger-plan-url trigger)
            (cdr timer) rtype rid rversion (1+ depth)))
     (incf (svref *workflow-stats* 7))))
 
