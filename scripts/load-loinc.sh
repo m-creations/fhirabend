@@ -49,8 +49,11 @@ case "$SRC" in
         unzip -o -q -d "$WORK" "$SRC" 'LoincTable/Loinc*.csv' \
               'AccessoryFiles/AnswerFile/AnswerList.csv' \
               'AccessoryFiles/PartFile/Part.csv' || true
+        # `|| true`: ls exits 2 over the missing name, which under
+        # pipefail would end the script before the check below
         SRC=$(ls "$WORK"/LoincTable/Loinc.csv \
-                 "$WORK"/LoincTable/LoincTableCore.csv 2>/dev/null | head -1)
+                 "$WORK"/LoincTable/LoincTableCore.csv 2>/dev/null | head -1 \
+                 || true)
         [ -n "$SRC" ] || { echo "ERROR: no LoincTable/Loinc*.csv in the zip" >&2; exit 1; }
         ANSWERS="$WORK/AccessoryFiles/AnswerFile/AnswerList.csv"
         PARTS="$WORK/AccessoryFiles/PartFile/Part.csv"

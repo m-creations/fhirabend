@@ -21,6 +21,20 @@
     (sleep 0.2))
   *server-thread*)
 
+(defun profile-available-p (url)
+  (ensure-server)
+  (let ((fhirabend::*tenant* (fhirabend::%effective-tenant)))
+    (and fhirabend::*tenant*
+         (fhirabend::%schematicl-profile url)
+         t)))
+
+(defmacro requiring-profiles (urls &body body)
+  `(let ((missing (remove-if #'profile-available-p ,urls)))
+     (if missing
+         (warn "fhirabend profile tests SKIPPED - the endpoint does not ~
+                serve ~{~a~^, ~}" missing)
+         (progn ,@body))))
+
 (defun curl-post (body-file)
   (let ((out (with-output-to-string (s)
                (uiop:run-program

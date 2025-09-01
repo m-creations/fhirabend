@@ -110,7 +110,11 @@ unit-tests:
         libhclo libsesame curl ca-certificates python3
     # without these packages the suite skips its tenancy, RBAC and
     # validation tests and still exits 0
-    - scripts/fetch-fhir-packages.sh hl7.fhir.r4.core@4.0.1 hl7.fhir.r5.core@5.0.0
+    - scripts/fetch-fhir-packages.sh hl7.fhir.r5.core@5.0.0
+    # build the r4 tenant with US Core: a checkout has no tenant
+    # directory and the bootstrap would build one with R4 core alone
+    - FHIR_PACKAGE_LINK_DIR=config/tenants/r4 scripts/fetch-fhir-packages.sh
+        hl7.fhir.r4.core@4.0.1 hl7.fhir.us.core@6.1.0
   script:
     - qlot install
     - qlot exec sbcl --dynamic-space-size 8192 --non-interactive
