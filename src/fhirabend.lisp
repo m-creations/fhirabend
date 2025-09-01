@@ -1113,6 +1113,9 @@
   ;; constraint checks
   (when (uiop:getenv "FHIRABEND_NO_INVARIANTS")
     (setf *validator-invariants* nil))
+  ;; FHIRABEND_RBAC makes access tokens required
+  (when (uiop:getenv "FHIRABEND_RBAC")
+    (setf *rbac* t))
   ;; FHIRABEND_GATE_STATS: report the gate counters periodically; the
   ;; value is the interval in seconds
   (let ((gate-stats (uiop:getenv "FHIRABEND_GATE_STATS")))

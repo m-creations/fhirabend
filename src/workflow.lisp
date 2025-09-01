@@ -119,6 +119,9 @@
   ;; WF-ACTIVITY, or NIL when action.definitionCanonical names nothing
   ;; stored yet; the action then stays log-only
   activity
+  ;; the handlers.json registration action.definitionUri names, or
+  ;; NIL; an action whose registration is gone stays log-only
+  handler
   ;; ((offset-seconds . target-action-id) ...) from relatedAction: the
   ;; timers this action arms when it fires
   (timers '())
@@ -352,6 +355,11 @@
                                            text))))
       text)))
 
+(defun %wf-handler (uri)
+  (let ((table (and *tenant* (tenant-handlers *tenant*))))
+    (when (and table (stringp uri))
+      (gethash uri table))))
+
 (defun %wf-check-plan (root)
   (let ((override (%wf-cycle-override root)))
     (when (and override (not (%wf-justification root)))
@@ -364,11 +372,14 @@
                            for id = (%get action "id")
                            when (stringp id) collect id))
   (dolist (action (%wf-actions root))
-    (when (%get action "definitionUri")
-      (fhir-error 422 "workflow definition rejected: ~
-                       action.definitionUri names an out-of-process ~
-                       handler, and Tier 1 handlers are not yet ~
-                       available"))
+    ;; a definition names a registration, never an address
+    (let ((uri (%get action "definitionUri")))
+      (when uri
+        (unless (%wf-handler uri)
+          (fhir-error 422 "workflow definition rejected: ~
+                           action.definitionUri ~s names no handler ~
+                           this tenant registers - add it to the ~
+                           tenant's handlers.json" uri))))
     ;; the event log's idempotency key names the action, so id-less
     ;; trigger actions of one plan would collapse onto one key
     (let ((id (%get action "id")))
@@ -793,6 +804,9 @@
                (activity (when activity-root
                            (%wf-compile-activity definition
                                                  activity-root)))
+               ;; a registration withdrawn from handlers.json since the upload
+               ;; leaves the action log-only
+               (handler (%wf-handler (%get action "definitionUri")))
                (applicability
                  (loop for condition in (%elements (%get action "condition"))
                        when (equal (%get condition "kind") "applicability")
@@ -812,6 +826,7 @@
                           :applicability applicability
                           :inputs inputs
                           :activity activity
+                          :handler handler
                           :timers (%wf-compile-timers action)
                           :previous-action-p previous-action-p)))
           (cond
@@ -1164,6 +1179,12 @@
 
 (defparameter *workflow-backoff-cap-seconds* 300)
 
+(define-condition workflow-permanent-failure (error)
+  ((text :initarg :text :reader workflow-permanent-failure-text))
+  (:report (lambda (condition stream)
+             (write-string (workflow-permanent-failure-text condition)
+                           stream))))
+
 (defun %wf-table () (format nil "~a.wf_event" *schema*))
 
 (defun %ensure-workflow-worker ()
@@ -1257,8 +1278,13 @@
       (length fired))))
 
 (defun %workflow-claim-sql ()
+  ;; occurred and idempotency_key go into the handler request; a retry
+  ;; carries the same key
   (format nil "SELECT id, rtype, rid::text, rversion, plan_url, ~
-                      action_id, trigger_kind, prev_j::text, depth ~
+                      action_id, trigger_kind, prev_j::text, depth, ~
+                      to_char(occurred AT TIME ZONE 'UTC', ~
+                              'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ~
+                      idempotency_key ~
                FROM ~a WHERE status = 'pending' ~
                  AND (next_attempt IS NULL OR next_attempt <= now()) ~
                ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED"
@@ -1339,13 +1365,14 @@
            (format nil "UPDATE ~a ~
                            SET attempts = attempts + 1, ~
                                error = $2, ~
-                               status = CASE WHEN attempts + 1 >= $3 ~
+                               status = CASE WHEN $6 OR attempts + 1 >= $3 ~
                                              THEN 'failed' ~
                                              ELSE 'pending' END, ~
-                               processed = CASE WHEN attempts + 1 >= $3 ~
-                                                THEN now() ELSE NULL END, ~
+                               processed = ~
+                                 CASE WHEN $6 OR attempts + 1 >= $3 ~
+                                      THEN now() ELSE NULL END, ~
                                next_attempt = ~
-                                 CASE WHEN attempts + 1 >= $3 THEN NULL ~
+                                 CASE WHEN $6 OR attempts + 1 >= $3 THEN NULL ~
                                       ELSE now() + make_interval(~
                                              secs => LEAST(~
                                                $4::float8, ~
@@ -1357,20 +1384,23 @@
            id (princ-to-string condition) *workflow-max-attempts*
            (float *workflow-backoff-cap-seconds* 1d0)
            (float *workflow-backoff-seconds* 1d0)
+           (typep condition 'workflow-permanent-failure)
            :single)))
     (incf (svref *workflow-stats* 3))
     (format *error-output* "~&[workflow] ~a: event ~d ~a (~a)~%"
             (tenant-name *tenant*) id
-            (if (equal status "failed")
-                "spent its attempt budget - parked as failed"
-                "failed, retry scheduled")
+            (cond ((typep condition 'workflow-permanent-failure)
+                   "failed permanently - parked as failed")
+                  ((equal status "failed")
+                   "spent its attempt budget - parked as failed")
+                  (t "failed, retry scheduled"))
             condition)))
 
 (defun %workflow-log (row outcome written)
   (destructuring-bind (id rtype rid rversion plan-url action-id
-                       trigger-kind prev-j depth)
+                       trigger-kind prev-j depth occurred key)
       row
-    (declare (ignore prev-j))
+    (declare (ignore prev-j occurred key))
     (format *error-output*
             "~&[workflow] ~a: event ~d - ~a fired~@[ action ~a~] on ~
              ~a/~a v~d (~a, depth ~d) - ~(~a~)~@[ ~{~a~^, ~}~]~%"
@@ -1511,14 +1541,16 @@
 
 (defun %wf-react (row)
   (destructuring-bind (id rtype rid rversion plan-url action-id
-                       trigger-kind prev-j depth)
+                       trigger-kind prev-j depth occurred key)
       row
-    (declare (ignore id))
+    ;; the handler request reads occurred and key straight off ROW
+    (declare (ignore id occurred key))
     (let ((trigger (%wf-find-trigger rtype plan-url action-id
                                      trigger-kind)))
-      ;; an action that resolves no ActivityDefinition and arms no timer
-      ;; is log-only
+      ;; an action that resolves no ActivityDefinition and no handler and
+      ;; arms no timer is log-only
       (unless (and trigger (or (wf-trigger-activity trigger)
+                               (wf-trigger-handler trigger)
                                (wf-trigger-timers trigger)))
         (return-from %wf-react (values :logged nil nil)))
       (multiple-value-bind (current stored-version) (%wf-current rtype rid)
@@ -1533,6 +1565,14 @@
                               current vars trigger)
             (return-from %wf-react (values :skipped nil nil)))
           (%wf-arm-timers trigger rtype rid rversion depth)
+          (let ((drift (unless (eql stored-version rversion)
+                         stored-version)))
+            (when (wf-trigger-handler trigger)
+              (return-from %wf-react
+                (values :applied
+                        (%wf-run-handler (wf-trigger-handler trigger)
+                                         row trigger current vars)
+                        drift))))
           (unless (wf-trigger-activity trigger)
             (return-from %wf-react (values :logged nil nil)))
           (let* ((activity (wf-trigger-activity trigger))
@@ -1560,6 +1600,103 @@
                    (wf-activity-canonical activity))
                   (push (format nil "~a/~a" kind new-id) written))))
             (values :applied (nreverse written) drift)))))))
+
+(defparameter *workflow-handler-timeout* 5)
+
+(defun %wf-handler-text (octets)
+  (let ((text (handler-case (sb-ext:octets-to-string
+                             (coerce octets '(vector (unsigned-byte 8)))
+                             :external-format :utf-8)
+                (error () ""))))
+    (if (> (length text) 500) (subseq text 0 500) text)))
+
+(defun %wf-handler-headers (handler)
+  (let* ((authorization (%get handler "authorization"))
+         (header (or (%get authorization "header") "Authorization"))
+         (variable (%get authorization "valueFrom"))
+         (value (and (stringp variable) (uiop:getenv variable))))
+    (list* (cons "content-type" "application/json")
+           (when authorization
+             (unless (plusp (length value))
+               (error "handler ~a: header ~a is configured from ~
+                       environment variable ~a, which is not set"
+                      (%get handler "uri") header variable))
+             (list (cons header value))))))
+
+(defun %wf-handler-request (row trigger current vars)
+  (destructuring-bind (id rtype rid rversion plan-url action-id
+                       trigger-kind prev-j depth occurred key)
+      row
+    (declare (ignore rtype rid rversion prev-j))
+    (let ((inputs (make-hash-table :test #'equal)))
+      (dolist (input (wf-trigger-inputs trigger))
+        (setf (gethash (wf-input-id input) inputs)
+              (coerce (gethash (wf-input-id input) vars) 'vector)))
+      (%json-string
+       (%obj "tenant" (tenant-name *tenant*)
+             "event" (%obj "id" id
+                           "occurred" occurred
+                           "idempotencyKey" key
+                           "triggerKind" trigger-kind
+                           "planDefinition" plan-url
+                           "actionId" (unless (eq action-id :null)
+                                        action-id)
+                           ;; the cascade depth of the write that raised the event
+                           "depth" depth)
+             "current" current
+             "previous" (first (gethash "previous" vars))
+             "input" (when (plusp (hash-table-count inputs)) inputs))))))
+
+(defun %wf-call-handler (handler body)
+  (let ((endpoint (%get handler "endpoint"))
+        (timeout (or (%get handler "timeoutSeconds")
+                     *workflow-handler-timeout*)))
+    (multiple-value-bind (status response)
+        (hclo:http-request endpoint
+                           :method "POST"
+                           :headers (%wf-handler-headers handler)
+                           :body body
+                           :timeout (round (* 1000 timeout)))
+      (cond ((<= 200 status 299) response)
+            ((and (<= 400 status 499) (/= status 429))
+             (error 'workflow-permanent-failure
+                    :text (format nil "handler ~a answered ~d, which ~
+                                       will not change on a retry: ~a"
+                                  (%get handler "uri") status
+                                  (%wf-handler-text response))))
+            (t (error "handler ~a answered ~d: ~a"
+                      (%get handler "uri") status
+                      (%wf-handler-text response)))))))
+
+(defun %wf-run-handler (handler row trigger current vars)
+  (destructuring-bind (id rtype rid rversion plan-url action-id
+                       trigger-kind prev-j depth occurred key)
+      row
+    (declare (ignore id action-id trigger-kind prev-j occurred key))
+    (let* ((response (jaysimd:parse
+                      (%wf-call-handler
+                       handler
+                       (%wf-handler-request row trigger current vars))))
+           (written '()))
+      (dolist (resource (%elements (%get response "resources"))
+                        (nreverse written))
+        (let ((kind (%get resource "resourceType")))
+          (unless (and (stringp kind) (gethash kind *resource-types*))
+            (error "handler ~a returned a resource of type ~s, which ~
+                    this server does not store"
+                   (%get handler "uri") kind))
+          (let* ((doc (jaysimd:parse-document (%json-string resource)))
+                 (root (jaysimd:document-root doc))
+                 (new-id (progn
+                           (%maybe-validate-parsed kind root)
+                           (let ((*workflow-depth* (1+ depth)))
+                             (%ingest-resource doc root kind
+                                               :committed t)))))
+            (%wf-write-provenance (format nil "~a/~a" kind new-id)
+                                  (format nil "~a/~a" rtype rid)
+                                  rversion plan-url
+                                  (%get handler "uri"))
+            (push (format nil "~a/~a" kind new-id) written)))))))
 
 (defparameter +workflow-agent+ "FHIRAbend workflow engine")
 
@@ -1607,6 +1744,9 @@
                                  :test #'equal)
                          "create" "update"))
         (r5 (%wf-r5-p))
+        (handler (let ((trigger (%wf-find-trigger rtype plan-url action-id
+                                                  trigger-kind)))
+                   (and trigger (wf-trigger-handler trigger))))
         (audit (make-hash-table :test #'equal)))
     (setf (gethash "resourceType" audit) "AuditEvent")
     (if r5
@@ -1653,7 +1793,15 @@
                                     (%obj "reference" reference
                                           "display"
                                           "written by the action")))
-                            written)))
+                            written)
+                       (when handler
+                         (vector
+                          (%obj "what"
+                                (%obj "identifier"
+                                      (%obj "system" "http://fhirabend/handler"
+                                            "value" (%get handler "uri"))
+                                      "display" (or (%get handler "digest")
+                                                    "no digest registered")))))))
     audit))
 
 (defun %wf-cascade-audit-json (plan justification cycle)
@@ -1713,10 +1861,10 @@
       (let ((params '()) (tuples '()) (n 0))
         (dolist (entry entries)
           (destructuring-bind ((id rtype rid rversion plan-url action-id
-                                trigger-kind prev-j depth)
+                                trigger-kind prev-j depth occurred key)
                                written drift)
               entry
-            (declare (ignore id prev-j depth))
+            (declare (ignore id prev-j depth occurred key))
             (push (%v4-uuid) params)
             (push (%json-string
                    (%wf-audit-json rtype rid rversion plan-url
