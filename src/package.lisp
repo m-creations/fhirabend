@@ -12,11 +12,13 @@
   (:export #:start
            #:main
            #:migrate
-           ;; the programmatic facade: in-process FHIR reads for a co-deployed
-           ;; application
+           ;; the programmatic facade: in-process FHIR reads and writes for a
+           ;; co-deployed application
            #:fhir-read
            #:fhir-search
            #:fhir-expand
+           #:fhir-create
+           #:fhir-update
            #:*http-port*
            #:*public-url*
            #:*export-spool-dir*

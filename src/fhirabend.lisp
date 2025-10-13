@@ -755,6 +755,27 @@
               (when (under-p prefix)
                 (values tenant prefix))))))))
 
+(defun %gated-create (rtype body)
+  (%guard-terminology-write rtype body)
+  ;; the gate returns the cascade-cycle override this definition set
+  ;; relies on; it is audited after the store
+  (let ((override (%guard-workflow-write rtype body)))
+    (%maybe-validate-write rtype body)
+    (prog1 (%rest-create rtype body)
+      (%after-terminology-write rtype body nil)
+      (%after-workflow-write rtype override))))
+
+(defun %gated-update (rtype id body)
+  (%guard-terminology-write rtype body)
+  ;; the row this PUT replaces is left out of the definition set the
+  ;; cascade analysis judges
+  (let ((override (%guard-workflow-write rtype body id)))
+    (%maybe-validate-write rtype body)
+    (let ((old (%stored-canonical rtype id)))
+      (prog1 (%rest-update rtype id body)
+        (%after-terminology-write rtype body old)
+        (%after-workflow-write rtype override)))))
+
 (defun %dispatch-rest (method rtype id sub body query)
   (cond
     ;; bulk export: protocol paths first; they need the system operation
@@ -925,28 +946,13 @@
     (sub
      (fhir-error 404 "no such path"))
     ((and (equal method "POST") rtype (null id))
-     (%guard-terminology-write rtype body)
-     ;; the gate returns the cascade-cycle override this definition set
-     ;; relies on; it is audited after the store
-     (let ((override (%guard-workflow-write rtype body)))
-       (%maybe-validate-write rtype body)
-       (prog1 (%rest-create rtype body)
-         (%after-terminology-write rtype body nil)
-         (%after-workflow-write rtype override))))
+     (%gated-create rtype body))
     ((and (equal method "GET") rtype id)
      (%rest-read rtype id))
     ((and (equal method "GET") rtype)
      (%rest-search rtype query))
     ((and (equal method "PUT") rtype id)
-     (%guard-terminology-write rtype body)
-     ;; the row this PUT replaces is left out of the definition set the
-     ;; cascade analysis judges
-     (let ((override (%guard-workflow-write rtype body id)))
-       (%maybe-validate-write rtype body)
-       (let ((old (%stored-canonical rtype id)))
-         (prog1 (%rest-update rtype id body)
-           (%after-terminology-write rtype body old)
-           (%after-workflow-write rtype override)))))
+     (%gated-update rtype id body))
     ((and (equal method "DELETE") rtype id)
      (let ((old (%stored-canonical rtype id)))
        (prog1 (%rest-delete rtype id)
@@ -1094,6 +1100,15 @@
   (%facade-call tenant identity
                 (lambda ()
                   (%term-expand (list (cons "url" url))))))
+
+(defun fhir-create (type body &key tenant identity)
+  (%facade-call tenant identity (lambda () (%gated-create type body))))
+
+(defun fhir-update (type id body &key tenant identity if-match)
+  (%facade-call tenant identity
+                (lambda ()
+                  (let ((*request-if-match* if-match))
+                    (%gated-update type id body)))))
 
 (defun start (&key (port *http-port*) (address *http-address*)
                    ;; the pool applies the writes, so this is the server's write

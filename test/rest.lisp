@@ -52,6 +52,64 @@
                     "Patient" "00000000-0000-0000-0000-000000000000")))
         (is (= 404 (fhirabend:fhir-expand "http://nope"))))))
 
+(deftest test-programmatic-facade-writes ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let ((json "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Facadewrite\"}]}")
+            (updated "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Facadekept\"}]}"))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (fhirabend:fhir-create "Patient" json)
+          (is (= 201 status))
+          (let ((id (fetch-json-string "id" body)))
+            (multiple-value-bind (http-status http-body)
+                (curl-rest "POST" "/fhir/Patient" json)
+              (is (= 201 http-status))
+              (is (equal http-body
+                         (replace (copy-seq body)
+                                  (fetch-json-string "id" http-body)
+                                  :start1 (search id body)))))
+            ;; the row is stored, and the facade read of it is the
+            ;; same text GET answers
+            (multiple-value-bind (rstatus rbody)
+                (fhirabend:fhir-read "Patient" id)
+              (is (= 200 rstatus))
+              (is (search "Facadewrite" rbody))
+              (is (equal rbody
+                         (nth-value 1 (curl-rest
+                                       "GET"
+                                       (format nil "/fhir/Patient/~a" id))))))
+            ;; stale If-Match: 409, row untouched
+            (multiple-value-bind (status body)
+                (fhirabend:fhir-update "Patient" id updated
+                                       :if-match "W/\"7\"")
+              (is (= 409 status))
+              (is (search "version conflict" body)))
+            (is (search "Facadewrite"
+                        (nth-value 1 (fhirabend:fhir-read "Patient" id))))
+            ;; the current version goes through, and the same PUT over the wire
+            ;; answers the same bytes
+            (multiple-value-bind (status body)
+                (fhirabend:fhir-update "Patient" id updated
+                                       :if-match "W/\"1\"")
+              (is (= 200 status))
+              (is (equal body
+                         (nth-value 1 (curl-rest
+                                       "PUT"
+                                       (format nil "/fhir/Patient/~a" id)
+                                       updated)))))
+            (is (search "Facadekept"
+                        (nth-value 1 (fhirabend:fhir-read "Patient" id))))))
+        ;; octets where text is
+        (multiple-value-bind (status body)
+            (fhirabend:fhir-create
+             "Patient" (sb-ext:string-to-octets json :external-format :utf-8))
+          (is (= 201 status))
+          (is (not (null (fetch-json-string "id" body)))))
+        ;; the gates answer through the facade as they do on the wire
+        (is (= 400 (fhirabend:fhir-create
+                    "Patient" "{\"resourceType\":\"Observation\"}"))))))
+
 (deftest test-error-operation-outcome ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
