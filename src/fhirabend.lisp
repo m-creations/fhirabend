@@ -1070,6 +1070,31 @@
                 :headers (getf value :headers)
                 :body (getf value :body)))))))))
 
+(defun %facade-call (tenant-name identity thunk)
+  (let ((tenant (or (gethash (or tenant-name *default-tenant-name*)
+                             *tenants*)
+                    (error "no such tenant: ~a"
+                           (or tenant-name *default-tenant-name*)))))
+    (handler-case
+        (let ((*request-token* identity))
+          (with-tenant (tenant)
+            (let ((plist (funcall thunk)))
+              (values (getf plist :status) (getf plist :body)))))
+      (fhir-error (c)
+        (values (fhir-error-status c) (princ-to-string c))))))
+
+(defun fhir-read (type id &key tenant identity)
+  (%facade-call tenant identity (lambda () (%rest-read type id))))
+
+(defun fhir-search (type query &key tenant identity)
+  (%facade-call tenant identity
+                (lambda () (%rest-search type (or query "")))))
+
+(defun fhir-expand (url &key tenant identity)
+  (%facade-call tenant identity
+                (lambda ()
+                  (%term-expand (list (cons "url" url))))))
+
 (defun start (&key (port *http-port*) (address *http-address*)
                    ;; the pool applies the writes, so this is the server's write
                    ;; concurrency; FHIRABEND_WORKERS overrides it

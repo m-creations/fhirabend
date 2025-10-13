@@ -30,6 +30,28 @@
                       :output s))))
           (is (equal "405" out))))))
 
+(deftest test-programmatic-facade ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Facade")))
+          (multiple-value-bind (status body)
+              (fhirabend:fhir-read "Patient" id)
+            (is (= 200 status))
+            (multiple-value-bind (http-status http-body)
+                (curl-rest "GET" (format nil "/fhir/Patient/~a" id))
+              (is (= 200 http-status))
+              (is (equal http-body body))))
+          (multiple-value-bind (status body)
+              (fhirabend:fhir-search "Patient" "family=Facade")
+            (is (= 200 status))
+            (is (search id body))
+            (is (search "\"type\":\"searchset\"" body))))
+        (is (= 404 (fhirabend:fhir-read
+                    "Patient" "00000000-0000-0000-0000-000000000000")))
+        (is (= 404 (fhirabend:fhir-expand "http://nope"))))))
+
 (deftest test-error-operation-outcome ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
