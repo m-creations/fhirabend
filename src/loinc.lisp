@@ -74,6 +74,8 @@
                  '("system_id" "code" "display")))
         (answer-col nil) (display-col nil) (ext-display-col nil)
         (list-col nil) (list-name-col nil)
+        (members (make-array 0 :adjustable t :fill-pointer t))
+        (pairs (make-hash-table :test #'equal))
         (count 0)
         (closed nil))
     (labels ((column (fields index)
@@ -114,20 +116,44 @@
                                list-col list-id
                                list-name-col list-name)))
                       (t
-                       (add (column fields answer-col)
-                            (or (column fields display-col)
-                                (column fields ext-display-col)))
-                       (add (column fields list-col)
-                            (column fields list-name-col))))))))
+                       (let ((answer (column fields answer-col))
+                             (list-id (column fields list-col)))
+                         (add answer (or (column fields display-col)
+                                         (column fields ext-display-col)))
+                         (add list-id (column fields list-name-col))
+                         (when (and answer list-id)
+                           (let ((pair (cons list-id answer)))
+                             ;; term_refset's key is the triple: a code listed twice under one
+                             ;; list is one row
+                             (unless (gethash pair pairs)
+                               (setf (gethash pair pairs) t)
+                               (vector-push-extend
+                                (list system-id list-id answer)
+                                members)))))))))))
              (unless answer-col
                (error "no header row in ~a: no line carried an ~
                        AnswerStringId column" path))
              (cl-postgres:close-db-writer writer)
-             (setf closed t))
+             (setf closed t)
+             (let ((refsets (cl-postgres:open-db-writer
+                             postmodern:*database*
+                             (format nil "~a.term_refset" *schema*)
+                             '("system_id" "refset_code" "member_code"))))
+               (loop for row across members
+                     do (cl-postgres:db-write-row refsets row))
+               (cl-postgres:close-db-writer refsets)))
         (unless closed
           (ignore-errors (cl-postgres:close-db-writer writer)))))
-    (format t "~&[loinc] ~d answer-list concepts~%" count)
+    (format t "~&[loinc] ~d answer-list concepts, ~d memberships~%"
+            count (length members))
     count))
+
+(defun %loinc-answer-list-valueset (url)
+  (let* ((prefix (concatenate 'string +loinc-uri+ "/vs/"))
+         (n (length prefix)))
+    (when (and (> (length url) n)
+               (string= prefix url :end2 n))
+      (values +loinc-uri+ (subseq url n)))))
 
 (defun %load-loinc-parts (path system-id seen)
   (let ((writer (cl-postgres:open-db-writer

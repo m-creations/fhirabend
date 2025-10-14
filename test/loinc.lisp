@@ -222,6 +222,35 @@
                           (%lookup-display loinc "LL99990-1")))
                (is (%validate-code-p loinc "LA99995-2"))
                (is (not (%validate-code-p loinc "LA00000-0")))
+               ;; the implicit answer-list value set, expanded out of
+               ;; the term_refset rows the loader wrote
+               (multiple-value-bind (status body)
+                   (curl-rest "GET"
+                              (format nil "/fhir/ValueSet/$expand?url=~a"
+                                      (url-encode
+                                       "http://loinc.org/vs/LL99990-1")))
+                 (is (= 200 status))
+                 (is (= 3 (fetch-total body)))
+                 (is (search "\"code\":\"LA99991-1\"" body))
+                 (is (search "\"code\":\"LA99992-9\"" body))
+                 (is (search "\"code\":\"LA99993-7\"" body))
+                 (is (not (search "\"code\":\"LA99995-2\"" body))))
+               ;; the second list: the shared answer plus its own
+               (multiple-value-bind (status body)
+                   (curl-rest "GET"
+                              (format nil "/fhir/ValueSet/$expand?url=~a"
+                                      (url-encode
+                                       "http://loinc.org/vs/LL99994-5")))
+                 (is (= 200 status))
+                 (is (= 2 (fetch-total body)))
+                 (is (search "\"code\":\"LA99991-1\"" body))
+                 (is (search "\"code\":\"LA99995-2\"" body)))
+               ;; a list id the release does not carry
+               (is (= 404 (curl-rest
+                           "GET"
+                           (format nil "/fhir/ValueSet/$expand?url=~a"
+                                   (url-encode
+                                    "http://loinc.org/vs/LL00000-0")))))
                ;; the main table is untouched by the second pass
                (is (%validate-code-p loinc "99999-1"))
                ;; and the answer codes are ordinary members of a

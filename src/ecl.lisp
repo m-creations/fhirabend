@@ -263,22 +263,27 @@
 
 (defun %parse-implicit-valueset (url)
   (let ((query (search "?fhir_vs" url)))
-    (when query
-      (let ((base (subseq url 0 query))
-            (rest (subseq url (+ query (length "?fhir_vs")))))
-        (cond ((zerop (length rest)) (values base :all nil))
-              ((char= #\= (char rest 0))
-               (let* ((spec (subseq rest 1))
-                      (slash (position #\/ spec))
-                      (kind (if slash (subseq spec 0 slash) spec))
-                      (argument (and slash (subseq spec (1+ slash)))))
-                 (cond ((equal kind "isa") (values base :isa argument))
-                       ((equal kind "ecl") (values base :ecl argument))
-                       ((equal kind "refset")
-                        (values base :refset argument))
-                       (t (fhir-error 400 "unknown implicit ValueSet ~
-                                           form fhir_vs=~a" kind)))))
-              (t nil))))))
+    (cond
+      (query
+       (let ((base (subseq url 0 query))
+             (rest (subseq url (+ query (length "?fhir_vs")))))
+         (cond ((zerop (length rest)) (values base :all nil))
+               ((char= #\= (char rest 0))
+                (let* ((spec (subseq rest 1))
+                       (slash (position #\/ spec))
+                       (kind (if slash (subseq spec 0 slash) spec))
+                       (argument (and slash (subseq spec (1+ slash)))))
+                  (cond ((equal kind "isa") (values base :isa argument))
+                        ((equal kind "ecl") (values base :ecl argument))
+                        ((equal kind "refset")
+                         (values base :refset argument))
+                        (t (fhir-error 400 "unknown implicit ValueSet ~
+                                            form fhir_vs=~a" kind)))))
+               (t nil))))
+      (t
+       (multiple-value-bind (base list-id)
+           (%loinc-answer-list-valueset url)
+         (when list-id (values base :refset list-id)))))))
 
 (defun %implicit-valueset-bitset (index url &key version ev)
   (multiple-value-bind (base kind argument)
