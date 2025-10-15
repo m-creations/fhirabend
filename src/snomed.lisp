@@ -69,20 +69,25 @@
                             +snomed-uri+ module date))
            (preferred (make-hash-table :test #'equal))
            (displays (make-hash-table :test #'equal))
+           (designations (make-hash-table :test #'equal))
            (fsns (make-hash-table :test #'equal))
            (concepts (make-hash-table :test #'equal))
            (count 0))
       (format t "~&[snomed] ~a~%" version)
-      ;; pass 1: preferred description ids of the chosen language
+      ;; pass 1: preferred description ids: :display for the chosen
+      ;; language refset, T for a preference in any other
       (%rf2-map-lines
        language-file
        (lambda (fields)
          ;; id effectiveTime active moduleId refsetId
          ;; referencedComponentId acceptabilityId
          (when (and (equal "1" (nth 2 fields))
-                    (equal language-refset (nth 4 fields))
                     (equal +snomed-preferred+ (nth 6 fields)))
-           (setf (gethash (nth 5 fields) preferred) t))))
+           (let ((description (nth 5 fields)))
+             (if (equal language-refset (nth 4 fields))
+                 (setf (gethash description preferred) :display)
+                 (unless (gethash description preferred)
+                   (setf (gethash description preferred) t)))))))
       ;; pass 2: concept -> preferred synonym (FSN as fallback); an
       ;; inactive concept takes its inactive FSN
       (%rf2-map-lines
@@ -90,12 +95,20 @@
        (lambda (fields)
          ;; id effectiveTime active moduleId conceptId languageCode
          ;; typeId term caseSignificanceId
-         (let ((active (equal "1" (nth 2 fields)))
-               (concept (nth 4 fields))
-               (type (nth 6 fields))
-               (term (nth 7 fields)))
-           (cond ((and active (equal type +snomed-synonym+)
-                       (gethash (nth 0 fields) preferred))
+         (let* ((active (equal "1" (nth 2 fields)))
+                (concept (nth 4 fields))
+                (language (nth 5 fields))
+                (type (nth 6 fields))
+                (term (nth 7 fields))
+                (rank (and active (equal type +snomed-synonym+)
+                           (gethash (nth 0 fields) preferred))))
+           (when rank
+             ;; one designation per concept per language: the first
+             ;; preferred synonym the file offers in that language
+             (let ((key (cons concept language)))
+               (unless (gethash key designations)
+                 (setf (gethash key designations) term))))
+           (cond ((eq :display rank)
                   (setf (gethash concept displays) term))
                  ((and (equal type +snomed-fsn+)
                        (or active (not (gethash concept fsns))))
@@ -103,8 +116,7 @@
       (postmodern:with-connection *db-spec*
         (let ((system-id (%ensure-uri +snomed-uri+ version
                                       "SNOMED CT" "active")))
-          (dolist (table '("term_property" "term_refset" "term_rel"
-                           "term_edge" "term_concept"))
+          (dolist (table +term-tables+)
             (%dynamic-query
              (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
                      *schema* table)
@@ -142,7 +154,21 @@
                    props (list system-id code "inactive" "true")))
                 (cl-postgres:close-db-writer props))
               (format t "~&[snomed] ~d inactive concepts flagged~%"
-                      (length inactive))))
+                      (length inactive)))
+            ;; the designations pass 2 collected, in a COPY of their own
+            (when (plusp (hash-table-count designations))
+              (let ((writer (cl-postgres:open-db-writer
+                             postmodern:*database*
+                             (format nil "~a.term_designation" *schema*)
+                             '("system_id" "code" "lang" "value"))))
+                (maphash (lambda (key term)
+                           (cl-postgres:db-write-row
+                            writer (list system-id (car key) (cdr key)
+                                         term)))
+                         designations)
+                (cl-postgres:close-db-writer writer))
+              (format t "~&[snomed] ~d designations~%"
+                      (hash-table-count designations))))
           ;; pass 4: active inferred rows: is-a into term_edge, other
           ;; attributes into term_rel; inactive and duplicate rows are dropped
           (let ((edge-writer (cl-postgres:open-db-writer

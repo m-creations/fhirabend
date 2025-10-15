@@ -70,6 +70,20 @@
   ;; concepts actually present, the figure $load-terminology reports
   (live 0 :type fixnum :read-only t))
 
+(defun %cs-designations (concept)
+  (let ((designations (jaysimd:json-get concept "designation"))
+        (rows '()))
+    (when (and designations
+               (eq :array (jaysimd:json-type designations)))
+      (jaysimd:map-json-array
+       (lambda (designation)
+         (let ((language (%string-member designation "language"))
+               (value (%string-member designation "value")))
+           (when (and language value)
+             (push (cons language value) rows))))
+       designations))
+    (nreverse rows)))
+
 (defun %walk-cs-concepts (array parent collect)
   (jaysimd:map-json-array
    (lambda (concept)
@@ -77,7 +91,8 @@
        (let ((code (%string-member concept "code"))
              (display (%string-member concept "display")))
          (when code
-           (funcall collect code display parent)
+           (funcall collect code display parent
+                    (%cs-designations concept))
            (let ((children (jaysimd:json-get concept "concept")))
              (when (and children
                         (eq :array (jaysimd:json-type children)))
@@ -98,6 +113,20 @@
   (postmodern:query
    (format nil "CREATE INDEX IF NOT EXISTS term_property_value_idx ~
                 ON ~a.term_property (system_id, property, lower(value))"
+           schema)))
+
+(defun %term-designation-ddl (schema)
+  (postmodern:query
+   (format nil "CREATE TABLE IF NOT EXISTS ~a.term_designation (~
+                  system_id integer NOT NULL ~
+                    REFERENCES ~a.term_uri(id), ~
+                  code text NOT NULL, ~
+                  lang text NOT NULL, ~
+                  value text NOT NULL)"
+           schema schema))
+  (postmodern:query
+   (format nil "CREATE INDEX IF NOT EXISTS term_designation_code_idx ~
+                ON ~a.term_designation (system_id, code)"
            schema)))
 
 (defun %ensure-uri (uri version name status)
@@ -132,6 +161,10 @@
     (prune-superseded-term-systems)
     (%compile-terminology))))
 
+(defparameter +term-tables+
+  '("term_property" "term_designation" "term_refset" "term_rel"
+    "term_edge" "term_concept"))
+
 (defun %extract-codesystem (root)
   (let ((url (%string-member root "url"))
         (version (%string-member root "version"))
@@ -142,15 +175,14 @@
     (when (and url concepts
                (eq :array (jaysimd:json-type concepts)))
       (let ((system-id (%ensure-uri url version name status)))
-        (dolist (table '("term_property" "term_refset" "term_rel"
-                         "term_edge" "term_concept"))
+        (dolist (table +term-tables+)
           (%dynamic-query
            (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
                    *schema* table)
            (list system-id)))
         (%walk-cs-concepts
          concepts nil
-         (lambda (code display parent)
+         (lambda (code display parent designations)
            (%dynamic-query
             (format nil "INSERT INTO ~a.term_concept ~
                            (system_id, code, display) ~
@@ -159,6 +191,12 @@
                            SET display = EXCLUDED.display"
                     *schema*)
             (list system-id code (or display :null)))
+           (loop for (language . value) in designations
+                 do (%dynamic-query
+                     (format nil "INSERT INTO ~a.term_designation ~
+                                    (system_id, code, lang, value) ~
+                                  VALUES ($1, $2, $3, $4)" *schema*)
+                     (list system-id code language value)))
            (when parent
              (%dynamic-query
               (format nil "INSERT INTO ~a.term_edge ~
@@ -175,8 +213,7 @@
          (list url (or version "")))))
 
 (defun %remove-term-system (url version)
-  (dolist (table '("term_property" "term_refset" "term_rel"
-                   "term_edge" "term_concept"))
+  (dolist (table +term-tables+)
     (%dynamic-query
      (format nil "DELETE FROM ~a.~a t USING ~a.term_uri u ~
                   WHERE t.system_id = u.id ~
@@ -1599,7 +1636,12 @@
                                  :test #'equal)))
          (ev (%expand-versions-from-params params))
          (limit (%expand-integer params "count" 1000))
-         (offset (%expand-integer params "offset" 0)))
+         (offset (%expand-integer params "offset" 0))
+         (language (cdr (assoc "displayLanguage" params
+                               :test #'equal)))
+         (designations (equal "true"
+                              (cdr (assoc "includeDesignations" params
+                                          :test #'equal)))))
     (multiple-value-bind (bits literals unloaded cache-key)
         (if inline
             (%compose-bitset index inline
@@ -1617,74 +1659,128 @@
        ;; implicit ValueSets: the rendered body is cached on the index
        ;; under the bitset's key plus the window
        (if cache-key
-           (%vs-fetch index (list* :rendered limit offset cache-key)
+           (%vs-fetch index (list* :rendered limit offset language
+                                   designations cache-key)
                       (lambda ()
                         (%render-expansion index url bits literals
-                                           unloaded ev limit offset)))
+                                           unloaded ev limit offset
+                                           language designations)))
            (%render-expansion index url bits literals unloaded ev
-                              limit offset))))))
+                              limit offset language designations))))))
+
+(defun %page-designations (index slots)
+  (let ((rows (make-hash-table :test #'equal)))
+    (when slots
+      ;; a connection of its own: the operation handler holds none
+      (postmodern:with-connection *db-spec*
+        (%dynamic-query-rows
+         (format nil "SELECT system_id, code, lang, value ~
+                      FROM ~a.term_designation ~
+                      WHERE system_id = ANY($1::int[]) ~
+                        AND code = ANY($2::text[]) ~
+                      ORDER BY lang, value" *schema*)
+         (list (map 'vector
+                    (lambda (slot) (aref (term-index-systems index) slot))
+                    slots)
+               (map 'vector
+                    (lambda (slot) (aref (term-index-codes index) slot))
+                    slots))
+         (lambda (system-id code lang value)
+           (push (cons lang value)
+                 (gethash (cons system-id code) rows)))))
+      (maphash (lambda (key value)
+                 (setf (gethash key rows) (nreverse value)))
+               rows))
+    rows))
+
+(defun %primary-subtag (tag)
+  (subseq tag 0 (or (position #\- tag) (length tag))))
+
+(defun %designation-value (rows tag)
+  (or (cdr (assoc tag rows :test #'string-equal))
+      (let ((primary (%primary-subtag tag)))
+        (loop for (lang . value) in rows
+              when (string-equal primary (%primary-subtag lang))
+                return value))))
 
 (defun %render-expansion (index url bits literals unloaded ev limit
-                          &optional (offset 0))
-  (let ((total (+ (count 1 bits) (length literals))))
-    (with-output-to-string (s)
-      ;; an inline (POST-supplied) ValueSet need not carry a url
-      (format s "{\"resourceType\":\"ValueSet\",~@[\"url\":\"~a\",~]~
-                 \"expansion\":{\"identifier\":\"urn:uuid:~a\",~
-                 \"timestamp\":\"~a\",\"total\":~d,~@[\"offset\":~d,~]"
-              (and url (%json-escape url)) (%v4-uuid) (%iso-now)
-              total (and (plusp offset) offset))
-      (when (plusp (length unloaded))
-        ;; partial expansion: includes over systems with no loaded
-        ;; concepts were skipped; mark it unclosed and name the systems
-        (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],"))
-      (let ((entries
-              (append
-               ;; what the expansion could not close over, by kind: an unloaded
-               ;; code system or an imported value set this server does not hold
-               (loop for (kind . uri) in (remove-duplicates
-                                          (coerce unloaded 'list)
-                                          :test #'equal)
-                     collect (format nil "{\"name\":\"~a\",\"valueUri\":\"~a\"}"
-                                     (ecase kind
-                                       (:system "excluded-system")
-                                       (:valueset "excluded-valueset"))
-                                     (%json-escape uri)))
-               ;; report the system versions the expansion drew from
-               (loop for (uri . version) in (expand-versions-used ev)
-                     collect (format nil "{\"name\":\"used-codesystem\",\"valueUri\":\"~a\"}"
-                                     (%json-escape
-                                      (if (plusp (length version))
-                                          (format nil "~a|~a" uri version)
-                                          uri)))))))
-        (when entries
-          (format s "\"parameter\":[~{~a~^,~}]," entries)))
-      (write-string "\"contains\":[" s)
-      (let ((emitted 0) (seen 0))
-        ;; POSITION skips zero words: the loop is O(set bits). SEEN counts
-        ;; candidates, so OFFSET pages across bits and literals as one.
-        (loop with slot = (position 1 bits)
-              while (and slot (< emitted limit))
-              do (when (>= seen offset)
-                   (when (plusp emitted) (write-char #\, s))
-                   (format s "{\"system\":\"~a\",\"code\":\"~a\"~@[,\"display\":\"~a\"~]}"
-                           (%json-escape (aref (term-index-uris index)
-                                               (aref (term-index-systems index)
-                                                     slot)))
-                           (%json-escape (aref (term-index-codes index) slot))
-                           (let ((display (aref (term-index-displays index)
-                                                slot)))
-                             (when (plusp (length display))
-                               (%json-escape display))))
-                   (incf emitted))
-                 (incf seen)
-                 (setf slot (position 1 bits :start (1+ slot))))
+                          &optional (offset 0) language designations)
+  (let* ((total (+ (count 1 bits) (length literals)))
+         (page '())
+         (seen 0)
+         (emitted 0))
+    (loop with slot = (position 1 bits)
+          while (and slot (< emitted limit))
+          do (when (>= seen offset)
+               (push slot page)
+               (incf emitted))
+             (incf seen)
+             (setf slot (position 1 bits :start (1+ slot))))
+    (setf page (nreverse page))
+    (let ((known (and (or language designations)
+                      (%page-designations index page)))
+          (written 0))
+      (with-output-to-string (s)
+        ;; an inline (POST-supplied) ValueSet need not carry a url
+        (format s "{\"resourceType\":\"ValueSet\",~@[\"url\":\"~a\",~]~
+                   \"expansion\":{\"identifier\":\"urn:uuid:~a\",~
+                   \"timestamp\":\"~a\",\"total\":~d,~@[\"offset\":~d,~]"
+                (and url (%json-escape url)) (%v4-uuid) (%iso-now)
+                total (and (plusp offset) offset))
+        (when (plusp (length unloaded))
+          ;; partial expansion: includes over systems with no loaded
+          ;; concepts were skipped; mark it unclosed and name the systems
+          (format s "\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/valueset-unclosed\",\"valueBoolean\":true}],"))
+        (let ((entries
+                (append
+                 ;; what the expansion could not close over, by kind: an unloaded
+                 ;; code system or an imported value set this server does not hold
+                 (loop for (kind . uri) in (remove-duplicates
+                                            (coerce unloaded 'list)
+                                            :test #'equal)
+                       collect (format nil "{\"name\":\"~a\",\"valueUri\":\"~a\"}"
+                                       (ecase kind
+                                         (:system "excluded-system")
+                                         (:valueset "excluded-valueset"))
+                                       (%json-escape uri)))
+                 ;; report the system versions the expansion drew from
+                 (loop for (uri . version) in (expand-versions-used ev)
+                       collect (format nil "{\"name\":\"used-codesystem\",\"valueUri\":\"~a\"}"
+                                       (%json-escape
+                                        (if (plusp (length version))
+                                            (format nil "~a|~a" uri version)
+                                            uri)))))))
+          (when entries
+            (format s "\"parameter\":[~{~a~^,~}]," entries)))
+        (write-string "\"contains\":[" s)
+        (dolist (slot page)
+          (when (plusp written) (write-char #\, s))
+          (let* ((system-id (aref (term-index-systems index) slot))
+                 (code (aref (term-index-codes index) slot))
+                 (rows (and known (gethash (cons system-id code) known)))
+                 (display (or (and language rows
+                                   (%designation-value rows language))
+                              (aref (term-index-displays index) slot))))
+            (format s "{\"system\":\"~a\",\"code\":\"~a\"~@[,\"display\":\"~a\"~]"
+                    (%json-escape (aref (term-index-uris index) system-id))
+                    (%json-escape code)
+                    (when (plusp (length display))
+                      (%json-escape display)))
+            (when (and designations rows)
+              (format s ",\"designation\":[~{~a~^,~}]"
+                      (loop for (lang . value) in rows
+                            collect (format nil "{\"language\":\"~a\",\"value\":\"~a\"}"
+                                            (%json-escape lang)
+                                            (%json-escape value)))))
+            (write-char #\} s))
+          (incf written))
+        ;; the literals continue the same page: SEEN counted the bits
         (loop for (system code) across literals
-              while (< emitted limit)
+              while (< written limit)
               do (when (>= seen offset)
-                   (when (plusp emitted) (write-char #\, s))
+                   (when (plusp written) (write-char #\, s))
                    (format s "{\"system\":\"~a\",\"code\":\"~a\"}"
                            (%json-escape system) (%json-escape code))
-                   (incf emitted))
-                 (incf seen)))
-      (write-string "]}}" s))))
+                   (incf written))
+                 (incf seen))
+        (write-string "]}}" s)))))
