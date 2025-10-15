@@ -62,6 +62,12 @@
    (format nil "CREATE INDEX IF NOT EXISTS wf_event_pending ~
                 ON ~a.wf_event (id) WHERE status = 'pending'"
            schema))
+  ;; the change rows a worklist stream reads, in their own partial
+  ;; index, so a reader walks them in id order
+  (postmodern:query
+   (format nil "CREATE INDEX IF NOT EXISTS wf_event_change ~
+                ON ~a.wf_event (id) WHERE trigger_kind = 'change'"
+           schema))
   ;; the armed timers; the arming resource is re-read as %current at
   ;; fire time, the action is found by plan_url and target_action_id
   (postmodern:query
@@ -82,6 +88,19 @@
    (format nil "CREATE INDEX IF NOT EXISTS wf_timer_due ~
                 ON ~a.wf_timer (fires_at) WHERE status = 'pending'"
            schema)))
+
+(defun %wf-note-change (rtype id version op)
+  (postmodern:query
+   (format nil "INSERT INTO ~a.wf_event ~
+                  (rtype, rid, rversion, plan_url, trigger_kind, ~
+                   idempotency_key, status) ~
+                VALUES ($1, $2, $3, '', 'change', $4, 'notice') ~
+                ON CONFLICT (idempotency_key) DO NOTHING"
+           *schema*)
+   rtype id version
+   (format nil "change/~a/~a/~d/~(~a~)" rtype id version op)))
+
+(defparameter *workflow-change-retention-days* 7)
 
 (defstruct (wf-activity (:constructor %make-wf-activity))
   ;; ActivityDefinition.kind: the resource type the action creates
@@ -1133,6 +1152,7 @@
     (when row (first row))))
 
 (defun %workflow-dispatch (rtype id version resource previous op)
+  (%wf-note-change rtype id version op)
   (let ((registry (and *tenant* (tenant-workflow *tenant*))))
     (when registry
       (let ((entry (gethash rtype registry)))
@@ -1273,6 +1293,12 @@
              (push id orphaned)))))
       (%wf-timer-mark fired "done")
       (%wf-timer-mark orphaned "orphaned")
+      ;; change rows expire here
+      (%dynamic-query
+       (format nil "DELETE FROM ~a WHERE trigger_kind = 'change' ~
+                      AND occurred < now() - make_interval(days => $1)"
+               (%wf-table))
+       (list *workflow-change-retention-days*))
       (incf (svref *workflow-stats* 8) (length fired))
       (incf (svref *workflow-stats* 9) (length orphaned))
       (length fired))))
