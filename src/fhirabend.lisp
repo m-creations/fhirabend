@@ -625,21 +625,23 @@
         (plan (%rbac-plan rtype)))
     (%rbac-require plan :delete rtype)
     (postmodern:with-connection *db-spec*
-      (let* ((qb (make-%query-builder))
-             (id-ph (%qp qb id "uuid"))
-             (scope (%rbac-scope-clause plan :delete rtype qb "r.j"))
-             (rows (%dynamic-query
-                    (format nil "DELETE FROM ~a r ~
-                                 WHERE r.id = ~a~@[ AND ~a~] ~
-                                 RETURNING r.id"
-                            (%qtable table) id-ph scope)
-                    (nreverse (%qb-params qb)))))
-        (unless rows
-          (if scope
-              (%rbac-scope-miss plan rtype table id)
-              (fhir-error 404 "~a/~a not found" rtype id)))
-        ;; no reverse-reference check: a delete may leave dangling references
-        (list :status 204 :reason "No Content" :headers '() :body "")))))
+      (postmodern:with-transaction ()
+        (let* ((qb (make-%query-builder))
+               (id-ph (%qp qb id "uuid"))
+               (scope (%rbac-scope-clause plan :delete rtype qb "r.j"))
+               (rows (%dynamic-query
+                      (format nil "DELETE FROM ~a r ~
+                                   WHERE r.id = ~a~@[ AND ~a~] ~
+                                   RETURNING r.id, r.version"
+                              (%qtable table) id-ph scope)
+                      (nreverse (%qb-params qb)))))
+          (unless rows
+            (if scope
+                (%rbac-scope-miss plan rtype table id)
+                (fhir-error 404 "~a/~a not found" rtype id)))
+          ;; no reverse-reference check: a delete may leave dangling references
+          (%wf-note-change rtype id (second (first rows)) :delete)
+          (list :status 204 :reason "No Content" :headers '() :body ""))))))
 
 (defun %guard-terminology-write (rtype body)
   (when (and (equal rtype "ValueSet") (%current-term-index))
@@ -1011,70 +1013,264 @@
           (prefer (hclo:request-header req "Prefer"))
           (authorization (hclo:request-header req "Authorization"))
           (origin (hclo:request-header req "Origin")))
-      (hclo:defer-async
-       pool req
-       (lambda ()
-         ;; worker thread: resolve tenant, parse path, run the interaction.
-         ;; Tenant and CORS resolve first so error responses carry CORS headers.
-         (multiple-value-bind (tenant prefix)
-             (%resolve-tenant-prefix path)
-           (let ((cors (when (and tenant
-                                  ;; OPTIONS responses carry the full preflight header set already;
-                                  ;; a second Allow-Origin would be rejected by browsers
-                                  (not (equal method "OPTIONS")))
-                         (let ((*tenant* tenant))
-                           (%cors-headers origin)))))
-             (%with-headers
-              cors
-              (handler-case
-                  (cond
-                    ((null tenant)
-                     (fhir-error 404 "no such endpoint"))
-                    ;; CORS preflight, answered before dispatch: no auth, no body
-                    ((equal method "OPTIONS")
-                     (list :status 204 :reason "No Content"
-                           :headers (let ((*tenant* tenant))
-                                      (%cors-headers
-                                       origin :preflight t))
-                           :body ""))
-                    (t
-                     (multiple-value-bind (rtype id sub)
-                         (%parse-fhir-path path prefix)
-                       (let ((*request-if-match* if-match)
-                             (*request-prefer* prefer)
-                             (*request-upload* body)
-                             (*request-authorization* authorization)
-                             (*request-token*
-                               (%bearer-token authorization)))
-                         (with-tenant (tenant)
-                           (%dispatch-rest method rtype id sub
-                                           body query))))))
-                (fhir-error (c)
-                  (%error-plist (fhir-error-status c)
-                                (princ-to-string c)))
-                (jaysimd:json-parse-error (c)
-                  (%error-plist 400 (princ-to-string c)))
-                (cl-postgres-error:unique-violation (c)
-                  ;; the unique index on (url, version) answers a duplicate canonical
-                  ;; with a 409
-                  (let ((message (princ-to-string c)))
-                    (if (search "_canonical_uniq" message)
-                        (%error-plist 409 "a resource with this canonical url and version already exists")
-                        (%error-plist 400 message))))
-                (error (c)
-                  (%error-plist 400 (princ-to-string c))))))))
-       (lambda (pending result)
-         (destructuring-bind (status . value) result
-           (if (not (eq status :ok))
-               (let ((plist (%error-plist 500 (princ-to-string value))))
+      (unless (%maybe-serve-changes req method path query authorization
+                                    origin
+                                    (hclo:request-header
+                                     req "Last-Event-ID"))
+        (hclo:defer-async
+         pool req
+         (lambda ()
+           ;; worker thread: resolve tenant, parse path, run the interaction.
+           ;; Tenant and CORS resolve first so error responses carry CORS headers.
+           (multiple-value-bind (tenant prefix)
+               (%resolve-tenant-prefix path)
+             (let ((cors (when (and tenant
+                                    ;; OPTIONS responses carry the full preflight header set already;
+                                    ;; a second Allow-Origin would be rejected by browsers
+                                    (not (equal method "OPTIONS")))
+                           (let ((*tenant* tenant))
+                             (%cors-headers origin)))))
+               (%with-headers
+                cors
+                (handler-case
+                    (cond
+                      ((null tenant)
+                       (fhir-error 404 "no such endpoint"))
+                      ;; CORS preflight, answered before dispatch: no auth, no body
+                      ((equal method "OPTIONS")
+                       (list :status 204 :reason "No Content"
+                             :headers (let ((*tenant* tenant))
+                                        (%cors-headers
+                                         origin :preflight t))
+                             :body ""))
+                      (t
+                       (multiple-value-bind (rtype id sub)
+                           (%parse-fhir-path path prefix)
+                         (let ((*request-if-match* if-match)
+                               (*request-prefer* prefer)
+                               (*request-upload* body)
+                               (*request-authorization* authorization)
+                               (*request-token*
+                                 (%bearer-token authorization)))
+                           (with-tenant (tenant)
+                             (%dispatch-rest method rtype id sub
+                                             body query))))))
+                  (fhir-error (c)
+                    (%error-plist (fhir-error-status c)
+                                  (princ-to-string c)))
+                  (jaysimd:json-parse-error (c)
+                    (%error-plist 400 (princ-to-string c)))
+                  (cl-postgres-error:unique-violation (c)
+                    ;; the unique index on (url, version) answers a duplicate canonical
+                    ;; with a 409
+                    (let ((message (princ-to-string c)))
+                      (if (search "_canonical_uniq" message)
+                          (%error-plist 409 "a resource with this canonical url and version already exists")
+                          (%error-plist 400 message))))
+                  (error (c)
+                    (%error-plist 400 (princ-to-string c))))))))
+         (lambda (pending result)
+           (destructuring-bind (status . value) result
+             (if (not (eq status :ok))
+                 (let ((plist (%error-plist 500 (princ-to-string value))))
+                   (hclo:complete-response
+                    pending 500 (getf plist :reason)
+                    :headers (getf plist :headers)
+                    :body (getf plist :body)))
                  (hclo:complete-response
-                  pending 500 (getf plist :reason)
-                  :headers (getf plist :headers)
-                  :body (getf plist :body)))
-               (hclo:complete-response
-                pending (getf value :status) (getf value :reason)
-                :headers (getf value :headers)
-                :body (getf value :body)))))))))
+                  pending (getf value :status) (getf value :reason)
+                  :headers (getf value :headers)
+                  :body (getf value :body))))))))))
+
+(defstruct (%change-sub (:constructor %make-change-sub)
+                        (:conc-name %sub-))
+  stream tenant types cursor
+  (sent (make-hash-table))
+  (last-send 0)
+  (open t))
+
+(defvar *change-subs* '())
+(defvar *change-outbox* '())
+(defvar *change-lock*
+  (sb-thread:make-mutex :name "fhirabend-changes"))
+(defvar *change-wakeup-fd* nil)
+(defvar *change-reader* nil)
+
+(defparameter *change-poll-seconds* 1)
+
+(defparameter *change-overlap-seconds* 2)
+
+(defparameter *change-heartbeat-seconds* 15)
+
+(defparameter *change-batch* 1000)
+
+(defun %change-signal ()
+  (let ((fd *change-wakeup-fd*))
+    (when fd
+      (let ((buf (make-array 8 :element-type '(unsigned-byte 8)
+                               :initial-element 0)))
+        (setf (aref buf 0) 1)
+        (sb-unix:unix-write fd buf 0 8)))))
+
+(defun %change-flush ()
+  (let ((batch (sb-thread:with-mutex (*change-lock*)
+                 (shiftf *change-outbox* '()))))
+    (dolist (item (nreverse batch))
+      (destructuring-bind (sub . text) item
+        (when (%sub-open sub)
+          (unless (hclo:stream-send (%sub-stream sub) text)
+            (setf (%sub-open sub) nil)))))))
+
+(defun %change-poll-one (sub)
+  (unless (%sub-cursor sub)
+    (setf (%sub-cursor sub)
+          (or (postmodern:query
+               (format nil "SELECT COALESCE(max(id), 0) FROM ~a ~
+                            WHERE trigger_kind = 'change'"
+                       (%wf-table))
+               :single)
+              0)))
+  (let* ((types (%sub-types sub))
+         (rows (%dynamic-query
+                (format nil "SELECT id, rtype, ~
+                                    extract(epoch ~
+                                            from (now() - occurred)) ~
+                             FROM ~a ~
+                             WHERE trigger_kind = 'change' ~
+                               AND id > $1 ~
+                               AND rtype IN (~{$~d~^, ~}) ~
+                             ORDER BY id LIMIT ~d"
+                        (%wf-table)
+                        (loop for i from 2 to (1+ (length types))
+                              collect i)
+                        *change-batch*)
+                (cons (%sub-cursor sub) types)))
+         (sent (%sub-sent sub))
+         (queued '()))
+    (dolist (row rows)
+      (destructuring-bind (id rtype age) row
+        (declare (ignore age))
+        (unless (gethash id sent)
+          (setf (gethash id sent) t)
+          (push (cons sub (format nil "id: ~d~%event: change~%~
+                                       data: ~a~%~%"
+                                  id rtype))
+                queued))))
+    ;; the leading run of settled rows: everything the overlap window
+    ;; has let go of, in id order
+    (loop for row in rows
+          while (>= (third row) *change-overlap-seconds*)
+          do (setf (%sub-cursor sub) (first row)))
+    (loop for id being the hash-keys of sent
+          when (<= id (%sub-cursor sub))
+            do (remhash id sent))
+    (when (and (null queued)
+               (>= (- (get-universal-time) (%sub-last-send sub))
+                   *change-heartbeat-seconds*))
+      (push (cons sub (format nil ": keep-alive~%~%")) queued))
+    (when queued
+      (setf (%sub-last-send sub) (get-universal-time))
+      (sb-thread:with-mutex (*change-lock*)
+        (setf *change-outbox* (append queued *change-outbox*))))))
+
+(defun %change-poll ()
+  (let ((subs (sb-thread:with-mutex (*change-lock*)
+                (setf *change-subs*
+                      (remove-if-not #'%sub-open *change-subs*))
+                (copy-list *change-subs*))))
+    (when subs
+      (dolist (tenant (remove-duplicates (mapcar #'%sub-tenant subs)))
+        (with-tenant (tenant)
+          (postmodern:with-connection *db-spec*
+            (dolist (sub subs)
+              (when (and (eq tenant (%sub-tenant sub)) (%sub-open sub))
+                (%change-poll-one sub))))))
+      (%change-signal))))
+
+(defun %change-reader-loop ()
+  ;; one poll every *CHANGE-POLL-SECONDS* per tenant with subscribers,
+  ;; no fan-out from the write
+  (loop
+    (handler-case (%change-poll)
+      (error (e)
+        (format *error-output* "~&[changes] reader: ~a~%" e)))
+    (sleep *change-poll-seconds*)))
+
+(defun %ensure-change-reader ()
+  (sb-thread:with-mutex (*change-lock*)
+    (unless (and *change-reader*
+                 (sb-thread:thread-alive-p *change-reader*))
+      (setf *change-reader*
+            (sb-thread:make-thread #'%change-reader-loop
+                                   :name "fhirabend-changes-reader")))))
+
+(defun %change-cursor (text)
+  (when text
+    (let ((n (ignore-errors (parse-integer (string-trim " " text)))))
+      (when (and n (>= n 0)) n))))
+
+(defun %change-open (req tenant types cursor cors)
+  (let* ((sub (%make-change-sub :tenant tenant :types types
+                                :cursor cursor
+                                :last-send (get-universal-time)))
+         (stream (hclo:start-stream
+                  req
+                  :headers (append
+                            (list (cons "Content-Type"
+                                        "text/event-stream")
+                                  (cons "Cache-Control" "no-cache"))
+                            cors)
+                  :on-close (lambda () (setf (%sub-open sub) nil)))))
+    (setf (%sub-stream sub) stream)
+    ;; the head reaches the client only once something is written after it
+    (hclo:stream-send stream (format nil ": subscribed~%~%"))
+    (sb-thread:with-mutex (*change-lock*) (push sub *change-subs*))
+    (%ensure-change-reader)))
+
+(defun %serve-changes (req method tenant query authorization origin
+                       last-event-id)
+  (let* ((params (%parse-query-string query))
+         ;; an empty type is dropped: a stream matching nothing looks broken
+         (types (remove "" (loop for (key . value) in params
+                                 when (equal key "type")
+                                   append (%split-string value #\,))
+                        :test #'equal))
+         (cursor (or (%change-cursor last-event-id)
+                     (%change-cursor
+                      (cdr (assoc "from" params :test #'equal))))))
+    (with-tenant (tenant)
+      (let ((*request-authorization* authorization)
+            (*request-token* (%bearer-token authorization))
+            (cors (%cors-headers origin)))
+        (handler-case
+            (cond
+              ((not (equal method "GET"))
+               (fhir-error 405 "method ~a not supported here" method))
+              ((null types)
+               (fhir-error 400 "$changes needs at least one type ~
+                                parameter"))
+              (t
+               (dolist (type types)
+                 (%rbac-require (%rbac-plan type) :read type))
+               (%change-open req tenant types cursor cors)))
+          (fhir-error (c)
+            (let ((plist (%with-headers
+                          cors
+                          (%error-plist (fhir-error-status c)
+                                        (princ-to-string c)))))
+              (hclo:respond req (getf plist :status)
+                            (getf plist :reason)
+                            :headers (getf plist :headers)
+                            :body (getf plist :body)))))))))
+
+(defun %maybe-serve-changes (req method path query authorization origin
+                             last-event-id)
+  (multiple-value-bind (tenant prefix) (%resolve-tenant-prefix path)
+    (multiple-value-bind (rtype id sub) (%parse-fhir-path path prefix)
+      (when (and tenant (equal rtype "$changes") (null id) (null sub))
+        (%serve-changes req method tenant query authorization origin
+                        last-event-id)
+        t))))
 
 (defun %facade-call (tenant-name identity thunk)
   (let ((tenant (or (gethash (or tenant-name *default-tenant-name*)
@@ -1131,6 +1327,9 @@
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))
+    ;; the wakeup by which the change reader reaches the event-loop
+    ;; thread, the only thread allowed to write into an open stream
+    (setf *change-wakeup-fd* (hclo:create-wakeup server #'%change-flush))
     ;; one catch-all route: the tenant is resolved per request, so
     ;; hot-added tenants are served without a restart
     (hclo:register-handler host "/" (fhir-handler pool))
