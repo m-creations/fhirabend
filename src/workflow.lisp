@@ -1731,48 +1731,48 @@
     (and (stringp version) (plusp (length version))
          (char= #\5 (char version 0)))))
 
-(defun %wf-audit-agent ()
+(defun %audit-agent (display)
   ;; %OBJ drops NIL values, and agent.requestor is a required false
   (let ((agent (make-hash-table :test #'equal)))
-    (setf (gethash "who" agent) (%obj "display" +workflow-agent+)
+    (setf (gethash "who" agent) (%obj "display" display)
           (gethash "requestor" agent) nil)
     agent))
 
-(defun %wf-provenance-json (target source version plan-url canonical)
+(defun %provenance-json (target agent entity)
   (%obj "resourceType" "Provenance"
         "target" (vector (%obj "reference" target))
         "recorded" (%iso-now)
-        "agent" (vector (%obj "who" (%obj "display" +workflow-agent+)))
-        "entity"
-        (vector (%obj "role" "source"
-                      "what" (%obj "reference" source
-                                   "display" (format nil "version ~d"
-                                                     version)))
-                (%obj "role" "source"
-                      "what" (%obj "identifier"
-                                   (%obj "system" "http://fhirabend/PlanDefinition"
-                                         "value" plan-url)
-                                   "display" canonical)))))
+        "agent" (vector (%obj "who" (%obj "display" agent)))
+        "entity" entity))
 
-(defun %wf-write-provenance (target source version plan-url canonical)
-  (let ((table (gethash "Provenance" *resource-types*)))
+(defun %write-recorded (rtype json)
+  (let ((table (gethash rtype *resource-types*)))
     (when table
       (%dynamic-query
        (format nil "INSERT INTO ~a (id, j) VALUES ($1, $2::jsonb)"
                (%qtable table))
-       (list (%v4-uuid)
-             (%json-string (%wf-provenance-json target source version
-                                                plan-url canonical)))))))
+       (list (%v4-uuid) (%json-string json))))))
 
-(defun %wf-audit-json (rtype rid rversion plan-url action-id
-                       trigger-kind written drift)
-  (let ((interaction (if (member trigger-kind '("data-added" "timer")
-                                 :test #'equal)
-                         "create" "update"))
-        (r5 (%wf-r5-p))
-        (handler (let ((trigger (%wf-find-trigger rtype plan-url action-id
-                                                  trigger-kind)))
-                   (and trigger (wf-trigger-handler trigger))))
+(defun %wf-provenance-json (target source version plan-url canonical)
+  (%provenance-json
+   target +workflow-agent+
+   (vector (%obj "role" "source"
+                 "what" (%obj "reference" source
+                              "display" (format nil "version ~d"
+                                                version)))
+           (%obj "role" "source"
+                 "what" (%obj "identifier"
+                              (%obj "system" "http://fhirabend/PlanDefinition"
+                                    "value" plan-url)
+                              "display" canonical)))))
+
+(defun %wf-write-provenance (target source version plan-url canonical)
+  (%write-recorded "Provenance"
+                   (%wf-provenance-json target source version
+                                        plan-url canonical)))
+
+(defun %audit-json (interaction action agent entity)
+  (let ((r5 (%wf-r5-p))
         (audit (make-hash-table :test #'equal)))
     (setf (gethash "resourceType" audit) "AuditEvent")
     (if r5
@@ -1790,45 +1790,55 @@
               (gethash "subtype" audit)
               (vector (%obj "system" "http://hl7.org/fhir/restful-interaction"
                             "code" interaction))))
-    (setf (gethash "action" audit) "E"
+    (setf (gethash "action" audit) action
           (gethash "recorded" audit) (%iso-now))
     (unless r5
       (setf (gethash "outcome" audit) "0"))
-    (setf (gethash "agent" audit) (vector (%wf-audit-agent))
-          (gethash "source" audit)
-          (%obj "observer" (%obj "display" +workflow-agent+))
-          (gethash "entity" audit)
-          ;; WRITTEN: every resource the action wrote (none for an empty
-          ;; cql-produce fan-out)
-          (concatenate 'vector
-                       (vector (%obj "what"
-                                     (%obj "identifier"
-                                           (%obj "system" "http://fhirabend/PlanDefinition"
-                                                 "value" plan-url)
-                                           "display" (if (eq action-id :null)
-                                                         plan-url
-                                                         action-id)))
-                               (%obj "what"
-                                     (%obj "reference" (format nil "~a/~a" rtype rid)
-                                           "display"
-                                           (format nil "version ~d~@[ (stored ~d)~], ~a"
-                                                   rversion drift trigger-kind))))
-                       (map 'vector
-                            (lambda (reference)
-                              (%obj "what"
-                                    (%obj "reference" reference
-                                          "display"
-                                          "written by the action")))
-                            written)
-                       (when handler
-                         (vector
-                          (%obj "what"
-                                (%obj "identifier"
-                                      (%obj "system" "http://fhirabend/handler"
-                                            "value" (%get handler "uri"))
-                                      "display" (or (%get handler "digest")
-                                                    "no digest registered")))))))
+    (setf (gethash "agent" audit) (vector (%audit-agent agent))
+          (gethash "source" audit) (%obj "observer" (%obj "display" agent))
+          (gethash "entity" audit) entity)
     audit))
+
+(defun %wf-audit-json (rtype rid rversion plan-url action-id
+                       trigger-kind written drift)
+  (let ((interaction (if (member trigger-kind '("data-added" "timer")
+                                 :test #'equal)
+                         "create" "update"))
+        (handler (let ((trigger (%wf-find-trigger rtype plan-url action-id
+                                                  trigger-kind)))
+                   (and trigger (wf-trigger-handler trigger)))))
+    (%audit-json
+     interaction "E" +workflow-agent+
+     ;; WRITTEN: every resource the action wrote (none for an empty
+     ;; cql-produce fan-out)
+     (concatenate 'vector
+                  (vector (%obj "what"
+                                (%obj "identifier"
+                                      (%obj "system" "http://fhirabend/PlanDefinition"
+                                            "value" plan-url)
+                                      "display" (if (eq action-id :null)
+                                                    plan-url
+                                                    action-id)))
+                          (%obj "what"
+                                (%obj "reference" (format nil "~a/~a" rtype rid)
+                                      "display"
+                                      (format nil "version ~d~@[ (stored ~d)~], ~a"
+                                              rversion drift trigger-kind))))
+                  (map 'vector
+                       (lambda (reference)
+                         (%obj "what"
+                               (%obj "reference" reference
+                                     "display"
+                                     "written by the action")))
+                       written)
+                  (when handler
+                    (vector
+                     (%obj "what"
+                           (%obj "identifier"
+                                 (%obj "system" "http://fhirabend/handler"
+                                       "value" (%get handler "uri"))
+                                 "display" (or (%get handler "digest")
+                                               "no digest registered")))))))))
 
 (defun %wf-cascade-audit-json (plan justification cycle)
   (let ((r5 (%wf-r5-p))
@@ -1857,7 +1867,7 @@
               (gethash "outcomeDesc" audit) justification))
     (setf (gethash "action" audit) "C"
           (gethash "recorded" audit) (%iso-now)
-          (gethash "agent" audit) (vector (%wf-audit-agent))
+          (gethash "agent" audit) (vector (%audit-agent +workflow-agent+))
           (gethash "source" audit)
           (%obj "observer" (%obj "display" +workflow-agent+))
           (gethash "entity" audit)
@@ -1869,17 +1879,11 @@
     audit))
 
 (defun %wf-write-cascade-audit (cycle plans)
-  (let ((table (gethash "AuditEvent" *resource-types*)))
-    (when table
-      (postmodern:with-connection *db-spec*
-        (dolist (plan plans)
-          (%dynamic-query
-           (format nil "INSERT INTO ~a (id, j) VALUES ($1, $2::jsonb)"
-                   (%qtable table))
-           (list (%v4-uuid)
-                 (%json-string
-                  (%wf-cascade-audit-json (car plan) (cdr plan)
-                                          cycle)))))))))
+  (postmodern:with-connection *db-spec*
+    (dolist (plan plans)
+      (%write-recorded "AuditEvent"
+                       (%wf-cascade-audit-json (car plan) (cdr plan)
+                                               cycle)))))
 
 (defun %wf-write-audits (entries)
   (let ((table (gethash "AuditEvent" *resource-types*)))
