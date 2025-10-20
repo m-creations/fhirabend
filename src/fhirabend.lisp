@@ -1005,6 +1005,16 @@
                      append (list key value)))
       plist))
 
+(defun %complete-plist (pending result)
+  (destructuring-bind (status . value) result
+    (let ((plist (if (eq status :ok)
+                     value
+                     (%error-plist 500 (princ-to-string value)))))
+      (hclo:complete-response
+       pending (getf plist :status) (getf plist :reason)
+       :headers (getf plist :headers)
+       :body (getf plist :body)))))
+
 (defun fhir-handler (pool)
   (lambda (req)
     (let* ((method (hclo:request-method req))
@@ -1018,8 +1028,8 @@
           (prefer (hclo:request-header req "Prefer"))
           (authorization (hclo:request-header req "Authorization"))
           (origin (hclo:request-header req "Origin")))
-      (unless (%maybe-serve-changes req method path query authorization
-                                    origin
+      (unless (%maybe-serve-changes pool req method path query
+                                    authorization origin
                                     (hclo:request-header
                                      req "Last-Event-ID"))
         (hclo:defer-async
@@ -1074,18 +1084,7 @@
                           (%error-plist 400 message))))
                   (error (c)
                     (%error-plist 400 (princ-to-string c))))))))
-         (lambda (pending result)
-           (destructuring-bind (status . value) result
-             (if (not (eq status :ok))
-                 (let ((plist (%error-plist 500 (princ-to-string value))))
-                   (hclo:complete-response
-                    pending 500 (getf plist :reason)
-                    :headers (getf plist :headers)
-                    :body (getf plist :body)))
-                 (hclo:complete-response
-                  pending (getf value :status) (getf value :reason)
-                  :headers (getf value :headers)
-                  :body (getf value :body))))))))))
+         #'%complete-plist)))))
 
 (defstruct (%change-sub (:constructor %make-change-sub)
                         (:conc-name %sub-))
@@ -1232,8 +1231,31 @@
     (sb-thread:with-mutex (*change-lock*) (push sub *change-subs*))
     (%ensure-change-reader)))
 
-(defun %serve-changes (req method tenant query authorization origin
-                       last-event-id)
+(defun %warm-changes-auth (pool req tenant types cors)
+  (let ((authorization *request-authorization*))
+    (hclo:defer-async
+     pool req
+     (lambda ()
+       (with-tenant (tenant)
+         (let ((*request-authorization* authorization)
+               (*request-token* (%bearer-token authorization)))
+           (%with-headers
+            cors
+            (handler-case
+                (progn
+                  (dolist (type types)
+                    (%rbac-require (%rbac-plan type) :read type))
+                  (%with-headers
+                   (list (cons "Retry-After" "1"))
+                   (%error-plist
+                    503 "subscription token resolved; reconnect")))
+              (fhir-error (c)
+                (%error-plist (fhir-error-status c)
+                              (princ-to-string c))))))))
+     #'%complete-plist)))
+
+(defun %serve-changes (pool req method tenant query authorization
+                       origin last-event-id)
   (let* ((params (%parse-query-string query))
          ;; an empty type is dropped: a stream matching nothing looks broken
          (types (remove "" (loop for (key . value) in params
@@ -1254,10 +1276,15 @@
               ((null types)
                (fhir-error 400 "$changes needs at least one type ~
                                 parameter"))
-              (t
+              ((or (null *rbac*)
+                   (null *request-token*)
+                   (gethash *request-token*
+                            (tenant-rbac-tokens tenant)))
                (dolist (type types)
                  (%rbac-require (%rbac-plan type) :read type))
-               (%change-open req tenant types cursor cors)))
+               (%change-open req tenant types cursor cors))
+              (t
+               (%warm-changes-auth pool req tenant types cors)))
           (fhir-error (c)
             (let ((plist (%with-headers
                           cors
@@ -1268,13 +1295,13 @@
                             :headers (getf plist :headers)
                             :body (getf plist :body)))))))))
 
-(defun %maybe-serve-changes (req method path query authorization origin
-                             last-event-id)
+(defun %maybe-serve-changes (pool req method path query authorization
+                             origin last-event-id)
   (multiple-value-bind (tenant prefix) (%resolve-tenant-prefix path)
     (multiple-value-bind (rtype id sub) (%parse-fhir-path path prefix)
       (when (and tenant (equal rtype "$changes") (null id) (null sub))
-        (%serve-changes req method tenant query authorization origin
-                        last-event-id)
+        (%serve-changes pool req method tenant query authorization
+                        origin last-event-id)
         t))))
 
 (defun %facade-call (tenant-name identity thunk)
