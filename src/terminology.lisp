@@ -1545,6 +1545,50 @@
            (when (= system-id (aref (term-index-systems index) slot))
              (setf (sbit bits slot) set))))))))
 
+(defun %concept-order-key (concept)
+  (let ((extensions (jaysimd:json-get concept "extension"))
+        (order nil))
+    (when (and extensions (eq :array (jaysimd:json-type extensions)))
+      (jaysimd:map-json-array
+       (lambda (extension)
+         (when (and (null order)
+                    (equal "http://hl7.org/fhir/StructureDefinition/valueset-conceptOrder"
+                           (%string-member extension "url")))
+           (let ((value (jaysimd:json-get extension "valueInteger")))
+             (when (and value (eq :integer (jaysimd:json-type value)))
+               (setf order (jaysimd:json-value value))))))
+       extensions))
+    order))
+
+(defun %compose-order (index root ev)
+  (let* ((compose (jaysimd:json-get root "compose"))
+         (includes (and compose (jaysimd:json-get compose "include")))
+         (entries '()))
+    (unless (and includes (eq :array (jaysimd:json-type includes)))
+      (return-from %compose-order nil))
+    (jaysimd:map-json-array
+     (lambda (include)
+       (let ((concepts (jaysimd:json-get include "concept")))
+         (unless (and concepts
+                      (eq :array (jaysimd:json-type concepts))
+                      (null (jaysimd:json-get include "valueSet")))
+           (return-from %compose-order nil))
+         (let ((system-id (%include-system-id index include ev)))
+           (when system-id
+             (jaysimd:map-json-array
+              (lambda (concept)
+                (let* ((code (%string-member concept "code"))
+                       (slot (and code (%slot-of index system-id code))))
+                  (when slot
+                    (push (cons slot (%concept-order-key concept))
+                          entries))))
+              concepts)))))
+     includes)
+    (mapcar #'car
+            (stable-sort (nreverse entries) #'<
+                         :key (lambda (entry)
+                                (or (cdr entry) most-positive-fixnum))))))
+
 (defun %compose-bitset (index root url &optional ev (depth 0))
   (let ((bits (make-array (term-index-capacity index)
                           :element-type 'bit :initial-element 0))
@@ -1567,7 +1611,7 @@
              (%apply-include index exclude bits 0 literals unloaded ev
                              depth))
            excludes))))
-    (values bits literals unloaded)))
+    (values bits literals unloaded nil (%compose-order index root ev))))
 
 (defun %valueset-bitset (index url &key version ev (depth 0))
   (if (%parse-implicit-valueset url)
@@ -1658,7 +1702,7 @@
          (designations (equal "true"
                               (cdr (assoc "includeDesignations" params
                                           :test #'equal)))))
-    (multiple-value-bind (bits literals unloaded cache-key)
+    (multiple-value-bind (bits literals unloaded cache-key order)
         (if inline
             (%compose-bitset index inline
                              (or url "the supplied ValueSet") ev)
@@ -1680,9 +1724,10 @@
                       (lambda ()
                         (%render-expansion index url bits literals
                                            unloaded ev limit offset
-                                           language designations)))
+                                           language designations order)))
            (%render-expansion index url bits literals unloaded ev
-                              limit offset language designations))))))
+                              limit offset language designations
+                              order))))))
 
 (defun %page-designations (index slots)
   (let ((rows (make-hash-table :test #'equal)))
@@ -1719,19 +1764,40 @@
               when (string-equal primary (%primary-subtag lang))
                 return value))))
 
+(defun %ordered-slots (bits order)
+  (let ((remaining (copy-seq bits))
+        (slots '()))
+    (dolist (slot order)
+      (when (plusp (sbit remaining slot))
+        (setf (sbit remaining slot) 0)
+        (push slot slots)))
+    (loop with slot = (position 1 remaining)
+          while slot
+          do (push slot slots)
+             (setf slot (position 1 remaining :start (1+ slot))))
+    (nreverse slots)))
+
 (defun %render-expansion (index url bits literals unloaded ev limit
-                          &optional (offset 0) language designations)
+                          &optional (offset 0) language designations
+                                    order)
   (let* ((total (+ (count 1 bits) (length literals)))
          (page '())
          (seen 0)
          (emitted 0))
-    (loop with slot = (position 1 bits)
-          while (and slot (< emitted limit))
-          do (when (>= seen offset)
-               (push slot page)
-               (incf emitted))
-             (incf seen)
-             (setf slot (position 1 bits :start (1+ slot))))
+    (if order
+        (loop for slot in (%ordered-slots bits order)
+              while (< emitted limit)
+              do (when (>= seen offset)
+                   (push slot page)
+                   (incf emitted))
+                 (incf seen))
+        (loop with slot = (position 1 bits)
+              while (and slot (< emitted limit))
+              do (when (>= seen offset)
+                   (push slot page)
+                   (incf emitted))
+                 (incf seen)
+                 (setf slot (position 1 bits :start (1+ slot)))))
     (setf page (nreverse page))
     (let ((known (and (or language designations)
                       (%page-designations index page)))
