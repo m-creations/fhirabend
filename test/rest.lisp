@@ -110,6 +110,53 @@
         (is (= 400 (fhirabend:fhir-create
                     "Patient" "{\"resourceType\":\"Observation\"}"))))))
 
+(deftest test-programmatic-facade-add-concept ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (cs-url (format nil "http://example.org/facade-cs~d" stamp))
+             (other-url (format nil "http://example.org/facade-other~d"
+                                stamp)))
+        (ensure-server)
+        (is (= 201 (curl-rest
+                    "POST" "/fhir/CodeSystem"
+                    (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"name\":\"FacadeCS\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"a\",\"display\":\"Alpha\"}]}"
+                            cs-url))))
+        (is (plusp (fhirabend:compile-terminology)))
+        (setf (fhirabend::tenant-owned-systems
+               (gethash "r4" fhirabend::*tenants*))
+              (list cs-url))
+        (multiple-value-bind (status body)
+            (fhirabend:fhir-add-concept cs-url "b" "Beta"
+                                        :designations
+                                        '(("de" . "Beta auf Deutsch")))
+          (is (= 200 status))
+          ;; the same operation over the wire, on a second code,
+          ;; answers the same resource
+          (multiple-value-bind (http-status http-body)
+              (curl-rest "POST" "/fhir/CodeSystem/$add-concept"
+                         (format nil "{\"resourceType\":\"Parameters\",\"parameter\":[{\"name\":\"url\",\"valueUri\":\"~a\"},{\"name\":\"code\",\"valueCode\":\"c\"},{\"name\":\"display\",\"valueString\":\"Gamma\"}]}"
+                                 cs-url))
+            (is (= 200 http-status))
+            (is (equal body http-body))))
+        ;; both appends landed
+        (let ((expansion (nth-value 1 (fhirabend:fhir-expand
+                                       (format nil "~a?fhir_vs" cs-url)))))
+          (is (search "\"code\":\"b\",\"display\":\"Beta\"" expansion))
+          (is (search "\"code\":\"c\",\"display\":\"Gamma\"" expansion)))
+        ;; and the facade's designation with them
+        (is (search "\"code\":\"b\",\"display\":\"Beta auf Deutsch\""
+                    (nth-value 1 (curl-rest
+                                  "GET"
+                                  (format nil "/fhir/ValueSet/$expand?url=~a&displayLanguage=de"
+                                          (url-encode
+                                           (format nil "~a?fhir_vs" cs-url)))))))
+        ;; the ownership gate answers through the facade too
+        (multiple-value-bind (status body)
+            (fhirabend:fhir-add-concept other-url "b" "Beta")
+          (is (= 422 status))
+          (is (search "not a CodeSystem this tenant owns" body))))))
+
 (deftest test-error-operation-outcome ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
