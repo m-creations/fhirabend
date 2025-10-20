@@ -890,6 +890,11 @@
      (multiple-value-bind (params inline)
          (%operation-params method query body)
        (%term-validate-code rtype params inline)))
+    ;; the one terminology operation that writes: POST only, with its own
+    ;; gate (ownership, then CodeSystem update permission) inside
+    ((and (equal method "POST") (equal rtype "CodeSystem")
+          (equal id "$add-concept") (null sub))
+     (%term-add-concept body))
     ;; SMART discovery, served per tenant
     ((and (equal method "GET") (equal rtype ".well-known")
           (equal id "smart-configuration") (null sub))
@@ -1305,6 +1310,12 @@
                 (lambda ()
                   (let ((*request-if-match* if-match))
                     (%gated-update type id body)))))
+
+(defun fhir-add-concept (url code display
+                         &key version designations tenant identity)
+  (%facade-call tenant identity
+                (lambda ()
+                  (%add-concept url version code display designations))))
 
 (defun start (&key (port *http-port*) (address *http-address*)
                    ;; the pool applies the writes, so this is the server's write

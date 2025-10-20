@@ -19,6 +19,8 @@
            #:fhir-expand
            #:fhir-create
            #:fhir-update
+           ;; appending a concept to an owned CodeSystem
+           #:fhir-add-concept
            #:*http-port*
            #:*public-url*
            #:*export-spool-dir*

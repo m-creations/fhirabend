@@ -1593,6 +1593,7 @@
 (defun %operation-body-params (body)
   (let ((root (jaysimd:document-root (jaysimd:parse-document body)))
         (params '())
+        (parts '())
         (inline nil))
     (unless (equal "Parameters" (%resource-type root))
       (fhir-error 400 "expected a Parameters resource"))
@@ -1604,11 +1605,26 @@
              (cond ((null name))
                    ((equal name "valueSet")
                     (setf inline (jaysimd:json-get param "resource")))
+                   ((jaysimd:json-get param "part")
+                    (push (cons name (%param-parts param)) parts))
                    (t (let ((value (%param-value-string param)))
                         (when value
                           (push (cons name value) params)))))))
          parameter)))
-    (values (nreverse params) inline)))
+    (values (nreverse params) inline (nreverse parts))))
+
+(defun %param-parts (param)
+  (let ((parts '())
+        (array (jaysimd:json-get param "part")))
+    (when (eq :array (jaysimd:json-type array))
+      (jaysimd:map-json-array
+       (lambda (part)
+         (let ((name (%string-member part "name"))
+               (value (%param-value-string part)))
+           (when (and name value)
+             (push (cons name value) parts))))
+       array))
+    (nreverse parts)))
 
 (defun %param-value-string (param)
   (let ((result nil))
@@ -1784,3 +1800,122 @@
                    (incf written))
                  (incf seen))
         (write-string "]}}" s)))))
+
+(defun %owned-system-p (url)
+  (let ((tenant (%effective-tenant)))
+    (and tenant
+         (member url (tenant-owned-systems tenant) :test #'equal)
+         t)))
+
+(defun %find-concept (root code)
+  (let ((found nil))
+    (labels ((walk (array)
+               (when (and array (eq :array (jaysimd:json-type array)))
+                 (jaysimd:map-json-array
+                  (lambda (concept)
+                    (unless found
+                      (if (equal code (%string-member concept "code"))
+                          (setf found concept)
+                          (walk (jaysimd:json-get concept "concept")))))
+                  array))))
+      (walk (jaysimd:json-get root "concept")))
+    found))
+
+(defun %concept-designations (concept)
+  (let ((rows '())
+        (array (jaysimd:json-get concept "designation")))
+    (when (and array (eq :array (jaysimd:json-type array)))
+      (jaysimd:map-json-array
+       (lambda (designation)
+         (push (cons (%string-member designation "language")
+                     (%string-member designation "value"))
+               rows))
+       array))
+    (nreverse rows)))
+
+(defun %add-concept (url version code display designations)
+  (%rbac-require (%rbac-plan "CodeSystem") :update "CodeSystem")
+  (unless (%owned-system-p url)
+    (fhir-error 422 "~a is not a CodeSystem this tenant owns" url))
+  (let* ((stored (postmodern:with-connection *db-spec*
+                   ;; canonical resolution queries; the handler holds no connection
+                   (handler-case
+                       (%resolve-canonical "CodeSystem" url
+                                           :version version)
+                     (fhir-error (c)
+                       (if (= 404 (fhir-error-status c))
+                           (fhir-error 422 "no CodeSystem ~a is stored ~
+                                            in this tenant" url)
+                           (error c))))))
+         (doc (jaysimd:parse-document stored))
+         (root (jaysimd:document-root doc))
+         (id (%string-member root "id"))
+         (existing (%find-concept root code)))
+    (when existing
+      ;; the idempotent repeat: same code, display and designations in
+      ;; the same order answers as the first request did
+      (unless (and (equal display (%string-member existing "display"))
+                   (equal designations (%concept-designations existing)))
+        (fhir-error 422 "~a already defines ~a with a different ~
+                         display or designations" url code))
+      (return-from %add-concept
+        (list :status 200 :reason "OK"
+              :headers *fhir-content-type*
+              :body (format nil "{\"id\":\"~a\",\"resourceType\":\"CodeSystem\"}"
+                            (%json-escape id)))))
+    (let ((concept (%obj "code" code "display" display)))
+      (when designations
+        (setf (gethash "designation" concept)
+              (map 'vector
+                   (lambda (pair)
+                     (%obj "language" (car pair) "value" (cdr pair)))
+                   designations)))
+      (let ((concepts (jaysimd:json-get root "concept")))
+        (if (and concepts (eq :array (jaysimd:json-type concepts)))
+            (jaysimd:json-append concepts concept)
+            ;; a CodeSystem with no concepts yet: the append creates the array
+            (jaysimd:json-set root "concept" (vector concept)))))
+    (prog1 (%gated-update "CodeSystem" id (jaysimd:serialize doc))
+      (%record-append (format nil "CodeSystem/~a" id)
+                      url code display))))
+
+(defun %request-agent-display ()
+  ;; the roles the bearer token resolves to
+  (let ((roles (and *request-token* *tenant*
+                    (gethash *request-token*
+                             (tenant-rbac-tokens *tenant*)))))
+    (if roles
+        (format nil "~{~a~^,~}" roles)
+        "unidentified client")))
+
+(defun %record-append (reference url code display)
+  (let ((agent (%request-agent-display))
+        (what (%obj "identifier" (%obj "system" url "value" code)
+                    "display" display)))
+    (postmodern:with-connection *db-spec*
+      (%write-recorded "Provenance"
+                       (%provenance-json
+                        reference agent
+                        (vector (%obj "role" "source" "what" what))))
+      (%write-recorded "AuditEvent"
+                       (%audit-json
+                        "update" "U" agent
+                        (vector (%obj "what" (%obj "reference" reference))
+                                (%obj "what" what)))))))
+
+(defun %term-add-concept (body)
+  (multiple-value-bind (params inline parts) (%operation-body-params body)
+    (declare (ignore inline))
+    (%add-concept
+     (%term-required params "url")
+     (cdr (assoc "version" params :test #'equal))
+     (%term-required params "code")
+     (%term-required params "display")
+     (loop for (name . part) in parts
+           when (equal name "designation")
+             collect (cons (or (cdr (assoc "language" part :test #'equal))
+                               (fhir-error 400 "designation without ~
+                                                a language"))
+                           (or (cdr (assoc "value" part :test #'equal))
+                               (fhir-error 400 "designation without ~
+                                                a value")))))))
