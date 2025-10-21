@@ -35,7 +35,9 @@
       (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
       (progn
         (ensure-server)
-        (let ((id (create-patient "Facade")))
+        ;; a per-run family name: family= is a starts-with match
+        (let* ((family (format nil "Facade~d" (get-universal-time)))
+               (id (create-patient family)))
           (multiple-value-bind (status body)
               (fhirabend:fhir-read "Patient" id)
             (is (= 200 status))
@@ -44,7 +46,8 @@
               (is (= 200 http-status))
               (is (equal http-body body))))
           (multiple-value-bind (status body)
-              (fhirabend:fhir-search "Patient" "family=Facade")
+              (fhirabend:fhir-search "Patient"
+                                     (format nil "family=~a" family))
             (is (= 200 status))
             (is (search id body))
             (is (search "\"type\":\"searchset\"" body))))
@@ -156,6 +159,38 @@
             (fhirabend:fhir-add-concept other-url "b" "Beta")
           (is (= 422 status))
           (is (search "not a CodeSystem this tenant owns" body))))))
+
+(deftest test-programmatic-facade-expand-language ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let* ((cs-url (format nil "http://example.org/facade-lang~d"
+                             (get-universal-time)))
+             (implicit (format nil "~a?fhir_vs" cs-url)))
+        (ensure-server)
+        (is (= 201 (curl-rest
+                    "POST" "/fhir/CodeSystem"
+                    (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"name\":\"FacadeLangCS\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"x\",\"display\":\"Water\",\"designation\":[{\"language\":\"de\",\"value\":\"Wasser\"}]}]}"
+                            cs-url))))
+        (multiple-value-bind (http-status http-body)
+            (curl-rest "GET"
+                       (format nil "/fhir/ValueSet/$expand?url=~a&displayLanguage=de"
+                               (url-encode implicit)))
+          (is (= 200 http-status))
+          (is (search "\"display\":\"Wasser\"" http-body))
+          (multiple-value-bind (status body)
+              (fhirabend:fhir-expand implicit :display-language "de")
+            (is (= 200 status))
+            (is (equal http-body body))))
+        (multiple-value-bind (http-status http-body)
+            (curl-rest "GET"
+                       (format nil "/fhir/ValueSet/$expand?url=~a&includeDesignations=true"
+                               (url-encode implicit)))
+          (is (= 200 http-status))
+          (is (search "\"designation\"" http-body))
+          (multiple-value-bind (status body)
+              (fhirabend:fhir-expand implicit :include-designations t)
+            (is (= 200 status))
+            (is (equal http-body body)))))))
 
 (deftest test-error-operation-outcome ()
   (if (not (db-available-p))

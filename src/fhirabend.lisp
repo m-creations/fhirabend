@@ -1324,10 +1324,18 @@
   (%facade-call tenant identity
                 (lambda () (%rest-search type (or query "")))))
 
-(defun fhir-expand (url &key tenant identity)
+(defun fhir-expand (url &key tenant identity display-language
+                             include-designations)
   (%facade-call tenant identity
                 (lambda ()
-                  (%term-expand (list (cons "url" url))))))
+                  (%term-expand
+                   (append (list (cons "url" url))
+                           (when display-language
+                             (list (cons "displayLanguage"
+                                         display-language)))
+                           (when include-designations
+                             (list (cons "includeDesignations"
+                                         "true"))))))))
 
 (defun fhir-create (type body &key tenant identity)
   (%facade-call tenant identity (lambda () (%gated-create type body))))
