@@ -1313,7 +1313,9 @@
         (let ((*request-token* identity))
           (with-tenant (tenant)
             (let ((plist (funcall thunk)))
-              (values (getf plist :status) (getf plist :body)))))
+              (values (getf plist :status) (getf plist :body)
+                      (cdr (assoc "ETag" (getf plist :headers)
+                                  :test #'string-equal))))))
       (fhir-error (c)
         (values (fhir-error-status c) (princ-to-string c))))))
 

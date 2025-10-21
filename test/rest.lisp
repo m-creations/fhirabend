@@ -38,13 +38,15 @@
         ;; a per-run family name: family= is a starts-with match
         (let* ((family (format nil "Facade~d" (get-universal-time)))
                (id (create-patient family)))
-          (multiple-value-bind (status body)
+          (multiple-value-bind (status body etag)
               (fhirabend:fhir-read "Patient" id)
             (is (= 200 status))
-            (multiple-value-bind (http-status http-body)
+            (multiple-value-bind (http-status http-body http-headers)
                 (curl-rest "GET" (format nil "/fhir/Patient/~a" id))
               (is (= 200 http-status))
-              (is (equal http-body body))))
+              (is (equal http-body body))
+              ;; the third value is the wire's ETag, verbatim
+              (is (search (format nil "ETag: ~a" etag) http-headers))))
           (multiple-value-bind (status body)
               (fhirabend:fhir-search "Patient"
                                      (format nil "family=~a" family))
@@ -61,9 +63,11 @@
       (let ((json "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Facadewrite\"}]}")
             (updated "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Facadekept\"}]}"))
         (ensure-server)
-        (multiple-value-bind (status body)
+        (multiple-value-bind (status body etag)
             (fhirabend:fhir-create "Patient" json)
           (is (= 201 status))
+          ;; a create's third value is the created version
+          (is (equal "W/\"1\"" etag))
           (let ((id (fetch-json-string "id" body)))
             (multiple-value-bind (http-status http-body)
                 (curl-rest "POST" "/fhir/Patient" json)
@@ -90,12 +94,13 @@
               (is (search "version conflict" body)))
             (is (search "Facadewrite"
                         (nth-value 1 (fhirabend:fhir-read "Patient" id))))
-            ;; the current version goes through, and the same PUT over the wire
-            ;; answers the same bytes
-            (multiple-value-bind (status body)
+            ;; the current version, carried back as the ETag of the create, goes
+            ;; through; the same PUT over the wire answers the same bytes
+            (multiple-value-bind (status body new-etag)
                 (fhirabend:fhir-update "Patient" id updated
-                                       :if-match "W/\"1\"")
+                                       :if-match etag)
               (is (= 200 status))
+              (is (equal "W/\"2\"" new-etag))
               (is (equal body
                          (nth-value 1 (curl-rest
                                        "PUT"
