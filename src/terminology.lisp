@@ -1903,47 +1903,77 @@
   (%rbac-require (%rbac-plan "CodeSystem") :update "CodeSystem")
   (unless (%owned-system-p url)
     (fhir-error 422 "~a is not a CodeSystem this tenant owns" url))
-  (let* ((stored (postmodern:with-connection *db-spec*
-                   ;; canonical resolution queries; the handler holds no connection
-                   (handler-case
-                       (%resolve-canonical "CodeSystem" url
-                                           :version version)
-                     (fhir-error (c)
-                       (if (= 404 (fhir-error-status c))
-                           (fhir-error 422 "no CodeSystem ~a is stored ~
-                                            in this tenant" url)
-                           (error c))))))
-         (doc (jaysimd:parse-document stored))
-         (root (jaysimd:document-root doc))
-         (id (%string-member root "id"))
-         (existing (%find-concept root code)))
-    (when existing
-      ;; the idempotent repeat: same code, display and designations in
-      ;; the same order answers as the first request did
-      (unless (and (equal display (%string-member existing "display"))
-                   (equal designations (%concept-designations existing)))
-        (fhir-error 422 "~a already defines ~a with a different ~
-                         display or designations" url code))
-      (return-from %add-concept
-        (list :status 200 :reason "OK"
-              :headers *fhir-content-type*
-              :body (format nil "{\"id\":\"~a\",\"resourceType\":\"CodeSystem\"}"
-                            (%json-escape id)))))
-    (let ((concept (%obj "code" code "display" display)))
-      (when designations
-        (setf (gethash "designation" concept)
-              (map 'vector
-                   (lambda (pair)
-                     (%obj "language" (car pair) "value" (cdr pair)))
-                   designations)))
-      (let ((concepts (jaysimd:json-get root "concept")))
-        (if (and concepts (eq :array (jaysimd:json-type concepts)))
-            (jaysimd:json-append concepts concept)
-            ;; a CodeSystem with no concepts yet: the append creates the array
-            (jaysimd:json-set root "concept" (vector concept)))))
-    (prog1 (%gated-update "CodeSystem" id (jaysimd:serialize doc))
-      (%record-append (format nil "CodeSystem/~a" id)
-                      url code display))))
+  (loop for attempt from 1
+        for result = (%add-concept-attempt url version code display
+                                           designations)
+        do (unless (eq result :conflict) (return result))
+           (when (= attempt 5)
+             (fhir-error 409 "~a is being modified concurrently; ~
+                              retry the append" url))))
+
+(defun %add-concept-attempt (url version code display designations)
+  (multiple-value-bind (id row-version stored)
+      (postmodern:with-connection *db-spec*
+        ;; canonical resolution only locates the id; the row is re-read by
+        ;; id so version and body come from one row state
+        (let* ((located (handler-case
+                            (%resolve-canonical "CodeSystem" url
+                                                :version version)
+                          (fhir-error (c)
+                            (if (= 404 (fhir-error-status c))
+                                (fhir-error 422 "no CodeSystem ~a is ~
+                                                 stored in this tenant"
+                                            url)
+                                (error c)))))
+               (id (%string-member
+                    (jaysimd:document-root
+                     (jaysimd:parse-document located))
+                    "id"))
+               (row (first (%dynamic-query
+                            (format nil "SELECT version, j::text ~
+                                         FROM ~a WHERE id = $1"
+                                    (%qtable (gethash "CodeSystem"
+                                                      *resource-types*)))
+                            (list id)))))
+          (values id (first row) (second row))))
+    (let* ((doc (jaysimd:parse-document stored))
+           (root (jaysimd:document-root doc))
+           (existing (%find-concept root code)))
+      (when existing
+        ;; the idempotent repeat: same code, display and designations in
+        ;; the same order answers as the first request did
+        (unless (and (equal display (%string-member existing "display"))
+                     (equal designations
+                            (%concept-designations existing)))
+          (fhir-error 422 "~a already defines ~a with a different ~
+                           display or designations" url code))
+        (return-from %add-concept-attempt
+          (list :status 200 :reason "OK"
+                :headers *fhir-content-type*
+                :body (format nil "{\"id\":\"~a\",\"resourceType\":\"CodeSystem\"}"
+                              (%json-escape id)))))
+      (let ((concept (%obj "code" code "display" display)))
+        (when designations
+          (setf (gethash "designation" concept)
+                (map 'vector
+                     (lambda (pair)
+                       (%obj "language" (car pair) "value" (cdr pair)))
+                     designations)))
+        (let ((concepts (jaysimd:json-get root "concept")))
+          (if (and concepts (eq :array (jaysimd:json-type concepts)))
+              (jaysimd:json-append concepts concept)
+              ;; a CodeSystem with no concepts yet: the append creates the array
+              (jaysimd:json-set root "concept" (vector concept)))))
+      (handler-case
+          (prog1 (let ((*request-if-match* (format nil "~d" row-version)))
+                   (%gated-update "CodeSystem" id
+                                  (jaysimd:serialize doc)))
+            (%record-append (format nil "CodeSystem/~a" id)
+                            url code display))
+        (fhir-error (c)
+          (if (= 409 (fhir-error-status c))
+              :conflict
+              (error c)))))))
 
 (defun %request-agent-display ()
   ;; the roles the bearer token resolves to
