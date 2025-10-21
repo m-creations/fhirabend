@@ -102,6 +102,10 @@
 
 (defparameter *workflow-change-retention-days* 7)
 
+(defparameter *workflow-change-sweep-seconds* 3600)
+
+(defvar *workflow-change-swept* (make-hash-table :test #'equal))
+
 (defstruct (wf-activity (:constructor %make-wf-activity))
   ;; ActivityDefinition.kind: the resource type the action creates
   (kind "" :type string)
@@ -1293,12 +1297,16 @@
              (push id orphaned)))))
       (%wf-timer-mark fired "done")
       (%wf-timer-mark orphaned "orphaned")
-      ;; change rows expire here
-      (%dynamic-query
-       (format nil "DELETE FROM ~a WHERE trigger_kind = 'change' ~
-                      AND occurred < now() - make_interval(days => $1)"
-               (%wf-table))
-       (list *workflow-change-retention-days*))
+      ;; change rows expire here, at most once per hour per tenant
+      (let ((now (get-universal-time)))
+        (when (>= (- now (gethash *schema* *workflow-change-swept* 0))
+                  *workflow-change-sweep-seconds*)
+          (setf (gethash *schema* *workflow-change-swept*) now)
+          (%dynamic-query
+           (format nil "DELETE FROM ~a WHERE trigger_kind = 'change' ~
+                          AND occurred < now() - make_interval(days => $1)"
+                   (%wf-table))
+           (list *workflow-change-retention-days*))))
       (incf (svref *workflow-stats* 8) (length fired))
       (incf (svref *workflow-stats* 9) (length orphaned))
       (length fired))))
