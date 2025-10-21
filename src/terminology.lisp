@@ -286,8 +286,19 @@
     (values uris uri-names uri-versions uri-statuses uri-ids
             uri-index)))
 
+(define-condition term-compile-drift (error)
+  ((reason :initarg :reason :reader term-compile-drift-reason))
+  (:report (lambda (c s)
+             (format s "terminology compile drift: ~a"
+                     (term-compile-drift-reason c)))))
+
 (defun %compile-system-slice (id base limit rows edge-rows systems
                               codes displays entries exits ancestors)
+  (when (> (length rows) limit)
+    (error 'term-compile-drift
+           :reason (format nil "system ~d holds ~d rows but its range ~
+                                was counted for ~d"
+                           id (length rows) limit)))
   (let ((phash (perfect-hash:build (mapcar #'first rows))))
     (loop for (code display) in rows
           for slot = (+ base (perfect-hash:lookup phash code))
@@ -388,6 +399,16 @@
 
 (defun %compile-terminology ()
   (sb-thread:with-recursive-lock (*term-compile-lock*)
+    (loop for attempt from 1
+          do (handler-case (return (%compile-terminology-pass))
+               (term-compile-drift (c)
+                 (format t "~&[terminology] ~a - retrying on a fresh ~
+                            snapshot (attempt ~d)~%" c attempt)
+                 (finish-output)
+                 (when (= attempt 3) (error c)))))))
+
+(defun %compile-terminology-pass ()
+  (postmodern:with-transaction (term-compile-snapshot :repeatable-read-ro)
     (incf *full-compiles*)
     (multiple-value-bind (uris uri-names uri-versions uri-statuses
                           uri-ids uri-index)
@@ -427,8 +448,8 @@
               (exits (make-array capacity :element-type '(unsigned-byte 32)
                                           :initial-element 0))
               (ancestors (make-array capacity :initial-element nil)))
-          ;; one system at a time: the rows arrive in system order, and each
-          ;; slice is built and its rows dropped before the next arrives
+          ;; one system at a time: the ORDER BY groups the rows; a system
+          ;; that arrives twice is drift, not data
           (let ((current nil)
                 (buffer '()))
             (flet ((flush ()
@@ -451,6 +472,11 @@
                (lambda (id code display)
                  (unless (eql id current)
                    (flush)
+                   (when (and (< id n-systems) (aref phashes id))
+                     (error 'term-compile-drift
+                            :reason (format nil "system ~d arrived ~
+                                                 twice in the scan"
+                                            id)))
                    (setf current id))
                  (when (and (< id n-systems) (aref bases id))
                    (push (list code display) buffer))))
