@@ -48,6 +48,7 @@ case "$SRC" in
     *.zip)
         unzip -o -q -d "$WORK" "$SRC" 'LoincTable/Loinc*.csv' \
               'AccessoryFiles/AnswerFile/AnswerList.csv' \
+              'AccessoryFiles/AnswerFile/LoincAnswerListLink.csv' \
               'AccessoryFiles/PartFile/Part.csv' || true
         # `|| true`: ls exits 2 over the missing name, which under
         # pipefail would end the script before the check below
@@ -56,14 +57,17 @@ case "$SRC" in
                  || true)
         [ -n "$SRC" ] || { echo "ERROR: no LoincTable/Loinc*.csv in the zip" >&2; exit 1; }
         ANSWERS="$WORK/AccessoryFiles/AnswerFile/AnswerList.csv"
+        LINKS="$WORK/AccessoryFiles/AnswerFile/LoincAnswerListLink.csv"
         PARTS="$WORK/AccessoryFiles/PartFile/Part.csv"
         ;;
 esac
 
-# answer codes (LA...) and part codes (LP...); a LoincTableCore
-# export has neither. ANSWER_LIST and PART_FILE override the paths.
+# answer codes, part codes and answer-list links; a LoincTableCore
+# export has none. ANSWER_LIST, ANSWER_LIST_LINK, PART_FILE override.
 ANSWERS="${ANSWER_LIST:-${ANSWERS:-}}"
 [ -n "$ANSWERS" ] && [ -f "$ANSWERS" ] || ANSWERS=""
+LINKS="${ANSWER_LIST_LINK:-${LINKS:-}}"
+[ -n "$LINKS" ] && [ -f "$LINKS" ] || LINKS=""
 PARTS="${PART_FILE:-${PARTS:-}}"
 [ -n "$PARTS" ] && [ -f "$PARTS" ] || PARTS=""
 
@@ -74,6 +78,7 @@ OUT=$(sbcl --dynamic-space-size 8192 --non-interactive \
               (fhirabend:load-loinc \"$SRC\"
                                     ${VERSION:+:version \"$VERSION\"}
                                     ${ANSWERS:+:answer-lists \"$ANSWERS\"}
+                                    ${LINKS:+:answer-list-links \"$LINKS\"}
                                     ${PARTS:+:parts \"$PARTS\"})
             (format t \"~&RESULT ~d ~a~%\" count version))")
 echo "$OUT" | tail -3

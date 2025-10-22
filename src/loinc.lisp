@@ -155,6 +155,54 @@
                (string= prefix url :end2 n))
       (values +loinc-uri+ (subseq url n)))))
 
+(defun %load-loinc-answer-links (path system-id prop-rows)
+  (let ((code-col nil) (list-col nil) (type-col nil)
+        (seen (make-hash-table :test #'equal))
+        (count 0))
+    (flet ((column (fields index)
+             (let ((value (and index (nth index fields))))
+               (when (and value (plusp (length value))) value))))
+      (with-open-file (stream path :external-format :utf-8)
+        (%csv-map-rows
+         stream
+         (lambda (fields)
+           (let ((first-field (first fields)))
+             (cond
+               ((or (null first-field)
+                    (zerop (length first-field))
+                    (char= #\# (char first-field 0))))
+               ((null code-col)        ; the header row
+                (destructuring-bind (code list-id type)
+                    (%column-indexes fields
+                                     '("LoincNumber" "AnswerListId"
+                                       "AnswerListLinkType"))
+                  (setf code-col
+                        (or code
+                            (error "no LoincNumber column in ~a" path))
+                        list-col
+                        (or list-id
+                            (error "no AnswerListId column in ~a" path))
+                        type-col type)))
+               (t
+                (let* ((code (column fields code-col))
+                       (list-id (column fields list-col))
+                       (type (column fields type-col))
+                       (property (if (string-equal "EXAMPLE" type)
+                                     "answer-list-example"
+                                     "answer-list"))
+                       (key (list code property list-id)))
+                  (when (and code list-id (not (gethash key seen)))
+                    (setf (gethash key seen) t)
+                    (incf count)
+                    (vector-push-extend
+                     (list system-id code property list-id)
+                     prop-rows)))))))))
+      (unless code-col
+        (error "no header row in ~a: no line carried a LoincNumber ~
+                column" path)))
+    (format t "~&[loinc] ~d answer-list links~%" count)
+    count))
+
 (defun %load-loinc-parts (path system-id seen)
   (let ((writer (cl-postgres:open-db-writer
                  postmodern:*database*
@@ -214,7 +262,7 @@
     (format t "~&[loinc] ~d part concepts~%" count)
     count))
 
-(defun load-loinc (path &key version answer-lists parts)
+(defun load-loinc (path &key version answer-lists answer-list-links parts)
   (let ((version (or version (%loinc-file-version path) ""))
         (count 0))
     (format t "~&[loinc] ~a ~a~%" +loinc-uri+ version)
@@ -318,6 +366,10 @@
                                              seen)))
           (when parts
             (incf count (%load-loinc-parts parts system-id seen)))
+          ;; links are property rows, not concepts: they are not counted
+          (when answer-list-links
+            (%load-loinc-answer-links answer-list-links system-id
+                                      prop-rows))
           (let ((props (cl-postgres:open-db-writer
                         postmodern:*database*
                         (format nil "~a.term_property" *schema*)

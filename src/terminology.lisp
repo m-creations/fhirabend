@@ -107,8 +107,22 @@
                   code text NOT NULL, ~
                   property text NOT NULL, ~
                   value text NOT NULL, ~
-                  PRIMARY KEY (system_id, code, property))"
+                  PRIMARY KEY (system_id, code, property, value))"
            schema schema))
+  ;; the value is part of the key: a code may carry one property more
+  ;; than once (a LOINC term with two answer lists)
+  (unless (postmodern:query
+           "SELECT 1 FROM pg_constraint
+             WHERE conname = 'term_property_pkey'
+               AND connamespace = $1::regnamespace
+               AND cardinality(conkey) = 4"
+           schema :single)
+    (postmodern:query
+     (format nil "ALTER TABLE ~a.term_property ~
+                  DROP CONSTRAINT IF EXISTS term_property_pkey" schema))
+    (postmodern:query
+     (format nil "ALTER TABLE ~a.term_property ADD PRIMARY KEY ~
+                  (system_id, code, property, value)" schema)))
   ;; the filter query is (system, property, value) -> codes
   (postmodern:query
    (format nil "CREATE INDEX IF NOT EXISTS term_property_value_idx ~
@@ -1005,6 +1019,16 @@
           (list system-id code))
          t)))
 
+(defun %term-properties (system-id code)
+  (postmodern:with-connection *db-spec*
+    ;; `inactive` is left out: $lookup answers it as its own parameter
+    (%dynamic-query
+     (format nil "SELECT property, value FROM ~a.term_property ~
+                  WHERE system_id = $1 AND code = $2 ~
+                    AND property <> 'inactive' ~
+                  ORDER BY property, value" *schema*)
+     (list system-id code))))
+
 (defun %term-required (query-alist name)
   (or (cdr (assoc name query-alist :test #'equal))
       (fhir-error 400 "missing parameter ~a" name)))
@@ -1013,24 +1037,33 @@
   (or (%current-term-index)
       (fhir-error 404 "no terminology loaded")))
 
+(defun %parameter-parts (s pairs)
+  (write-char #\[ s)
+  (loop for (name value) on pairs by #'cddr
+        for i from 0
+        do (when (plusp i) (write-char #\, s))
+           (destructuring-bind (type . v) value
+             (ecase type
+               (:string (format s "{\"name\":\"~a\",\"valueString\":\"~a\"}"
+                                name (%json-escape v)))
+               (:code (format s "{\"name\":\"~a\",\"valueCode\":\"~a\"}"
+                              name (%json-escape v)))
+               (:boolean (format s "{\"name\":\"~a\",\"valueBoolean\":~a}"
+                                 name (if v "true" "false")))
+               ;; a resource-valued parameter, V already JSON text
+               (:resource (format s "{\"name\":\"~a\",\"resource\":~a}"
+                                  name v))
+               ;; a parameter with sub-parts, V the same plist one level down
+               (:part (format s "{\"name\":\"~a\",\"part\":" name)
+                      (%parameter-parts s v)
+                      (write-char #\} s)))))
+  (write-char #\] s))
+
 (defun %parameters-json (&rest pairs)
   (with-output-to-string (s)
-    (write-string "{\"resourceType\":\"Parameters\",\"parameter\":[" s)
-    (loop for (name value) on pairs by #'cddr
-          for i from 0
-          do (when (plusp i) (write-char #\, s))
-             (destructuring-bind (type . v) value
-               (ecase type
-                 (:string (format s "{\"name\":\"~a\",\"valueString\":\"~a\"}"
-                                  name (%json-escape v)))
-                 (:code (format s "{\"name\":\"~a\",\"valueCode\":\"~a\"}"
-                                name (%json-escape v)))
-                 (:boolean (format s "{\"name\":\"~a\",\"valueBoolean\":~a}"
-                                   name (if v "true" "false")))
-                 ;; a resource-valued parameter, V already JSON text
-                 (:resource (format s "{\"name\":\"~a\",\"resource\":~a}"
-                                    name v)))))
-    (write-string "]}" s)))
+    (write-string "{\"resourceType\":\"Parameters\",\"parameter\":" s)
+    (%parameter-parts s pairs)
+    (write-char #\} s)))
 
 (defun %issues-outcome (severity text &optional expression tx-issue-type)
   (format nil "{\"resourceType\":\"OperationOutcome\",\"issue\":~
@@ -1082,8 +1115,19 @@
                          "display" (cons :string
                                          (aref (term-index-displays index)
                                                slot))
-                         (when (%term-inactive-p system-id code)
-                           (list "inactive" '(:boolean . t))))))))
+                         (append
+                          (when (%term-inactive-p system-id code)
+                            (list "inactive" '(:boolean . t)))
+                          (loop for (property value)
+                                  in (%term-properties system-id code)
+                                append
+                                (list "property"
+                                      (cons :part
+                                            (list "code"
+                                                  (cons :code property)
+                                                  "value"
+                                                  (cons :string
+                                                        value)))))))))))
 
 (defun %term-subsumes (params)
   (let* ((index (%require-index))

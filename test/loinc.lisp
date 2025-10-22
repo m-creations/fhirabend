@@ -272,6 +272,78 @@
         (is (plusp (fhirabend:compile-terminology)))
         (is (null (%lookup-display loinc "LA99991-1"))))))
 
+(defun %lookup-property-p (system code property value)
+  (multiple-value-bind (status body)
+      (curl-rest "GET"
+                 (format nil "/fhir/CodeSystem/$lookup?system=~a&code=~a"
+                         (url-encode system) (url-encode code)))
+    (is (= 200 status))
+    (and (search (format nil "{\"name\":\"code\",\"valueCode\":\"~a\"},~
+                              {\"name\":\"value\",\"valueString\":\"~a\"}"
+                         property value)
+                 body)
+         t)))
+
+(deftest test-loinc-answer-list-links ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((loinc "http://loinc.org")
+            (answers (asdf:system-relative-pathname
+                      "fhirabend" "test/fixtures/loinc-answers-mini.csv"))
+            (links (asdf:system-relative-pathname
+                    "fhirabend"
+                    "test/fixtures/loinc-answer-links-mini.csv")))
+        (ensure-server)
+        (unwind-protect
+             (multiple-value-bind (count version)
+                 (fhirabend:load-loinc (%loinc-fixture)
+                                       :answer-lists answers
+                                       :answer-list-links links)
+               ;; links are properties, not concepts: the count is the
+               ;; one the answer-list load alone reports
+               (is (= 24 count))
+               (is (plusp (fhirabend:compile-terminology)))
+               ;; 18 rows times three columns plus four distinct links;
+               ;; a pair repeated under a second context is one row
+               (is (= (+ (* 18 3) 4) (%loinc-property-count version)))
+               ;; the term answers its list, and the list expands
+               (is (%lookup-property-p loinc "99999-1"
+                                       "answer-list" "LL99990-1"))
+               (multiple-value-bind (status body)
+                   (curl-rest "GET"
+                              (format nil "/fhir/ValueSet/$expand?url=~a"
+                                      (url-encode
+                                       "http://loinc.org/vs/LL99990-1")))
+                 (is (= 200 status))
+                 (is (= 3 (fetch-total body))))
+               ;; two lists on one term are two property parts
+               (is (%lookup-property-p loinc "99999-2"
+                                       "answer-list" "LL99990-1"))
+               (is (%lookup-property-p loinc "99999-2"
+                                       "answer-list" "LL99994-5"))
+               ;; an EXAMPLE link is not the term's answer list
+               (is (%lookup-property-p loinc "99999-3"
+                                       "answer-list-example" "LL99994-5"))
+               (is (not (%lookup-property-p loinc "99999-3"
+                                            "answer-list" "LL99994-5")))
+               ;; a term the file does not link carries no list, and
+               ;; the release table's own properties still come back
+               (is (not (%lookup-property-p loinc "99999-4"
+                                            "answer-list" "LL99990-1")))
+               (is (%lookup-property-p loinc "99999-12" "SCALE_TYP" "Doc"))
+               ;; a reload replaces the links rather than doubling them
+               (fhirabend:load-loinc (%loinc-fixture)
+                                     :answer-lists answers
+                                     :answer-list-links links)
+               (is (= (+ (* 18 3) 4) (%loinc-property-count version)))
+               (is (plusp (fhirabend:compile-terminology)))
+               (is (%lookup-property-p loinc "99999-1"
+                                       "answer-list" "LL99990-1")))
+          (postmodern:with-connection fhirabend::*db-spec*
+            (fhirabend::%remove-term-system loinc "2.99")))
+        (is (plusp (fhirabend:compile-terminology)))
+        (is (null (%lookup-display loinc "99999-1"))))))
+
 (deftest test-loinc-parts ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")

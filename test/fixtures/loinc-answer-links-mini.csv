@@ -1,0 +1,10 @@
+# SYNTHETIC fixture, not LOINC content: every code and name below was
+# invented for this test suite. The columns are the
+# LoincAnswerListLink.csv ones a LOINC release ships under
+# AccessoryFiles/AnswerFile/.
+"LoincNumber","LongCommonName","AnswerListId","AnswerListName","AnswerListLinkType","ApplicableContext"
+"99999-1","Fictional analyte A [Mass/volume] in Serum or Plasma","LL99990-1","Fictional yes/no answer list","NORMATIVE",""
+"99999-1","Fictional analyte A [Mass/volume] in Serum or Plasma","LL99990-1","Fictional yes/no answer list","NORMATIVE","99999-11"
+"99999-2","Fictional analyte B, free [Mass/volume] in Serum or Plasma","LL99990-1","Fictional yes/no answer list","PREFERRED",""
+"99999-2","Fictional analyte B, free [Mass/volume] in Serum or Plasma","LL99994-5","Fictional frequency answer list","NORMATIVE",""
+"99999-3","Fictional analyte C [Moles/volume] in Blood","LL99994-5","Fictional frequency answer list","EXAMPLE",""
