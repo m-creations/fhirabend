@@ -207,5 +207,7 @@
       (setf (gethash role (tenant-rbac-roles tenant)) grants
             (gethash token (tenant-rbac-tokens tenant)) (list role)
             (gethash token (tenant-jwt-meta tenant))
-            (cons exp-universal (user-patient-id user))))
+            (cons exp-universal (user-patient-id user))
+            (gethash token (tenant-jwt-subs tenant))
+            (user-username user)))
     role))

@@ -2046,13 +2046,14 @@
               (error c)))))))
 
 (defun %request-agent-display ()
-  ;; the roles the bearer token resolves to
-  (let ((roles (and *request-token* *tenant*
-                    (gethash *request-token*
-                             (tenant-rbac-tokens *tenant*)))))
-    (if roles
-        (format nil "~{~a~^,~}" roles)
-        "unidentified client")))
+  (let* ((known (and *request-token* *tenant*))
+         (sub (and known (gethash *request-token*
+                                  (tenant-jwt-subs *tenant*))))
+         (roles (and known (gethash *request-token*
+                                    (tenant-rbac-tokens *tenant*)))))
+    (cond (sub sub)
+          (roles (format nil "~{~a~^,~}" roles))
+          (t "unidentified client"))))
 
 (defun %record-append (reference url code display)
   (let ((agent (%request-agent-display))
