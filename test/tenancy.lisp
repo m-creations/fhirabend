@@ -42,7 +42,13 @@
          (put "ObservationDefinition-mini.json"
               "{\"resourceType\":\"ObservationDefinition\",\"id\":\"mini\",\"url\":\"http://example.org/OD/mini\",\"status\":\"active\",\"title\":\"Miniprofil\",\"code\":{\"text\":\"Mini\"}}")
          (put "SearchParameter-od-mini.json"
-              "{\"resourceType\":\"SearchParameter\",\"id\":\"od-mini\",\"url\":\"http://example.org/SearchParameter/od-mini\",\"status\":\"active\",\"code\":\"minicode\",\"base\":[\"ObservationDefinition\"],\"type\":\"string\",\"expression\":\"ObservationDefinition.title\"}"))
+              "{\"resourceType\":\"SearchParameter\",\"id\":\"od-mini\",\"url\":\"http://example.org/SearchParameter/od-mini\",\"status\":\"active\",\"code\":\"minicode\",\"base\":[\"ObservationDefinition\"],\"type\":\"string\",\"expression\":\"ObservationDefinition.title\"}")
+         ;; the guide's own content passes the same shape check a POST
+         ;; would meet: the second filter names no property
+         (put "ValueSet-mini-good.json"
+              "{\"resourceType\":\"ValueSet\",\"id\":\"mini-good\",\"url\":\"http://example.org/ValueSet/mini-good\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"http://example.org/CodeSystem/mini\",\"filter\":[{\"property\":\"concept\",\"op\":\"in\",\"value\":\"a, b\"}]}]}}")
+         (put "ValueSet-mini-bad.json"
+              "{\"resourceType\":\"ValueSet\",\"id\":\"mini-bad\",\"url\":\"http://example.org/ValueSet/mini-bad\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"http://example.org/CodeSystem/mini\",\"filter\":[{\"op\":\"in\",\"value\":\"a, b\"}]}]}}"))
        ;; leftovers from an aborted earlier run must not pre-exist
        (uiop:run-program
         (list "rm" "-rf"
@@ -84,6 +90,16 @@
                   (is (search "Miniprofil" body)))
                 ;; ... and only into that tenant's registry
                 (is (= 400 (curl-rest "GET" "/fhir/ObservationDefinition?minicode=x")))
+                ;; the guide's well-formed ValueSet is stored and the property-less
+                ;; one was refused
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/labortest/fhir/ValueSet?url=http://example.org/ValueSet/mini-good")
+                  (is (= 200 status))
+                  (is (search "\"total\":1" body)))
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/labortest/fhir/ValueSet?url=http://example.org/ValueSet/mini-bad")
+                  (is (= 200 status))
+                  (is (search "\"total\":0" body)))
                 ;; an R5-only resource type exists on the R5 endpoint
                 (is (= 201 (curl-rest "POST" "/labortest/fhir/Ingredient"
                                       "{\"resourceType\":\"Ingredient\",\"status\":\"active\"}")))

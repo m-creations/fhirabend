@@ -1003,6 +1003,33 @@
                           property))
             '())))))
 
+(defun %compose-filter-fault (root)
+  (let ((compose (jaysimd:json-get root "compose"))
+        (fault nil))
+    (when compose
+      (dolist (key '("include" "exclude"))
+        (let ((includes (jaysimd:json-get compose key)))
+          (when (and includes (eq :array (jaysimd:json-type includes)))
+            (jaysimd:map-json-array
+             (lambda (include)
+               (let ((filters (jaysimd:json-get include "filter")))
+                 (when (and filters (eq :array (jaysimd:json-type filters)))
+                   (jaysimd:map-json-array
+                    (lambda (filter)
+                      (let ((property (%string-member filter "property"))
+                            (op (%string-member filter "op")))
+                        (unless (or fault (and property op))
+                          (setf fault
+                                (format nil "compose.~a filter names ~
+                                             no ~a: op says how to ~
+                                             compare, property says ~
+                                             what is compared, and ~
+                                             FHIR requires both"
+                                        key (if op "property" "op"))))))
+                    filters))))
+             includes)))))
+    fault))
+
 (defun %filter-value-list (value)
   (remove ""
           (mapcar (lambda (member)
@@ -1607,6 +1634,13 @@
                                                        wanted))
                      (let ((slot (%slot-of index system-id code)))
                        (when slot (setf (sbit bits slot) set))))))
+                ;; a filter with no property names no comparison
+                ((null property)
+                 (fhir-error 400 "ValueSet filter ~s needs a property: ~
+                                  \"concept\" enumerates the codes ~
+                                  themselves, any other property ~
+                                  filters on that property's value"
+                             op))
                 (t (fhir-error 400 "unsupported ValueSet filter ~a ~a"
                                property op)))))
           filters))

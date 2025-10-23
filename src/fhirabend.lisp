@@ -177,7 +177,8 @@
           do (multiple-value-bind (rtype id) (%local-reference-parts ref)
                ;; non-uuid ids cannot exist in our tables: dangling
                (unless (%uuid-string-p id)
-                 (error "dangling reference ~a (no such resource)" ref))
+                 (fhir-error 400 "dangling reference ~a ~
+                                  (no such resource)" ref))
                (push id (gethash rtype by-type))))
     (loop for rtype being the hash-keys of by-type
             using (hash-value ids)
@@ -202,8 +203,9 @@
                                 parameter :single))))
                ;; existence first: a dangling target has no claims to compare
                (unless (= found wanted)
-                 (error "dangling reference(s) to ~a: ~d of ~d targets ~
-                         not stored" rtype (- wanted found) wanted))
+                 (fhir-error 400 "dangling reference(s) to ~a: ~d of ~d ~
+                                  targets not stored"
+                             rtype (- wanted found) wanted))
                (when (gethash rtype claimed)
                  ;; a table whose claims are read proposes the expression index that
                  ;; _profile search needs
