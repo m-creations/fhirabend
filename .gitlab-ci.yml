@@ -117,7 +117,7 @@ unit-tests:
         hl7.fhir.r4.core@4.0.1 hl7.fhir.us.core@6.1.0
   script:
     - qlot install
-    - qlot exec sbcl --dynamic-space-size 8192 --non-interactive
+    - qlot exec sbcl --dynamic-space-size 24576 --non-interactive
         --eval '(ql:quickload "fhirabend/test")'
         --eval '(asdf:test-system "fhirabend")'
   after_script:

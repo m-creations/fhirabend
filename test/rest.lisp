@@ -118,6 +118,22 @@
         (is (= 400 (fhirabend:fhir-create
                     "Patient" "{\"resourceType\":\"Observation\"}"))))))
 
+(deftest test-programmatic-facade-refusal ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let ((plan "{\"resourceType\":\"PlanDefinition\",\"url\":\"http://example.test/PlanDefinition/facade-refusal\",\"status\":\"active\",\"action\":[{\"trigger\":[{\"type\":\"data-added\",\"data\":[{\"type\":\"Observation\"}]}]}]}"))
+        (ensure-server)
+        (multiple-value-bind (status body etag)
+            (fhirabend:fhir-create "PlanDefinition" plan)
+          (is (= 422 status))
+          (is (null etag))
+          (is (search "\"resourceType\":\"OperationOutcome\"" body))
+          (is (search "carrying a trigger needs an id" body))
+          (multiple-value-bind (http-status http-body)
+              (curl-rest "POST" "/fhir/PlanDefinition" plan)
+            (is (= 422 http-status))
+            (is (equal http-body body)))))))
+
 (deftest test-programmatic-facade-add-concept ()
   (if (not (db-available-p))
       (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")

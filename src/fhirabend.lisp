@@ -1317,7 +1317,12 @@
                       (cdr (assoc "ETag" (getf plist :headers)
                                   :test #'string-equal))))))
       (fhir-error (c)
-        (values (fhir-error-status c) (princ-to-string c))))))
+        ;; the refusal body is the OperationOutcome the HTTP handler renders,
+        ;; not its printed message
+        (values (fhir-error-status c)
+                (getf (%error-plist (fhir-error-status c)
+                                    (princ-to-string c))
+                      :body))))))
 
 (defun fhir-read (type id &key tenant identity)
   (%facade-call tenant identity (lambda () (%rest-read type id))))
