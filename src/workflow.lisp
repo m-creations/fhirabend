@@ -1732,6 +1732,84 @@
                                   (%get handler "uri"))
             (push (format nil "~a/~a" kind new-id) written)))))))
 
+(defun %zulip-post-url (webhook key topic)
+  (unless (and (plusp (length key))
+               ;; ASCII alphanumeric: ALPHANUMERICP alone would pass a letter that
+               ;; still needs escaping
+               (every (lambda (c) (and (standard-char-p c)
+                                       (alphanumericp c)))
+                      key))
+    (error "ZULIP_API_KEY holds characters that are not alphanumeric"))
+  (let ((url (format nil "~a~:[?~;&~]api_key=~a"
+                     webhook (find #\? webhook) key)))
+    (if (and (plusp (length topic)) (not (search "topic=" webhook)))
+        (format nil "~a&topic=~a" url (%as-url-encode topic))
+        url)))
+
+(defun %zulip-message (request)
+  (let ((event (%get request "event"))
+        (current (%get request "current")))
+    (format nil "**FHIRAbend workflow escalation**~@[ - tenant ~a~]~2%~
+                 ~a/~a~@[ version ~a~] triggered~@[ the *~a* action of~]~
+                 ~@[ plan ~a~] (trigger: ~a).~2%~
+                 Event ~a~@[, raised ~a~]."
+            (%get request "tenant")
+            (or (%get current "resourceType") "resource")
+            (or (%get current "id") "(no id)")
+            (%get current "meta" "versionId")
+            (%get event "actionId")
+            (%get event "planDefinition")
+            (or (%get event "triggerKind") "unknown")
+            (%get event "id")
+            (%get event "occurred"))))
+
+(defun %zulip-fail (req status text)
+  (hclo:respond req status "Error"
+                :headers '(("content-type" . "application/json"))
+                :body (%json-string (%obj "error" text))))
+
+(defparameter *zulip-post-timeout* 4000)
+
+(defun %zulip-handle (req)
+  (let ((webhook (uiop:getenv "ZULIP_WEBHOOK_URL"))
+        (key (uiop:getenv "ZULIP_API_KEY")))
+    (if (not (and (plusp (length webhook)) (plusp (length key))))
+        (%zulip-fail req 503
+                     (format nil "ZULIP_WEBHOOK_URL and ZULIP_API_KEY ~
+                                  are not both set in the handler's ~
+                                  environment"))
+        (handler-case
+            (multiple-value-bind (status response)
+                (hclo:http-request
+                 (%zulip-post-url webhook key (uiop:getenv "ZULIP_TOPIC"))
+                 :method "POST"
+                 :headers '(("content-type" . "application/json"))
+                 :body (%json-string
+                        (%obj "text" (%zulip-message
+                                      (jaysimd:parse
+                                       (hclo:request-body req)))))
+                 :timeout *zulip-post-timeout*)
+              (if (<= 200 status 299)
+                  (hclo:respond req 200 "OK"
+                                :headers '(("content-type"
+                                            . "application/json"))
+                                :body "{\"resources\":[]}")
+                  (%zulip-fail req 502
+                               (format nil "Zulip answered ~d: ~a"
+                                       status
+                                       (%wf-handler-text response)))))
+          (error (condition)
+            (%zulip-fail req 502 (princ-to-string condition)))))))
+
+(defun start-zulip-handler (&key (port 8890) (address "127.0.0.1"))
+  (let* ((server (hclo:make-server))
+         (host (hclo:add-host server "default" port)))
+    (hclo:register-handler host "/" #'%zulip-handle)
+    (unless (zerop (hclo:listen-on server address port))
+      (error "the Zulip handler could not listen on ~a:~d" address port))
+    (sb-thread:make-thread (lambda () (hclo:run server))
+                           :name "zulip-handler")))
+
 (defparameter +workflow-agent+ "FHIRAbend workflow engine")
 
 (defun %wf-r5-p ()

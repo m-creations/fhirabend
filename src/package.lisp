@@ -21,6 +21,8 @@
            #:fhir-update
            ;; appending a concept to an owned CodeSystem
            #:fhir-add-concept
+           ;; the reference Zulip handler, run beside the server
+           #:start-zulip-handler
            #:*http-port*
            #:*public-url*
            #:*export-spool-dir*
