@@ -3,6 +3,7 @@ include:
     ref: main
     file:
       - container-template.yml
+      - notification-template.yml
 
 workflow:
   rules:
@@ -379,9 +380,7 @@ perf-nightly:
 nightly-report:
   stage: report
   rules:
-    - <<: *on-nightly
-      # disable job as long as the Zulip side errors
-      when: never
+    - *on-nightly
   # python3 builds the webhook's JSON body
   image: ${MIRROR}python:3.11-slim
   dependencies:
@@ -391,6 +390,7 @@ nightly-report:
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends curl
   script:
+    - !reference [.zulip-notify, script]
     - |
       {
         echo "FHIRAbend nightly $IMAGE_TAG"
@@ -408,7 +408,7 @@ nightly-report:
         done
         echo
         echo "The performance cell reports itself in this topic."
-      } | ci/zulip-notify.sh "$NIGHTLY_TOPIC"
+      } | zulip_notify "$NIGHTLY_TOPIC"
 
 # ---------------------------------------------------------------
 # Promotion

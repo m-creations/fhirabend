@@ -1771,13 +1771,13 @@
 (defparameter *zulip-post-timeout* 4000)
 
 (defun %zulip-handle (req)
-  (let ((webhook (uiop:getenv "ZULIP_WEBHOOK_URL"))
+  (let ((webhook (uiop:getenv "ZULIP_SLACK_COMPATIBLE_WEBHOOK_URL"))
         (key (uiop:getenv "ZULIP_API_KEY")))
     (if (not (and (plusp (length webhook)) (plusp (length key))))
         (%zulip-fail req 503
-                     (format nil "ZULIP_WEBHOOK_URL and ZULIP_API_KEY ~
-                                  are not both set in the handler's ~
-                                  environment"))
+                     (format nil "ZULIP_SLACK_COMPATIBLE_WEBHOOK_URL ~
+                                  and ZULIP_API_KEY are not both set ~
+                                  in the handler's environment"))
         (handler-case
             (multiple-value-bind (status response)
                 (hclo:http-request
