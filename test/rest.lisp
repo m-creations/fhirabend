@@ -309,6 +309,63 @@
             (is (= 400 status))
             (is (search "update-as-create is disabled" body)))))))
 
+(deftest test-end-to-end-meta-version ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Metaversion")))
+          ;; a create reads back at version 1, with an instant
+          (multiple-value-bind (status body headers)
+              (curl-rest "GET" (format nil "/fhir/Patient/~a" id))
+            (is (= 200 status))
+            (is (search "\"versionId\": \"1\"" body))
+            (is (search "\"lastUpdated\": \"" body))
+            (is (search "W/\"1\"" headers)))
+          ;; an update whose body insists on the version it last read
+          (is (= 200 (curl-rest
+                      "PUT" (format nil "/fhir/Patient/~a" id)
+                      "{\"resourceType\":\"Patient\",\"meta\":{\"versionId\":\"1\",\"lastUpdated\":\"2000-01-01T00:00:00.000Z\",\"source\":\"aclient\"},\"name\":[{\"family\":\"Metaversion\"}]}")))
+          (multiple-value-bind (status body headers)
+              (curl-rest "GET" (format nil "/fhir/Patient/~a" id))
+            (is (= 200 status))
+            (is (search "\"versionId\": \"2\"" body))
+            (is (not (search "2000-01-01" body)))
+            ;; meta members the server does not own survive
+            (is (search "\"source\": \"aclient\"" body))
+            (is (search "W/\"2\"" headers)))
+          ;; a searchset entry has no ETag: the body's versionId is all a
+          ;; client has
+          (multiple-value-bind (status body)
+              (curl-rest "GET" (format nil "/fhir/Patient?_id=~a" id))
+            (is (= 200 status))
+            (is (= 1 (fetch-total body)))
+            (is (search "\"versionId\": \"2\"" body)))
+          ;; and the in-image facade answers what the wire answers
+          (is (search "\"versionId\": \"2\""
+                      (nth-value 1 (fhirabend:fhir-read "Patient" id))))
+          (is (search "\"versionId\": \"2\""
+                      (nth-value 1 (fhirabend:fhir-search
+                                    "Patient"
+                                    (format nil "_id=~a" id))))))
+        ;; a facade update from a stale body, read back through the
+        ;; facade: the same answer over the other transport
+        (let ((id (create-patient "Metafacade")))
+          (is (= 200 (fhirabend:fhir-update
+                      "Patient" id
+                      "{\"resourceType\":\"Patient\",\"meta\":{\"versionId\":\"1\"},\"name\":[{\"family\":\"Metafacade\"}]}")))
+          (is (search "\"versionId\": \"2\""
+                      (nth-value 1 (fhirabend:fhir-read "Patient" id)))))
+        ;; a transaction bundle's created entries start at 1
+        (multiple-value-bind (status body)
+            (post-string "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[{\"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Metabundle\"}]},\"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}")
+          (is (= 200 status))
+          (multiple-value-bind (rstatus rbody)
+              (curl-rest "GET" (format nil "/fhir/~a"
+                                       (first (response-locations body))))
+            (is (= 200 rstatus))
+            (is (search "\"versionId\": \"1\"" rbody)))))))
+
 (deftest test-end-to-end-external-references ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")

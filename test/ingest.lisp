@@ -16,14 +16,20 @@
             (is (= 36 (length id)))    ; server-assigned v4 uuid
             (postmodern:with-connection fhirabend:*db-spec*
               ;; stored value = jsonb_in of the same doc with the client id replaced
-              ;; by the server id, plus the meta stamp; compared with jsonb_set
+              ;; by the server id; meta is the server's own and is compared apart
               (is (postmodern:query
-                   "SELECT j = jsonb_set(jsonb_set(
+                   "SELECT j - 'meta' = jsonb_set(
                       '{\"resourceType\":\"Patient\",\"id\":\"p1\",\"active\":true,\"score\":0.30}'::jsonb,
-                      '{id}', to_jsonb($1::text)),
-                      '{meta}', '{\"source\":\"fhirabend\"}'::jsonb, true)
+                      '{id}', to_jsonb($1::text))
                     FROM r4.patient WHERE id = $1::uuid"
-                   id :single)))
+                   id :single))
+              (is (equal (list "fhirabend" "1" t)
+                         (postmodern:query
+                          "SELECT j->'meta'->>'source',
+                                  j->'meta'->>'versionId',
+                                  (j->'meta'->>'lastUpdated') IS NOT NULL
+                             FROM r4.patient WHERE id = $1::uuid"
+                          id :row))))
             ;; the client-supplied id never lands anywhere
             (is (zerop (postmodern:with-connection fhirabend:*db-spec*
                          (postmodern:query

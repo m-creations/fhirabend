@@ -110,9 +110,14 @@
                                "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Tenantprobe\"}]}")
                   (is (= 201 status))
                   (let ((id (fetch-json-string "id" body)))
-                    (is (= 200 (curl-rest
-                                "GET" (format nil "/labortest/fhir/Patient/~a"
-                                              id))))
+                    ;; a schema this run provisioned carries the stamp trigger, so its
+                    ;; bodies name their version
+                    (multiple-value-bind (status body)
+                        (curl-rest "GET"
+                                   (format nil "/labortest/fhir/Patient/~a"
+                                           id))
+                      (is (= 200 status))
+                      (is (search "\"versionId\": \"1\"" body)))
                     (is (= 404 (curl-rest
                                 "GET" (format nil "/fhir/Patient/~a"
                                               id))))))
