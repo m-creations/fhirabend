@@ -47,7 +47,7 @@ stages: [check, package, conformance, perf, report, promote]
 variables:
   # no CONTAINER_TAG here: a global one is forwarded downstream
   # the topic the nightly and the performance cell both report to
-  NIGHTLY_TOPIC: "nightly main-$CI_COMMIT_SHORT_SHA"
+  NIGHTLY_TOPIC: "FHIRAbend"
   # prefix that pulls a Docker Hub image through the registry proxy
   MIRROR: "$REGISTRY_MIRROR"
   # a default: project, group and instance variables take precedence
