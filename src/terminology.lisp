@@ -1404,6 +1404,36 @@
                                   (%issues-outcome "error" text nil
                                                    "not-in-vs"))))))))))))
 
+(defun %coding-params (rtype coding params)
+  (let ((system (cdr (assoc "system" coding :test #'equal)))
+        (version (cdr (assoc "version" coding :test #'equal))))
+    (append (remove "version" coding :key #'car :test #'equal)
+            (when version
+              (list (cons (if (equal rtype "CodeSystem")
+                              "version"
+                              "systemVersion")
+                          version)))
+            (when (and system (equal rtype "CodeSystem"))
+              (list (cons "url" system)))
+            params)))
+
+(defun %term-validate-codings (rtype params inline parts)
+  (let ((codings (loop for (name . coding) in parts
+                       when (member name '("coding" "codeableConcept")
+                                    :test #'equal)
+                         collect coding)))
+    (if (null codings)
+        (%term-validate-code rtype params inline)
+        (loop with first = nil
+              for coding in codings
+              for answer = (%term-validate-code
+                            rtype (%coding-params rtype coding params) inline)
+              when (search "\"parameter\":[{\"name\":\"result\",\"valueBoolean\":true}"
+                           (getf answer :body))
+                return answer
+              do (unless first (setf first answer))
+              finally (return first)))))
+
 (defun %valueset-compose (url &key version)
   (multiple-value-bind (url piped) (%parse-canonical url)
     (let ((json (postmodern:with-connection *db-spec*
@@ -1753,6 +1783,21 @@
              (cond ((null name))
                    ((equal name "valueSet")
                     (setf inline (jaysimd:json-get param "resource")))
+                   ((equal name "coding")
+                    (let ((coding (jaysimd:json-get param "valueCoding")))
+                      (when coding
+                        (push (cons name (%coding-parts coding)) parts))))
+                   ((equal name "codeableConcept")
+                    (let* ((concept (jaysimd:json-get
+                                     param "valueCodeableConcept"))
+                           (codings (and concept
+                                         (jaysimd:json-get concept "coding"))))
+                      (when (and codings
+                                 (eq :array (jaysimd:json-type codings)))
+                        (jaysimd:map-json-array
+                         (lambda (coding)
+                           (push (cons name (%coding-parts coding)) parts))
+                         codings))))
                    ((jaysimd:json-get param "part")
                     (push (cons name (%param-parts param)) parts))
                    (t (let ((value (%param-value-string param)))
@@ -1773,6 +1818,11 @@
              (push (cons name value) parts))))
        array))
     (nreverse parts)))
+
+(defun %coding-parts (coding)
+  (loop for key in '("system" "version" "code" "display")
+        for value = (%string-member coding key)
+        when value collect (cons key value)))
 
 (defun %param-value-string (param)
   (let ((result nil))

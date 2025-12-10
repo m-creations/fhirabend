@@ -889,9 +889,9 @@
           (member rtype '("CodeSystem" "ValueSet") :test #'equal)
           (equal id "$validate-code") (null sub))
      (%rbac-require (%rbac-plan rtype) :read rtype)
-     (multiple-value-bind (params inline)
+     (multiple-value-bind (params inline parts)
          (%operation-params method query body)
-       (%term-validate-code rtype params inline)))
+       (%term-validate-codings rtype params inline parts)))
     ;; the one terminology operation that writes: POST only, with its own
     ;; gate (ownership, then CodeSystem update permission) inside
     ((and (equal method "POST") (equal rtype "CodeSystem")
