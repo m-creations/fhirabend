@@ -28,7 +28,7 @@ RUN mkdir -p config/tenants
 RUN --mount=type=secret,id=netrc,target=/root/.netrc \
     qlot exec sbcl --dynamic-space-size 8192 --non-interactive \
       --eval '(ql:quickload "fhirabend")' \
-      --eval '(sb-ext:save-lisp-and-die "fhirabend.bin" :executable t :toplevel (function fhirabend:main) :save-runtime-options t)'
+      --eval '(sb-ext:save-lisp-and-die "fhirabend.bin" :executable t :toplevel (function fhirabend:main) :save-runtime-options :accept-runtime-options)'
 
 FROM debian:bookworm-slim
 ARG NEXUS_URL
@@ -53,4 +53,6 @@ RUN chown -R fhirabend:fhirabend /app
 USER fhirabend
 ENV FHIRABEND_ADDRESS=0.0.0.0
 EXPOSE 8888
-ENTRYPOINT ["fhirabend"]
+# Heap size: 8 GB by default, FHIRABEND_DYNAMIC_SPACE_MB overrides
+# it (a SNOMED CT compile wants about 24 GB).
+ENTRYPOINT ["/bin/sh", "-c", "exec fhirabend --dynamic-space-size \"${FHIRABEND_DYNAMIC_SPACE_MB:-8192}\" --end-runtime-options \"$@\"", "fhirabend"]
