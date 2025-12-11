@@ -1099,7 +1099,10 @@
                    ~@[\"coding\":[{\"system\":\"http://hl7.org/fhir/tools/CodeSystem/tx-issue-type\",\"code\":\"~a\"}],~]~
                  \"text\":\"~a\"}~
                  ~@[,\"expression\":[\"~a\"]~]}]}"
-          severity (if tx-issue-type "code-invalid" "invalid")
+          severity
+          (cond ((equal tx-issue-type "not-found") "not-found")
+                (tx-issue-type "code-invalid")
+                (t "invalid"))
           tx-issue-type (%json-escape text) expression))
 
 (defparameter +ucum-uri+ "http://unitsofmeasure.org")
@@ -1263,7 +1266,8 @@
          ;; activeOnly=true turns the inactive warning into a rejection
          (active-only (equal "true" (cdr (assoc "activeOnly" params
                                                 :test #'equal)))))
-    (multiple-value-bind (result display message undecided inactive)
+    (multiple-value-bind (result display message undecided inactive
+                          unknown-system)
         (if (equal rtype "CodeSystem")
             (let ((slot (and index (%term-slot index url code version))))
               (cond (slot
@@ -1282,8 +1286,12 @@
                        (values valid
                                (and valid (ucum:canonical-form code))
                                message)))
-                    ;; not UCUM: deciding needs loaded content
-                    (t (%require-index) (values nil nil))))
+                    ;; not UCUM: a system with no loaded content is unknown, not a
+                    ;; system the code is missing from
+                    (t (%require-index)
+                       (values nil nil nil nil nil
+                               (null (%term-system-id index url
+                                                      version))))))
             ;; ValueSet: membership in the computed expansion. A versionless
             ;; coding matches any loaded version; unclosed is undecidable.
             (let* ((index (%require-index))
@@ -1372,6 +1380,24 @@
            (result
             (%parameters-json "result" '(:boolean . t)
                               "display" (cons :string (or display ""))))
+           ;; x-caused-by-unknown-system makes the HL7 validator report a
+           ;; warning; a plain false would be an unknown code, an error
+           (unknown-system
+            (let ((text (format nil "A definition for CodeSystem '~a'~
+                                     ~@[ version '~a'~] could not be ~
+                                     found, so the code cannot be ~
+                                     validated"
+                                url version)))
+              (%parameters-json
+               "result" '(:boolean . nil)
+               "message" (cons :string text)
+               "x-caused-by-unknown-system"
+               (cons :string (if version
+                                 (format nil "~a|~a" url version)
+                                 url))
+               "issues" (cons :resource
+                              (%issues-outcome "error" text "system"
+                                               "not-found")))))
            (t
             (let ((text
                     (or message
