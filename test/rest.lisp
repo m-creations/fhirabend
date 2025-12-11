@@ -238,6 +238,70 @@
             (is (= 200 status))
             (is (equal http-body body)))))))
 
+(deftest test-model-complete ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (flet ((both (type path)
+               ;; the facade's answer, asserted equal to the wire's
+               (multiple-value-bind (status body)
+                   (fhirabend:fhir-complete type path)
+                 (multiple-value-bind (http-status http-body)
+                     (curl-rest "GET" (format nil "/fhir/$complete?type=~a&path=~a"
+                                              (url-encode type)
+                                              (url-encode path)))
+                   (is (= status http-status))
+                   (is (equal body http-body)))
+                 (values status body))))
+        (ensure-server)
+        ;; the root: the type's own children
+        (multiple-value-bind (status body) (both "Task" "")
+          (is (= 200 status))
+          (is (search "\"context\":\"Task\"" body))
+          (dolist (name '("for" "intent" "restriction" "status"))
+            (is (search (format nil "{\"name\":\"~a\"," name) body))))
+        ;; a reference leaves the resource
+        (multiple-value-bind (status body) (both "Task" "for")
+          (is (= 200 status))
+          (is (search "\"context\":\"Reference\"" body))
+          (dolist (name '("display" "identifier" "reference" "type"))
+            (is (search (format nil "{\"name\":\"~a\"," name) body))))
+        ;; a backbone continues in a path of the resource's own
+        (multiple-value-bind (status body) (both "Task" "restriction")
+          (is (= 200 status))
+          (is (search "\"context\":\"Task.restriction\"" body))
+          (dolist (name '("period" "recipient" "repetitions"))
+            (is (search (format nil "{\"name\":\"~a\"," name) body))))
+        ;; a choice element is one candidate per type: its base
+        ;; name is ambiguous, so it filters rather than walks
+        (multiple-value-bind (status body) (both "Observation" "value")
+          (is (= 200 status))
+          (is (search "\"context\":\"Observation\"" body))
+          (is (search "{\"name\":\"valueQuantity\",\"type\":\"Quantity\",\"choice\":true}"
+                      body))
+          (is (search "{\"name\":\"valueString\",\"type\":\"string\",\"choice\":true}"
+                      body))
+          ;; every candidate here is one, and none is the model's name
+          (is (not (search "value[x]" body))))
+        ;; and a concrete choice name walks like any other element
+        (multiple-value-bind (status body) (both "Observation" "valueQuantity")
+          (is (= 200 status))
+          (is (search "\"context\":\"Quantity\"" body)))
+        ;; a half-typed last segment filters rather than walks
+        (multiple-value-bind (status body) (both "Task" "code.cod")
+          (is (= 200 status))
+          (is (search "\"context\":\"CodeableConcept\"" body))
+          (is (search "{\"name\":\"coding\"" body))
+          (is (not (search "{\"name\":\"text\"" body))))
+        ;; a primitive is where the walk stops
+        (multiple-value-bind (status body) (both "Task" "status.")
+          (is (= 200 status))
+          (is (equal "{\"context\":null,\"candidates\":[]}" body)))
+        ;; a type the model does not have is the one refusal
+        (multiple-value-bind (status body) (both "Nosuchtype" "")
+          (is (= 404 status))
+          (is (search "\"resourceType\":\"OperationOutcome\"" body))
+          (is (search "Nosuchtype" body))))))
+
 (deftest test-error-operation-outcome ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")

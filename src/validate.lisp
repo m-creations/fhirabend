@@ -718,3 +718,83 @@
                                                       :profile profile)))))))
       ;; error and warning are reported, information is not
       (remove "information" issues :key #'second :test #'equal))))
+
+(defun %complete-step (model context segment)
+  (let* ((bracket (position #\[ segment))
+         (name (if bracket (subseq segment 0 bracket) segment)))
+    (unless (zerop (length name))
+      (let ((types (fhirpath:element-types model context name)))
+        (unless types
+          (multiple-value-bind (choice type)
+              (fhirpath:choice-element-name model context name)
+            (when choice
+              (setf name choice types (list type)))))
+        (let ((next (and types (fhirpath:child-context model context
+                                                       name types))))
+          (unless (or (null next)
+                      (fhirpath:model-primitive-p model next))
+            next))))))
+
+(defun %complete-context (model type path)
+  (if (find #\( path)
+      ;; a function call: its result type is unknown to the model
+      (values nil "")
+      (loop with context = type
+            for (segment . more) on (%split-string path #\.)
+            for next = (%complete-step model context segment)
+            do (cond (next (setf context next))
+                     (more (return (values nil "")))
+                     (t (return (values context segment))))
+            finally (return (values context "")))))
+
+(defun %complete-candidates (model context prefix)
+  (let ((candidates '()))
+    (dolist (name (fhirpath:context-child-names model context))
+      (let ((choice (and (> (length name) 3)
+                         (string= "[x]" name
+                                  :start2 (- (length name) 3))
+                         (subseq name 0 (- (length name) 3)))))
+        (if choice
+            (dolist (type (fhirpath:element-types model context choice))
+              (push (list (concatenate 'string choice
+                                       (string-upcase type :end 1))
+                          type t)
+                    candidates))
+            (push (list name
+                        (first (fhirpath:element-types model context name))
+                        nil)
+                  candidates))))
+    (sort (remove-if-not (lambda (candidate)
+                           (eql 0 (search prefix (first candidate))))
+                         candidates)
+          #'string< :key #'first)))
+
+(defun %complete-body (context candidates)
+  (with-output-to-string (s)
+    (if context
+        (format s "{\"context\":\"~a\",\"candidates\":["
+                (%json-escape context))
+        (write-string "{\"context\":null,\"candidates\":[" s))
+    (loop for (name type choicep) in candidates
+          for separator = "" then ","
+          do (format s "~a{\"name\":\"~a\",\"type\":\"~a\"~@[~a~]}"
+                     separator (%json-escape name)
+                     (%json-escape (or type ""))
+                     (when choicep ",\"choice\":true")))
+    (write-string "]}" s)))
+
+(defun %model-complete (type path)
+  (let ((model (%tenant-model)))
+    (unless (fhirpath:known-context-p model type)
+      (fhir-error 404 "no type ~a in this tenant's model" type))
+    (let ((plan (%rbac-plan type)))
+      (when (gethash type *resource-types*)
+        (%rbac-require plan :read type)))
+    (multiple-value-bind (context prefix)
+        (%complete-context model type (or path ""))
+      (list :status 200 :reason "OK"
+            :headers '(("Content-Type" . "application/json"))
+            :body (%complete-body
+                   context
+                   (when context
+                     (%complete-candidates model context prefix)))))))

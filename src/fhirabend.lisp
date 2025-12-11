@@ -808,6 +808,15 @@
          (list :status 200 :reason "OK"
                :headers *fhir-content-type*
                :body (tenant-capability *tenant*))))
+    ;; the model's completion candidates, for an editor that completes
+    ;; from the tenant's own types
+    ((and (equal method "GET") (equal rtype "$complete")
+          (null id) (null sub))
+     (let ((params (%parse-query-string query)))
+       (%model-complete (or (cdr (assoc "type" params :test #'equal))
+                            (fhir-error 400 "missing type parameter"))
+                        (or (cdr (assoc "path" params :test #'equal))
+                            ""))))
     ;; tenant administration (hot add)
     ((and (equal method "POST") (equal rtype "$reload-tenants")
           (null id))
@@ -1345,6 +1354,10 @@
                            (when include-designations
                              (list (cons "includeDesignations"
                                          "true"))))))))
+
+(defun fhir-complete (type path &key tenant identity)
+  (%facade-call tenant identity
+                (lambda () (%model-complete type (or path "")))))
 
 (defun fhir-create (type body &key tenant identity)
   (%facade-call tenant identity (lambda () (%gated-create type body))))

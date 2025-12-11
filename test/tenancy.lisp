@@ -104,6 +104,19 @@
                 (is (= 201 (curl-rest "POST" "/labortest/fhir/Ingredient"
                                       "{\"resourceType\":\"Ingredient\",\"status\":\"active\"}")))
                 (is (= 404 (curl-rest "GET" "/fhir/Ingredient")))
+                ;; completion answers each tenant's own model: Task.performerType
+                ;; is R4's and Task.requestedPerformer is R5's
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/labortest/fhir/$complete?type=Task&path=")
+                  (is (= 200 status))
+                  (is (search "{\"name\":\"requestedPerformer\"," body))
+                  (is (not (search "{\"name\":\"performerType\"," body))))
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" "/fhir/$complete?type=Task&path=")
+                  (is (= 200 status))
+                  (is (search "{\"name\":\"performerType\"," body))
+                  (is (not (search "{\"name\":\"requestedPerformer\","
+                                   body))))
                 ;; row isolation: a labortest Patient is invisible on r4
                 (multiple-value-bind (status body)
                     (curl-rest "POST" "/labortest/fhir/Patient"
