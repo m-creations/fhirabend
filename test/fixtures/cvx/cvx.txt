@@ -1,0 +1,10 @@
+﻿03        |MMR|measles, mumps and rubella virus vaccine||Active|False|2010/05/28
+08        |Hep B, adolescent or pediatric|hepatitis B vaccine, pediatric or pediatric/adolescent dosage|This code applies to any standard pediatric formulation of Hepatitis B vaccine. It should not be used for the 2-dose hepatitis B schedule for adolescents (11-15 year olds). Use code 43 for that vaccine.|Active|False|2024/12/16
+20        |DTaP|diphtheria, tetanus toxoids and acellular pertussis vaccine||Active|False|2010/05/28
+27        |botulinum antitoxin|botulinum antitoxin||Active|True|2020/09/04
+54        |adenovirus, type 4|adenovirus vaccine, type 4, live, oral||Inactive|False|2010/05/28
+57        |hantavirus|hantavirus vaccine||Never Active|False|2020/09/09
+102       |DTP-Hib-Hep B|DTP- Haemophilus influenzae type b conjugate and hepatitis b vaccine|This CVX has been corrected. This non-US vaccine contained DTP, Hib and Hep B. It was withdrawn in 2007 .|Non-US|False|2016/05/20
+121       |zoster live|zoster vaccine, live|Zostavax vaccine associated to this CVX Code retired 10/2022|Inactive|False|2024/12/17
+207       |COVID-19, mRNA, LNP-S, PF, 100 mcg/0.5mL dose or 50 mcg/0.25mL dose|SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 100 mcg/0.5mL dose or 50 mcg/0.25mL dose|Original monovalent Moderna adult vaccine. FDA rescinded all doses for US use 4/18/2023. Continue to used to record historic US Moderna vaccines and those administered in non-US locations (includes tradename Spikevax)|Inactive|False|2023/10/24
+999       |unknown|unknown vaccine or immune globulin|This CVX code has little utility and should rarely be used.|Inactive|True|2020/10/27
