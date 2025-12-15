@@ -84,6 +84,33 @@
        designations))
     (nreverse rows)))
 
+(defun %cs-property-value (property)
+  (and (eq :object (jaysimd:json-type property))
+       (loop for key in '("valueCode" "valueString" "valueBoolean"
+                          "valueInteger" "valueDecimal" "valueDateTime")
+             for node = (jaysimd:json-get property key)
+             when node
+               return (case (jaysimd:json-type node)
+                        (:string (jaysimd:json-value node))
+                        (:boolean (if (jaysimd:json-value node)
+                                      "true" "false"))
+                        ((:integer :double)
+                         (princ-to-string (jaysimd:json-value node)))))))
+
+(defun %cs-properties (concept)
+  (let ((properties (jaysimd:json-get concept "property"))
+        (rows '()))
+    (when (and properties
+               (eq :array (jaysimd:json-type properties)))
+      (jaysimd:map-json-array
+       (lambda (property)
+         (let ((code (%string-member property "code"))
+               (value (%cs-property-value property)))
+           (when (and code value)
+             (push (cons code value) rows))))
+       properties))
+    (nreverse rows)))
+
 (defun %walk-cs-concepts (array parent collect)
   (jaysimd:map-json-array
    (lambda (concept)
@@ -92,7 +119,8 @@
              (display (%string-member concept "display")))
          (when code
            (funcall collect code display parent
-                    (%cs-designations concept))
+                    (%cs-designations concept)
+                    (%cs-properties concept))
            (let ((children (jaysimd:json-get concept "concept")))
              (when (and children
                         (eq :array (jaysimd:json-type children)))
@@ -196,7 +224,7 @@
            (list system-id)))
         (%walk-cs-concepts
          concepts nil
-         (lambda (code display parent designations)
+         (lambda (code display parent designations properties)
            (%dynamic-query
             (format nil "INSERT INTO ~a.term_concept ~
                            (system_id, code, display) ~
@@ -211,6 +239,13 @@
                                     (system_id, code, lang, value) ~
                                   VALUES ($1, $2, $3, $4)" *schema*)
                      (list system-id code language value)))
+           (loop for (property . value) in properties
+                 do (%dynamic-query
+                     (format nil "INSERT INTO ~a.term_property ~
+                                    (system_id, code, property, value) ~
+                                  VALUES ($1, $2, $3, $4) ~
+                                  ON CONFLICT DO NOTHING" *schema*)
+                     (list system-id code property value)))
            (when parent
              (%dynamic-query
               (format nil "INSERT INTO ~a.term_edge ~
