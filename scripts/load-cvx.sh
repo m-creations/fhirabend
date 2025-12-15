@@ -1,6 +1,6 @@
 #!/bin/bash
-# Loads the CDC CVX vaccine code set into a running FHIRAbend and
-# recompiles the terminology index. The table is US public domain:
+# Loads the CDC CVX vaccine code set into a running FHIRAbend. The
+# write compiles the system. The table is US public domain:
 #
 #   curl -O https://www2a.cdc.gov/vaccines/iis/iisstandards/downloads/cvx.txt
 #   scripts/load-cvx.sh cvx.txt [BASE_URL]
@@ -27,6 +27,12 @@ for entry in bundle.get("entry", []):
 # $ID unquoted on purpose: empty means "pass no id argument"
 python3 "$HERE/gen-cvx-codesystem.py" "$SRC" $ID > "$WORK/cvx.json"
 
+# what the closing line reports, taken from the resource itself
+read -r COUNT VERSION < <(python3 -c '
+import json, sys
+cs = json.load(open(sys.argv[1]))
+print(cs["count"], cs["version"])' "$WORK/cvx.json")
+
 if [ -n "$ID" ]; then
     METHOD=PUT; TARGET="$BASE_URL/CodeSystem/$ID"; EXPECT=200
 else
@@ -41,6 +47,4 @@ if [ "$STATUS" != "$EXPECT" ]; then
     exit 1
 fi
 
-echo "extracting and recompiling terminology..."
-curl -s -X POST "$BASE_URL/\$load-terminology"
-echo
+echo "stored and compiled CVX $VERSION, $COUNT concepts"
