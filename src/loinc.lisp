@@ -268,11 +268,7 @@
     (format t "~&[loinc] ~a ~a~%" +loinc-uri+ version)
     (postmodern:with-connection *db-spec*
       (let ((system-id (%ensure-uri +loinc-uri+ version "LOINC" "active")))
-        (dolist (table +term-tables+)
-          (%dynamic-query
-           (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
-                   *schema* table)
-           (list system-id)))
+        (%reset-term-system system-id)
         (let ((writer (cl-postgres:open-db-writer
                        postmodern:*database*
                        (format nil "~a.term_concept" *schema*)
@@ -370,14 +366,7 @@
           (when answer-list-links
             (%load-loinc-answer-links answer-list-links system-id
                                       prop-rows))
-          (let ((props (cl-postgres:open-db-writer
-                        postmodern:*database*
-                        (format nil "~a.term_property" *schema*)
-                        '("system_id" "code" "property" "value"))))
-            (loop for row across prop-rows
-                  do (cl-postgres:db-write-row props row))
-            (cl-postgres:close-db-writer props)
-            (format t "~&[loinc] ~d property rows~%"
-                    (length prop-rows))))))
+          (format t "~&[loinc] ~d property rows~%"
+                  (%copy-term-properties prop-rows)))))
     (format t "~&[loinc] ~d concepts loaded~%" count)
     (values count version)))

@@ -116,11 +116,7 @@
       (postmodern:with-connection *db-spec*
         (let ((system-id (%ensure-uri +snomed-uri+ version
                                       "SNOMED CT" "active")))
-          (dolist (table +term-tables+)
-            (%dynamic-query
-             (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
-                     *schema* table)
-             (list system-id)))
+          (%reset-term-system system-id)
           ;; pass 3: every concept -> term_concept (COPY), inactive ones
           ;; flagged in term_property. CONCEPTS stays the active set.
           (let ((writer (cl-postgres:open-db-writer

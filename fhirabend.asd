@@ -42,6 +42,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "snomed")
                ;; the LOINC release-table loader
                (:file "loinc")
+               ;; the RxNorm release-table loader
+               (:file "rxnorm")
                ;; SMART JWT path and SDC operations, dispatched through hooks
                (:file "smart")
                ;; the embedded authorisation server
@@ -69,6 +71,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "export")
                (:file "terminology")
                (:file "loinc")
+               (:file "rxnorm")
                (:file "rbac")
                (:file "smart")
                (:file "embedded-as")

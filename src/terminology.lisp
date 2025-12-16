@@ -207,6 +207,22 @@
   '("term_property" "term_designation" "term_refset" "term_rel"
     "term_edge" "term_concept"))
 
+(defun %reset-term-system (system-id)
+  (dolist (table +term-tables+)
+    (%dynamic-query
+     (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
+             *schema* table)
+     (list system-id))))
+
+(defun %copy-term-properties (rows)
+  (let ((writer (cl-postgres:open-db-writer
+                 postmodern:*database*
+                 (format nil "~a.term_property" *schema*)
+                 '("system_id" "code" "property" "value"))))
+    (map nil (lambda (row) (cl-postgres:db-write-row writer row)) rows)
+    (cl-postgres:close-db-writer writer)
+    (length rows)))
+
 (defun %extract-codesystem (root)
   (let ((url (%string-member root "url"))
         (version (%string-member root "version"))
@@ -217,11 +233,7 @@
     (when (and url concepts
                (eq :array (jaysimd:json-type concepts)))
       (let ((system-id (%ensure-uri url version name status)))
-        (dolist (table +term-tables+)
-          (%dynamic-query
-           (format nil "DELETE FROM ~a.~a WHERE system_id = $1"
-                   *schema* table)
-           (list system-id)))
+        (%reset-term-system system-id)
         (%walk-cs-concepts
          concepts nil
          (lambda (code display parent designations properties)

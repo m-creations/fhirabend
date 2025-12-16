@@ -33,6 +33,7 @@
            #:prune-superseded-term-systems
            #:load-snomed
            #:load-loinc
+           #:load-rxnorm
            #:auto-index-report
            #:promote-content-column
            #:*auto-index*
