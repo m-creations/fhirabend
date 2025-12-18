@@ -1519,7 +1519,10 @@
   (system (make-hash-table :test #'equal))
   (check (make-hash-table :test #'equal))
   (valueset (make-hash-table :test #'equal))
-  (used '()))
+  (used '())
+  ;; (uri . pinned version) for every include whose pin was not loaded
+  ;; and was answered from another version
+  (substituted '()))
 
 (defun %expand-versions-from-params (params)
   (let ((ev (make-expand-versions)))
@@ -1553,11 +1556,32 @@
     (unless piped
       (and ev (gethash base (expand-versions-valueset ev))))))
 
+(defvar *compose-url* nil)
+
+(defvar *logged-version-substitutions*
+  (make-hash-table :test #'equal :synchronized t))
+
+(defun %log-version-substitution (uri pinned actual)
+  (let ((key (list *compose-url* uri pinned)))
+    (unless (gethash key *logged-version-substitutions*)
+      (setf (gethash key *logged-version-substitutions*) t)
+      (format t "~&[terminology] ~a pins ~a|~a, which is not loaded; ~
+                 the expansion uses version ~a~%"
+              (or *compose-url* "an inline ValueSet") uri pinned
+              (if (zerop (length actual)) "<none>" actual)))))
+
 (defun %resolved-system-id (index uri explicit ev)
   (let* ((version (or (and ev (gethash uri (expand-versions-force ev)))
                       explicit
                       (and ev (gethash uri (expand-versions-system ev)))))
-         (system-id (%term-system-id index uri version)))
+         (system-id (%term-system-id index uri version))
+         ;; the pin names a version nothing loaded but the system is loaded:
+         ;; answer from the version a versionless reference gets
+         (substituted (when (and version (null system-id))
+                        (setf system-id
+                              (ignore-errors
+                               (%term-system-id index uri nil)))
+                        (and system-id version))))
     (when (and system-id ev)
       (let ((actual (aref (term-index-uri-versions index) system-id))
             (checked (gethash uri (expand-versions-check ev))))
@@ -1568,7 +1592,11 @@
                       uri checked
                       (if (zerop (length actual)) "<none>" actual)))
         (pushnew (cons uri actual) (expand-versions-used ev)
-                 :test #'equal)))
+                 :test #'equal)
+        (when substituted
+          (pushnew (cons uri substituted)
+                   (expand-versions-substituted ev) :test #'equal)
+          (%log-version-substitution uri substituted actual))))
     system-id))
 
 (defun %include-system-id (index include ev)
@@ -1800,7 +1828,10 @@
   (let ((bits (make-array (term-index-capacity index)
                           :element-type 'bit :initial-element 0))
         (literals (make-array 0 :adjustable t :fill-pointer t))
-        (unloaded (make-array 0 :adjustable t :fill-pointer t)))
+        (unloaded (make-array 0 :adjustable t :fill-pointer t))
+        ;; an import resolves its own includes, so its pins are logged
+        ;; against that value set
+        (*compose-url* url))
     (let ((compose (jaysimd:json-get root "compose")))
       (unless (and compose (eq :object (jaysimd:json-type compose)))
         (fhir-error 400 "ValueSet ~a has no compose" url))
@@ -2058,7 +2089,13 @@
                                        (%json-escape
                                         (if (plusp (length version))
                                             (format nil "~a|~a" uri version)
-                                            uri)))))))
+                                            uri))))
+                 ;; and, beside them, the pins that could not be used
+                 (loop for (uri . pinned)
+                         in (expand-versions-substituted ev)
+                       collect (format nil "{\"name\":\"warning-version-pin-substituted\",\"valueUri\":\"~a\"}"
+                                       (%json-escape
+                                        (format nil "~a|~a" uri pinned)))))))
           (when entries
             (format s "\"parameter\":[~{~a~^,~}]," entries)))
         (write-string "\"contains\":[" s)

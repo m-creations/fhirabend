@@ -13,8 +13,18 @@ coding-v10-vs1w-force
 coding-v10-vs1wb-force
 coding-v10-vs20-force
 coding-v10-vsnn-force
-coding-vnn-vs1wb-force
 vs-expand-v-wb
 vs-expand-v-wb-default
 vs-expand-v-n-check-request
-vs-expand-v-wb-check
+#
+# ADR 34 phase 4, a deliberate difference rather than an edge: a
+# compose.include pinning a code-system version that is not loaded,
+# over a system the tenant does carry, resolves to the tenant's
+# preferred version instead of refusing to validate. These three ask
+# the version-w-bad ValueSet (pin "1") about a versionless coding and
+# expect UNKNOWN_CODESYSTEM_VERSION with result false; here the code
+# is decided against version 1.2.0 and the substitution is reported in
+# the expansion and the log.
+coding-vnn-vs1wb
+coding-vnn-vs1wb-default
+coding-vnn-vs1wb-check
