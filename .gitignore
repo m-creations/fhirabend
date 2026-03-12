@@ -10,3 +10,6 @@ dev/data/
 dev/run/
 data/snomed/
 /_qlot/
+
+# search-gold.py imports the replay script by path
+dev/__pycache__/
