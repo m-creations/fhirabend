@@ -304,49 +304,67 @@
       (values (subseq value 0 2) (subseq value 2))
       (values nil value)))
 
+(defparameter *date-choice-spellings* '("DateTime" "Period" "Instant"))
+
+(defun %date-base (path)
+  (let ((base path) (again t))
+    (loop while again
+          do (setf again nil)
+             (dolist (spelling *date-choice-spellings*)
+               (let ((n (- (length base) (length spelling))))
+                 (when (and (plusp n) (string= spelling base :start2 n))
+                   (setf base (subseq base 0 n)
+                         again t)
+                   (return)))))
+    base))
+
+(defun %date-element-expr (col base)
+  (format nil "fhirabend.fhir_date_range(COALESCE(~{~a~^, ~}))"
+          (mapcar (lambda (spelling)
+                    (format nil "~a->'~a~a'" col base spelling))
+                  (cons "" *date-choice-spellings*))))
+
+(defun %date-window (qb value prefix)
+  (format nil "fhirabend.fhir_date_window(~a, '~a')"
+          (%qp qb value "text")
+          (if (member prefix '("gt" "ge" "lt" "le") :test #'equal)
+              prefix
+              "eq")))
+
+(defun %date-fragment (expr prefix window)
+  (cond
+    ((member prefix '(nil "eq") :test #'equal)
+     (format nil "~a <@ ~a" expr window))
+    ((equal prefix "ne")
+     (format nil "(~a IS NOT NULL AND NOT (~a <@ ~a))" expr expr window))
+    ((equal prefix "sa") (format nil "~a >> ~a" expr window))
+    ((equal prefix "eb") (format nil "~a << ~a" expr window))
+    (t (format nil "~a && ~a" expr window))))
+
 (defun %compile-date (qb col paths value)
   (multiple-value-bind (prefix rest) (%value-prefix value)
-    (when (member prefix '("sa" "eb" "ap") :test #'equal)
-      (fhir-error 400 "date prefix ~a is not supported" prefix))
-    (let ((frags '()))
+    (when (equal prefix "ap")
+      (fhir-error 400 "date prefix ap is not supported"))
+    (let ((bases '()) (deep '()) (frags '()))
       (dolist (path paths)
-        (push
-         (if (%single-segment-p path)
-             ;; indexable: B-tree on ((j->>'path') COLLATE "C")
-             (let ((expr (format nil "(~a->>'~a') COLLATE \"C\""
-                                 col path)))
-               (cond
-                 ((member prefix '(nil "eq") :test #'equal)
-                  (format nil "~a LIKE ~a"
-                          expr (%qp qb (%like-pattern rest) "text")))
-                 ((equal prefix "ne")
-                  (format nil "(~a IS NULL OR ~a NOT LIKE ~a)"
-                          expr expr
-                          (%qp qb (%like-pattern rest) "text")))
-                 (t
-                  (format nil "~a ~a ~a"
-                          expr
-                          (cond ((equal prefix "gt") ">")
-                                ((equal prefix "ge") ">=")
-                                ((equal prefix "lt") "<")
-                                ((equal prefix "le") "<="))
-                          (%qp qb rest "text")))))
-             (let ((v (%qp qb (%vars-json "v" rest))))
-               (cond
-                 ((member prefix '(nil "eq") :test #'equal)
-                  (%jp-exists col (format nil "$.~a ? (@ starts with $v)" path) v))
-                 ((equal prefix "ne")
-                  (format nil "NOT ~a"
-                          (%jp-exists col (format nil "$.~a ? (@ starts with $v)" path) v)))
-                 (t
-                  (%jp-exists col (format nil "$.~a ? (@ ~a $v)" path
-                                          (cond ((equal prefix "gt") ">")
-                                                ((equal prefix "ge") ">=")
-                                                ((equal prefix "lt") "<")
-                                                ((equal prefix "le") "<=")))
-                              v)))))
-         frags))
-      (format nil "(~{~a~^ OR ~})" frags))))
+        (if (%single-segment-p path)
+            (pushnew (%date-base path) bases :test #'equal)
+            (pushnew path deep :test #'equal)))
+      (dolist (base (nreverse bases))
+        (push (%date-fragment (%date-element-expr col base) prefix
+                              (%date-window qb rest prefix))
+              frags))
+      (dolist (path (nreverse deep))
+        (push (format nil
+                      "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                       jsonb_path_query_array(~a, '$.~a')) AS e ~
+                       WHERE ~a)"
+                      col path
+                      (%date-fragment "fhirabend.fhir_date_range(e.value)"
+                                      prefix
+                                      (%date-window qb rest prefix)))
+              frags))
+      (format nil "(~{~a~^ OR ~})" (nreverse frags)))))
 
 (defun %numeric-token-p (string)
   (and (plusp (length string))

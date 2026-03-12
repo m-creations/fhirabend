@@ -33,7 +33,8 @@
   (string-downcase (remove-if-not #'alphanumericp element)))
 
 (defun %index-candidate (rtype ptype path)
-  (let ((table (gethash rtype *resource-types*)))
+  (let ((table (gethash rtype *resource-types*))
+        (path (if (eq ptype :date) (%date-base path) path)))
     (when (and table (%single-segment-p path))
       (flet ((cand (suffix ddl-body signature)
                (let ((name (format nil "~a_~a_~a" table (%ident path)
@@ -50,9 +51,15 @@
                  (format nil "USING gin ((j->'~a') jsonb_path_ops)" path)
                  (format nil "(j->'~a'::text)" path)))
           (:date
-           (cand "c"
-                 (format nil "(((j->>'~a') COLLATE \"C\"))" path)
-                 (format nil "(j->>'~a'::text)" path)))
+           ;; the stored interval, which every prefix compares as a range
+           (cand "range"
+                 (format nil "USING gist (~a)"
+                         (%date-element-expr "j" path))
+                 (format nil "fhirabend.fhir_date_range(COALESCE(~{~a~^,~}))"
+                         (mapcar (lambda (spelling)
+                                   (format nil "(j->'~a~a'::text)"
+                                           path spelling))
+                                 (cons "" *date-choice-spellings*)))))
           (:reference
            (cand "ref"
                  (format nil "((j->'~a'->>'reference'))" path)
