@@ -300,6 +300,128 @@
         ;; _sort=_score needs an FTS parameter
         (is (= 200 (curl-rest "GET" (format nil "/fhir/Patient?_content=~a&_sort=_score" word))))
         (is (= 400 (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_sort=_score" word)))))))
+
+(defun search-total (path)
+  (multiple-value-bind (status body) (curl-rest "GET" path)
+    (if (= 200 status)
+        (fetch-total body)
+        (intern (format nil "HTTP-~d" status) :keyword))))
+
+(deftest test-end-to-end-date-precision ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Dat~d" (get-universal-time))))
+        (ensure-server)
+        (dolist (birth '("1980-05-12" "1980-05" "1990" nil "1970-03-04"))
+          (is (= 201 (curl-rest
+                      "POST" "/fhir/Patient"
+                      (format nil "{\"resourceType\":\"Patient\",~
+                                   \"name\":[{\"family\":\"~a\"}]~
+                                   ~@[,\"birthDate\":\"~a\"~]}"
+                              fam birth)))))
+        (loop for (value expected)
+                in '(("1980-05-12" 1) ("eq1980-05-12" 1)
+                     ("eq1980-05" 2) ("eq1980" 2)
+                     ("ne1980-05-12" 3)
+                     ("gt1980-05-12" 2) ("lt1980-05-12" 2)
+                     ("ge1980-05-12" 3) ("le1980-05-12" 3)
+                     ("sa1980-05-12" 1) ("eb1980-05-12" 1))
+              do (is (eql expected
+                          (search-total
+                           (format nil "/fhir/Patient?family=~a&birthdate=~a"
+                                   fam value)))
+                     "birthdate=~a" value))
+        ;; ap is the one prefix nothing compiles
+        (is (= 400 (curl-rest "GET"
+                              (format nil "/fhir/Patient?family=~a&~
+                                           birthdate=ap1980-05-12"
+                                      fam)))))))
+
+(deftest test-end-to-end-date-period ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Per~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (period
+                     '("{\"start\":\"2020-01-01\",\"end\":\"2020-01-31\"}"
+                       "{\"start\":\"2021-06-15\"}"
+                       "{\"end\":\"2019-03-10\"}"
+                       nil
+                       "{\"start\":\"2020-01-10T08:00:00Z\",\"end\":\"2020-01-10T09:00:00Z\"}"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Encounter"
+                          (format nil "{\"resourceType\":\"Encounter\",~
+                                       \"status\":\"finished\",~
+                                       \"class\":{\"code\":\"AMB\"},~
+                                       \"subject\":{\"reference\":\"Patient/~a\"}~
+                                       ~@[,\"period\":~a~]}"
+                                  pid period)))))
+            (loop for (value expected)
+                    in '(("2020-01-01" 0)
+                         ("eq2020-01" 2) ("ne2020-01" 2)
+                         ("gt2020-01-15" 2) ("lt2020-01-15" 3)
+                         ("ge2020-01-15" 2) ("le2020-01-15" 3)
+                         ("sa2020-01-15" 1) ("eb2020-01-15" 2)
+                         ;; only the period without an end reaches past 2070, only the one
+                         ;; without a start reaches before 1900
+                         ("gt2070-01-01" 1) ("lt1900-01-01" 1))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Encounter?subject=Patient/~a~
+                                            &date=~a"
+                                       pid value)))
+                         "Encounter date=~a" value)))))))
+
+(deftest test-end-to-end-date-choice-element ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Eff~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (effective
+                     '("\"effectiveDateTime\":\"2020-05-12T10:30:00Z\""
+                       "\"effectiveInstant\":\"2020-05-12T10:30:00.500Z\""
+                       "\"effectivePeriod\":{\"start\":\"2020-05-12T09:00:00Z\",\"end\":\"2020-05-12T11:00:00Z\"}"
+                       "\"effectiveDateTime\":\"2021-03\""
+                       nil
+                       "\"effectiveTiming\":{\"repeat\":{\"frequency\":1,\"period\":1,\"periodUnit\":\"d\"}}"
+                       "\"effectiveDateTime\":\"2019-01-01\""))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Observation"
+                          (format nil "{\"resourceType\":\"Observation\",~
+                                       \"status\":\"final\",~
+                                       \"code\":{\"coding\":[{\"code\":\"~a\"}]},~
+                                       \"subject\":{\"reference\":\"Patient/~a\"}~
+                                       ~@[,~a~]}"
+                                  fam pid effective)))))
+            (loop for (value expected)
+                    in '(("2020-05-12T10:30:00" 2) ("eq2020-05-12T10:30:00" 2)
+                         ("ne2020-05-12T10:30:00" 3)
+                         ("gt2020-05-12T10:30:00" 2)
+                         ("lt2020-05-12T10:30:00" 2)
+                         ("ge2020-05-12T10:30:00" 4)
+                         ("le2020-05-12T10:30:00" 4)
+                         ("sa2020-05-12T10:30:00" 1)
+                         ("eb2020-05-12T10:30:00" 1)
+                         ;; the Timing and the absent element cannot be placed
+                         ("ge1900-01-01" 5))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Observation?~
+                                            subject=Patient/~a&date=~a"
+                                       pid value)))
+                         "Observation date=~a" value)))))))
 (deftest test-end-to-end-uri-search ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
