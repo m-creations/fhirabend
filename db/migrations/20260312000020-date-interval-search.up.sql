@@ -74,9 +74,7 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
 SELECT CASE
          WHEN r IS NULL THEN NULL
          WHEN p = 'gt'  THEN tstzrange(upper(r), NULL)
-         WHEN p = 'ge'  THEN tstzrange(lower(r), NULL)
          WHEN p = 'lt'  THEN tstzrange(NULL, lower(r))
-         WHEN p = 'le'  THEN tstzrange(NULL, upper(r))
          ELSE r
        END
   FROM fhirabend.fhir_date_bounds(s) AS r;

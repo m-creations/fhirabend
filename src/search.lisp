@@ -324,22 +324,24 @@
                     (format nil "~a->'~a~a'" col base spelling))
                   (cons "" *date-choice-spellings*))))
 
-(defun %date-window (qb value prefix)
-  (format nil "fhirabend.fhir_date_window(~a, '~a')"
-          (%qp qb value "text")
-          (if (member prefix '("gt" "ge" "lt" "le") :test #'equal)
-              prefix
-              "eq")))
-
-(defun %date-fragment (expr prefix window)
-  (cond
-    ((member prefix '(nil "eq") :test #'equal)
-     (format nil "~a <@ ~a" expr window))
-    ((equal prefix "ne")
-     (format nil "(~a IS NOT NULL AND NOT (~a <@ ~a))" expr expr window))
-    ((equal prefix "sa") (format nil "~a >> ~a" expr window))
-    ((equal prefix "eb") (format nil "~a << ~a" expr window))
-    (t (format nil "~a && ~a" expr window))))
+(defun %date-fragment (expr prefix param)
+  (flet ((window (mode)
+           (format nil "fhirabend.fhir_date_window(~a, '~a')" param mode)))
+    (cond
+      ((member prefix '(nil "eq") :test #'equal)
+       (format nil "~a <@ ~a" expr (window "eq")))
+      ((equal prefix "ne")
+       (format nil "(~a IS NOT NULL AND NOT (~a <@ ~a))"
+               expr expr (window "eq")))
+      ((equal prefix "sa") (format nil "~a >> ~a" expr (window "eq")))
+      ((equal prefix "eb") (format nil "~a << ~a" expr (window "eq")))
+      ((equal prefix "ge")
+       (format nil "(~a && ~a OR ~a <@ ~a)"
+               expr (window "gt") expr (window "eq")))
+      ((equal prefix "le")
+       (format nil "(~a && ~a OR ~a <@ ~a)"
+               expr (window "lt") expr (window "eq")))
+      (t (format nil "~a && ~a" expr (window prefix))))))
 
 (defun %compile-date (qb col paths value)
   (multiple-value-bind (prefix rest) (%value-prefix value)
@@ -352,7 +354,7 @@
             (pushnew path deep :test #'equal)))
       (dolist (base (nreverse bases))
         (push (%date-fragment (%date-element-expr col base) prefix
-                              (%date-window qb rest prefix))
+                              (%qp qb rest "text"))
               frags))
       (dolist (path (nreverse deep))
         (push (format nil
@@ -361,8 +363,7 @@
                        WHERE ~a)"
                       col path
                       (%date-fragment "fhirabend.fhir_date_range(e.value)"
-                                      prefix
-                                      (%date-window qb rest prefix)))
+                                      prefix (%qp qb rest "text")))
               frags))
       (format nil "(~{~a~^ OR ~})" (nreverse frags)))))
 

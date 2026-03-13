@@ -378,6 +378,51 @@
                                        pid value)))
                          "Encounter date=~a" value)))))))
 
+(deftest test-end-to-end-date-ge-le-containment ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Gel~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body))
+                (ids '()))
+            (dolist (period
+                     '("{\"start\":\"2020-01-10\",\"end\":\"2020-01-15T12:00:00Z\"}"
+                       "{\"start\":\"2020-01-15T06:00:00Z\",\"end\":\"2020-01-20\"}"))
+              (multiple-value-bind (status body)
+                  (curl-rest "POST" "/fhir/Encounter"
+                             (format nil "{\"resourceType\":\"Encounter\",~
+                                          \"status\":\"finished\",~
+                                          \"class\":{\"code\":\"AMB\"},~
+                                          \"subject\":{\"reference\":\"Patient/~a\"},~
+                                          \"period\":~a}"
+                                     pid period))
+                (is (= 201 status))
+                (push (fetch-json-string "id" body) ids)))
+            (destructuring-bind (after before) ids
+              ;; ge finds only the period reaching above the day
+              (multiple-value-bind (status body)
+                  (curl-rest "GET"
+                             (format nil "/fhir/Encounter?subject=Patient/~a~
+                                          &date=ge2020-01-15" pid))
+                (is (= 200 status))
+                (is (= 1 (fetch-total body)))
+                (is (search after body)
+                    "ge must find the period that ends after the day"))
+              ;; le finds only the period reaching below it
+              (multiple-value-bind (status body)
+                  (curl-rest "GET"
+                             (format nil "/fhir/Encounter?subject=Patient/~a~
+                                          &date=le2020-01-15" pid))
+                (is (= 200 status))
+                (is (= 1 (fetch-total body)))
+                (is (search before body)
+                    "le must find the period that starts before the day"))))))))
+
 (deftest test-end-to-end-date-choice-element ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
