@@ -324,9 +324,9 @@
                     (format nil "~a->'~a~a'" col base spelling))
                   (cons "" *date-choice-spellings*))))
 
-(defun %date-fragment (expr prefix param)
+(defun %interval-fragment (expr prefix window-fn param)
   (flet ((window (mode)
-           (format nil "fhirabend.fhir_date_window(~a, '~a')" param mode)))
+           (format nil "~a(~a, '~a')" window-fn param mode)))
     (cond
       ((member prefix '(nil "eq") :test #'equal)
        (format nil "~a <@ ~a" expr (window "eq")))
@@ -353,8 +353,9 @@
             (pushnew (%date-base path) bases :test #'equal)
             (pushnew path deep :test #'equal)))
       (dolist (base (nreverse bases))
-        (push (%date-fragment (%date-element-expr col base) prefix
-                              (%qp qb rest "text"))
+        (push (%interval-fragment (%date-element-expr col base) prefix
+                                  "fhirabend.fhir_date_window"
+                                  (%qp qb rest "text"))
               frags))
       (dolist (path (nreverse deep))
         (push (format nil
@@ -362,8 +363,9 @@
                        jsonb_path_query_array(~a, '$.~a')) AS e ~
                        WHERE ~a)"
                       col path
-                      (%date-fragment "fhirabend.fhir_date_range(e.value)"
-                                      prefix (%qp qb rest "text")))
+                      (%interval-fragment
+                       "fhirabend.fhir_date_range(e.value)" prefix
+                       "fhirabend.fhir_date_window" (%qp qb rest "text")))
               frags))
       (format nil "(~{~a~^ OR ~})" (nreverse frags)))))
 
@@ -389,6 +391,56 @@
           (push (%jp-exists col (format nil "$.~a ? (@ ~a $v)" path op) v)
                 frags)))
       (format nil "(~{~a~^ OR ~})" frags))))
+
+(defun %quantity-member (expr member)
+  ;; a Quantity carries the unit parts itself, a Range on its bounds
+  (format nil "COALESCE(~a->>'~a', ~a->'low'->>'~a', ~a->'high'->>'~a')"
+          expr member expr member expr member))
+
+(defun %quantity-fragment (qb expr prefix number system code)
+  (let ((tests (list (%interval-fragment
+                      (format nil "fhirabend.fhir_quantity_range(~a)" expr)
+                      prefix "fhirabend.fhir_number_window"
+                      (%qp qb number "text")))))
+    (when (and system (plusp (length system)))
+      (push (format nil "~a = ~a" (%quantity-member expr "system")
+                    (%qp qb system "text"))
+            tests))
+    (when (and code (plusp (length code)))
+      (let ((p (%qp qb code "text")))
+        (push (if (and system (plusp (length system)))
+                  (format nil "~a = ~a" (%quantity-member expr "code") p)
+                  (format nil "(~a = ~a OR ~a = ~a)"
+                          (%quantity-member expr "code") p
+                          (%quantity-member expr "unit") p))
+              tests)))
+    (format nil "(~{~a~^ AND ~})" (nreverse tests))))
+
+(defun %compile-quantity (qb col paths value)
+  (let* ((parts (%split-fhir-values value #\|))
+         (system (when (>= (length parts) 2) (second parts)))
+         (code (when (>= (length parts) 3) (third parts))))
+    (multiple-value-bind (prefix number) (%value-prefix (first parts))
+      (when (equal prefix "ap")
+        (fhir-error 400 "quantity prefix ap is not supported"))
+      (unless (%numeric-token-p number)
+        (fhir-error 400 "~a is not a number" number))
+      (let ((frags '()))
+        (dolist (path paths)
+          (push (if (%single-segment-p path)
+                    ;; indexable: a GiST index over the same
+                    ;; range expression serves every prefix
+                    (%quantity-fragment qb (format nil "~a->'~a'" col path)
+                                        prefix number system code)
+                    (format nil
+                            "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                             jsonb_path_query_array(~a, '$.~a')) AS e ~
+                             WHERE ~a)"
+                            col path
+                            (%quantity-fragment qb "e.value" prefix number
+                                                system code)))
+                frags))
+        (format nil "(~{~a~^ OR ~})" (nreverse frags))))))
 
 (defun %compile-uri (qb col paths value)
   (let ((frags '()))
@@ -424,11 +476,61 @@
                     frags)))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
+(defun %compile-typed-value (qb col rtype ptype paths targets modifier value)
+  (ecase ptype
+    (:token (%compile-token qb col paths value))
+    (:string (%compile-string qb col rtype paths modifier value))
+    (:date (%compile-date qb col paths value))
+    (:number (%compile-number qb col paths value))
+    (:quantity (%compile-quantity qb col paths value))
+    (:uri (%compile-uri qb col paths value))
+    (:reference (%compile-reference qb col paths targets value))))
+
+(defun %compile-composite (qb col rtype code components value)
+  (destructuring-bind (roots comps) components
+    (let ((parts (%split-fhir-values value #\$)))
+      (unless (= (length parts) (length comps))
+        (fhir-error 400 "composite ~a takes ~d values separated by $ ~
+                         (~{~a~^$~}), got ~d"
+                    code (length comps)
+                    (mapcar #'second comps) (length parts)))
+      (format nil "(~{~a~^ OR ~})"
+              (mapcar
+               (lambda (root)
+                 (let* ((deep (plusp (length root)))
+                        (tests
+                          (mapcar
+                           (lambda (comp part)
+                             (destructuring-bind (ctype ccode cpaths) comp
+                               (let ((ptype (intern (string-upcase ctype)
+                                                    :keyword)))
+                                 (unless deep
+                                   (dolist (p cpaths)
+                                     (%note-index-candidate
+                                      (%index-candidate rtype ptype p))))
+                                 (handler-case
+                                     (%compile-typed-value
+                                      qb (if deep "e.value" col)
+                                      rtype ptype cpaths nil nil part)
+                                   (fhir-error (c)
+                                     (fhir-error 400 "composite ~a, ~
+                                                      component ~a: ~a"
+                                                 code ccode c))))))
+                           comps parts)))
+                   (if deep
+                       (format nil
+                               "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                                jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
+                                WHERE ~{~a~^ AND ~})"
+                               col root tests)
+                       (format nil "(~{~a~^ AND ~})" tests))))
+               roots)))))
+
 (defun %compile-simple-clause (qb col rtype code modifier value)
   (let ((entry (%search-param rtype code)))
     (unless entry
       (fhir-error 400 "unknown search parameter ~a for ~a" code rtype))
-    (destructuring-bind (ptype paths targets) entry
+    (destructuring-bind (ptype paths targets &optional components) entry
       (when (and modifier
                  (not (or (and (eq ptype :string)
                                (member modifier '("exact" "contains" "text")
@@ -436,8 +538,9 @@
                           (and (eq ptype :token)
                                (equal modifier "text")))))
         (fhir-error 400 "unsupported modifier :~a on ~a" modifier code))
-      ;; note the queried single-segment path for adaptive indexing
-      (unless (equal modifier "exact")
+      ;; note the queried path for adaptive indexing; a composite
+      ;; notes its components' candidates itself
+      (unless (or (equal modifier "exact") (eq ptype :composite))
         (dolist (path paths)
           (%note-index-candidate (%index-candidate rtype ptype path))))
       (let ((disjuncts
@@ -455,15 +558,12 @@
                                               (%extracted-string-text col path)
                                               one))
                                            paths)))
+                          ((eq ptype :composite)
+                           (%compile-composite qb col rtype code
+                                               components one))
                           (t
-                           (ecase ptype
-                             (:token (%compile-token qb col paths one))
-                             (:string (%compile-string qb col rtype paths
-                                                       modifier one))
-                             (:date (%compile-date qb col paths one))
-                             (:number (%compile-number qb col paths one))
-                             (:uri (%compile-uri qb col paths one))
-                             (:reference (%compile-reference qb col paths targets one))))))
+                           (%compile-typed-value qb col rtype ptype paths
+                                                 targets modifier one))))
                       (%split-fhir-values value #\,))))
         (format nil "(~{~a~^ OR ~})" disjuncts)))))
 
@@ -480,8 +580,8 @@
     (unless (and entry (eq (first entry) :reference))
       (fhir-error 400 "~a is not a reference search parameter of ~a"
                   ref-code rtype))
-    (destructuring-bind (ptype ref-paths targets) entry
-      (declare (ignore ptype))
+    (destructuring-bind (ptype ref-paths targets &optional components) entry
+      (declare (ignore ptype components))
       (let* ((candidates
                (remove-if-not
                 (lambda (target)

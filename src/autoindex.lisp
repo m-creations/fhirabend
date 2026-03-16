@@ -74,7 +74,16 @@
           (:number
            (cand "num"
                  (format nil "(((j->>'~a')::numeric))" path)
-                 (format nil "(j->>'~a'::text)" path))))))))
+                 (format nil "(j->>'~a'::text)" path)))
+          (:quantity
+           ;; the interval the stored quantity spans, compared as a range
+           (cand "qrange"
+                 (format nil "USING gist (fhirabend.fhir_quantity_range(j->'~a'))"
+                         path)
+                 (format nil "fhirabend.fhir_quantity_range((j->'~a'::text))"
+                         path)))
+          ;; a composite notes its candidates through its components' types
+          (:composite nil))))))
 
 (defun %content-candidate (rtype)
   (let ((table (gethash rtype *resource-types*)))
