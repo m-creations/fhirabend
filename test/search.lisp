@@ -467,6 +467,202 @@
                                             subject=Patient/~a&date=~a"
                                        pid value)))
                          "Observation date=~a" value)))))))
+
+(deftest test-end-to-end-quantity-value ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Qty~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (value
+                     '("\"valueQuantity\":{\"value\":170,\"unit\":\"cm\",\"system\":\"http://unitsofmeasure.org\",\"code\":\"cm\"}"
+                       "\"valueQuantity\":{\"value\":170.4,\"unit\":\"cm\",\"system\":\"http://unitsofmeasure.org\",\"code\":\"cm\"}"
+                       "\"valueQuantity\":{\"value\":60,\"unit\":\"kg\",\"system\":\"http://unitsofmeasure.org\",\"code\":\"kg\"}"
+                       "\"valueString\":\"no number here\""
+                       "\"valueQuantity\":{\"value\":100,\"unit\":\"mmHg\",\"system\":\"http://unitsofmeasure.org\",\"code\":\"mm[Hg]\"}"
+                       ;; a SampledData is not a comparable value: it matches nothing
+                       "\"valueSampledData\":{\"origin\":{\"value\":170,\"unit\":\"cm\"},\"period\":1,\"dimensions\":1,\"data\":\"170 171\"}"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Observation"
+                          (format nil "{\"resourceType\":\"Observation\",~
+                                       \"status\":\"final\",~
+                                       \"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8302-2\"}]},~
+                                       \"subject\":{\"reference\":\"Patient/~a\"},~
+                                       ~a}"
+                                  pid value)))))
+            (loop for (value expected)
+                    in '(("170" 2) ("eq170" 2) ("eq170.0" 0) ("ne170" 2)
+                         ("gt170" 0) ("gt100" 2) ("lt170" 2)
+                         ("ge170" 2) ("le170" 4)
+                         ("sa170" 0) ("sa100" 2) ("eb100" 1)
+                         ;; the unit, compared and never converted
+                         ("170|http://unitsofmeasure.org|cm" 2)
+                         ("170|http://unitsofmeasure.org|kg" 0)
+                         ("170||cm" 2) ("60||kg" 1)
+                         ("100||mmHg" 1) ("100||mm[Hg]" 1)
+                         ("100|http://unitsofmeasure.org|mmHg" 0)
+                         ("gt100|http://unitsofmeasure.org|cm" 2))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Observation?~
+                                            subject=Patient/~a&~
+                                            value-quantity=~a"
+                                       pid (url-encode value))))
+                         "value-quantity=~a" value))
+            ;; ap is the one prefix nothing compiles, here as for a date
+            (is (= 400 (curl-rest
+                        "GET"
+                        (format nil "/fhir/Observation?subject=Patient/~a&~
+                                     value-quantity=ap170" pid))))
+            (is (= 400 (curl-rest
+                        "GET"
+                        (format nil "/fhir/Observation?subject=Patient/~a&~
+                                     value-quantity=nonumber" pid)))))))))
+
+(deftest test-end-to-end-quantity-component ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Cmp~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (value
+                     '("\"valueQuantity\":{\"value\":120,\"unit\":\"/min\"}"
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":120,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":80,\"unit\":\"mm[Hg]\"}}]"
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":160,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":95,\"unit\":\"mm[Hg]\"}}]"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Observation"
+                          (format nil "{\"resourceType\":\"Observation\",~
+                                       \"status\":\"final\",~
+                                       \"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},~
+                                       \"subject\":{\"reference\":\"Patient/~a\"},~
+                                       ~a}"
+                                  pid value)))))
+            (loop for (param value expected)
+                    in '(("value-quantity" "gt100" 1)
+                         ("component-value-quantity" "gt100" 2)
+                         ("combo-value-quantity" "gt100" 3)
+                         ("value-quantity" "gt130" 0)
+                         ("component-value-quantity" "gt130" 1)
+                         ("combo-value-quantity" "gt130" 1)
+                         ("component-value-quantity" "lt90" 1)
+                         ("combo-value-quantity" "eq120" 2)
+                         ("component-value-quantity" "gt100||mm[Hg]" 2)
+                         ("component-value-quantity" "gt100||/min" 0))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Observation?~
+                                            subject=Patient/~a&~a=~a"
+                                       pid param (url-encode value))))
+                         "~a=~a" param value)))))))
+
+(deftest test-end-to-end-quantity-range ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Rng~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (onset
+                     '("\"onsetAge\":{\"value\":40,\"unit\":\"a\",\"system\":\"http://unitsofmeasure.org\",\"code\":\"a\"}"
+                       "\"onsetRange\":{\"low\":{\"value\":30,\"unit\":\"a\"},\"high\":{\"value\":60,\"unit\":\"a\"}}"
+                       "\"onsetRange\":{\"high\":{\"value\":10,\"unit\":\"a\"}}"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Condition"
+                          (format nil "{\"resourceType\":\"Condition\",~
+                                       \"subject\":{\"reference\":\"Patient/~a\"},~
+                                       ~a}"
+                                  pid onset)))))
+            (loop for (value expected)
+                    in '(("eq40" 1) ("eq45" 0) ("gt50" 1) ("lt20" 1)
+                         ("ge30" 2) ("le10" 1) ("sa65" 0) ("eb5" 0)
+                         ("40|http://unitsofmeasure.org|a" 1))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Condition?~
+                                            subject=Patient/~a&onset-age=~a"
+                                       pid (url-encode value))))
+                         "onset-age=~a" value)))))))
+
+(deftest test-end-to-end-composite ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
+      (let ((fam (format nil "Cps~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (spec
+                     '("\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8867-4\"}]},\"valueQuantity\":{\"value\":110,\"unit\":\"/min\"}"
+                       "\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":120,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":80,\"unit\":\"mm[Hg]\"}}]"
+                       "\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":90,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":130,\"unit\":\"mm[Hg]\"}}]"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Observation"
+                          (format nil "{\"resourceType\":\"Observation\",~
+                                       \"status\":\"final\",~
+                                       \"subject\":{\"reference\":\"Patient/~a\"},~
+                                       ~a}"
+                                  pid spec)))))
+            (loop for (param value expected)
+                    in '(("code-value-quantity" "8867-4$gt100" 1)
+                         ("code-value-quantity" "8867-4$gt120" 0)
+                         ("code-value-quantity" "8867-4$lt120" 1)
+                         ;; a component code is not a top-level code
+                         ("code-value-quantity" "8480-6$gt100" 0)
+                         ("code-value-quantity"
+                          "http://loinc.org|8867-4$gt100" 1)
+                         ;; per-instance rule: 8480-6=90 beside 8462-4=130 has the code and
+                         ;; a value above 100, and must not match
+                         ("component-code-value-quantity" "8480-6$gt100" 1)
+                         ("component-code-value-quantity" "8462-4$gt100" 1)
+                         ("component-code-value-quantity" "8480-6$lt100" 1)
+                         ("component-code-value-quantity" "8462-4$lt100" 1)
+                         ("component-code-value-quantity" "8480-6$gt140" 0)
+                         ("component-code-value-quantity"
+                          "http://loinc.org|8480-6$gt100" 1)
+                         ;; the combo spans both places
+                         ("combo-code-value-quantity" "8867-4$gt100" 1)
+                         ("combo-code-value-quantity" "8480-6$gt100" 1)
+                         ("combo-code-value-quantity" "8462-4$gt100" 1)
+                         ("combo-code-value-quantity" "8480-6$gt140" 0))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Observation?~
+                                            subject=Patient/~a&~a=~a"
+                                       pid param (url-encode value))))
+                         "~a=~a" param value))
+            ;; a malformed value names the component it could not read
+            (multiple-value-bind (status body)
+                (curl-rest "GET"
+                           (format nil "/fhir/Observation?~
+                                        subject=Patient/~a&~
+                                        code-value-quantity=8867-4" pid))
+              (is (= 400 status))
+              (is (search "code-value-quantity" body)))
+            (multiple-value-bind (status body)
+                (curl-rest "GET"
+                           (format nil "/fhir/Observation?~
+                                        subject=Patient/~a&~
+                                        component-code-value-quantity=~
+                                        8480-6%24gtx" pid))
+              (is (= 400 status))
+              (is (search "component-value-quantity" body))))))))
 (deftest test-end-to-end-uri-search ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
