@@ -61,12 +61,27 @@
         finally (return n)))
 
 (defun fetch-json-string (key response-body)
-  (let* ((marker (format nil "\"~a\":\"" key))
+  (let* ((marker (format nil "\"~a\":" key))
          (start (search marker response-body)))
     (when start
-      (let ((vstart (+ start (length marker))))
-        (subseq response-body vstart
-                (position #\" response-body :start vstart))))))
+      (let ((vstart (position #\" response-body
+                              :start (+ start (length marker)))))
+        (when vstart
+          (subseq response-body (1+ vstart)
+                  (position #\" response-body :start (1+ vstart))))))))
+
+(defun blank-json-string (key text)
+  (let ((marker (format nil "\"~a\":" key)))
+    (with-output-to-string (s)
+      (loop with start = 0
+            for pos = (search marker text :start2 start)
+            while pos
+            do (let* ((vstart (position #\" text
+                                        :start (+ pos (length marker))))
+                      (vend (position #\" text :start (1+ vstart))))
+                 (write-string text s :start start :end (1+ vstart))
+                 (setf start vend))
+            finally (write-string text s :start start)))))
 
 (defun response-locations (response-body)
   (loop with results = '() with start = 0

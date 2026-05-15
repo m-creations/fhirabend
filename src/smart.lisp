@@ -73,7 +73,7 @@
       (cl-sesame:verify-jwt token key
                             :issuer (gethash "issuer" auth)
                             :audience (or (gethash "audience" auth)
-                                          *public-url*)
+                                          (tenant-base-url *tenant*))
                             :skew *jwt-clock-skew*))))
 
 (defun %jwt-sweep (tenant)

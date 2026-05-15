@@ -11,7 +11,8 @@
         (multiple-value-bind (status body)
             (post-string "{\"resourceType\":\"Patient\",\"id\":\"p1\",\"active\":true,\"score\":0.30}")
           (is (= 201 status))
-          (is (search "\"resourceType\":\"Patient\"" body))
+          ;; the create answers the stored resource, so its text is PostgreSQL's
+          (is (search "\"resourceType\": \"Patient\"" body))
           (let ((id (fetch-json-string "id" body)))
             (is (= 36 (length id)))    ; server-assigned v4 uuid
             (postmodern:with-connection fhirabend:*db-spec*

@@ -2175,6 +2175,10 @@
              (fhir-error 409 "~a is being modified concurrently; ~
                               retry the append" url))))
 
+(defun %add-concept-body (id)
+  (format nil "{\"id\":\"~a\",\"resourceType\":\"CodeSystem\"}"
+          (%json-escape id)))
+
 (defun %add-concept-attempt (url version code display designations)
   (multiple-value-bind (id row-version stored)
       (postmodern:with-connection *db-spec*
@@ -2214,8 +2218,7 @@
         (return-from %add-concept-attempt
           (list :status 200 :reason "OK"
                 :headers *fhir-content-type*
-                :body (format nil "{\"id\":\"~a\",\"resourceType\":\"CodeSystem\"}"
-                              (%json-escape id)))))
+                :body (%add-concept-body id))))
       (let ((concept (%obj "code" code "display" display)))
         (when designations
           (setf (gethash "designation" concept)
@@ -2229,9 +2232,13 @@
               ;; a CodeSystem with no concepts yet: the append creates the array
               (jaysimd:json-set root "concept" (vector concept)))))
       (handler-case
-          (prog1 (let ((*request-if-match* (format nil "~d" row-version)))
-                   (%gated-update "CodeSystem" id
-                                  (jaysimd:serialize doc)))
+          (prog1 (let ((*request-if-match* (format nil "~d" row-version))
+                       ;; the append answers the identifier, not the whole CodeSystem
+                       (*request-prefer* "return=minimal"))
+                   (let ((answer (%gated-update "CodeSystem" id
+                                                (jaysimd:serialize doc))))
+                     (setf (getf answer :body) (%add-concept-body id))
+                     answer))
             (%record-append (format nil "CodeSystem/~a" id)
                             url code display))
         (fhir-error (c)

@@ -401,12 +401,18 @@
         (%build-workflow-registry)))))
 
 (defun %ingest-resource (doc root rtype &key committed)
-  (let ((table (%resource-table rtype))
-        (plan (%rbac-plan rtype))
-        (id (%v4-uuid))
-        (idmap (make-hash-table :test #'equal))
-        (unresolved (make-hash-table :test #'equal))
-        (claims (list '())))
+  (let* ((table (%resource-table rtype))
+         (plan (%rbac-plan rtype))
+         (id (%v4-uuid))
+         (idmap (make-hash-table :test #'equal))
+         (unresolved (make-hash-table :test #'equal))
+         (claims (list '()))
+         ;; the response body comes from the INSERT itself when the caller
+         ;; wants the representation; an internal ingest asks for none
+         (returning (and (not committed)
+                         (eq :representation (%return-preference))
+                         "j::text"))
+         (stored nil))
     (%rbac-require plan :create rtype)
     (%rbac-validate-write plan rtype root)
     (jaysimd:json-set root "id" id)
@@ -425,10 +431,14 @@
                           meta)))
     (flet ((store ()
              (%check-external-references unresolved (car claims))
-             (postmodern:query
-              (format nil "INSERT INTO ~a (id, j) ~
-                           VALUES ($1, binary_jsonb($2))" (%qtable table))
-              id (jaysimd:serialize-jsonb doc))
+             (let ((sql (format nil "INSERT INTO ~a (id, j) ~
+                                     VALUES ($1, binary_jsonb($2))~
+                                     ~@[ RETURNING ~a~]"
+                                (%qtable table) returning))
+                   (datum (jaysimd:serialize-jsonb doc)))
+               (if returning
+                   (setf stored (postmodern:query sql id datum :single))
+                   (postmodern:query sql id datum)))
              ;; a scoped create grant only covers rows inside its scope
              (%rbac-check-scope plan :create rtype table id)
              ;; trigger matching runs inside the write transaction, so an event
@@ -439,7 +449,7 @@
           (postmodern:with-connection *db-spec*
             (postmodern:with-transaction () (store)))))
     (%note-writes (%qtable table) 1)
-    id))
+    (values id stored)))
 
 (defun ingest (body)
   (let* ((doc (jaysimd:parse-document body))
@@ -456,7 +466,9 @@
           (let ((override (%guard-workflow-parsed rtype root)))
             (%maybe-validate-parsed rtype root)
             (multiple-value-prog1
-                (values :resource rtype (%ingest-resource doc root rtype))
+                (multiple-value-bind (id representation)
+                    (%ingest-resource doc root rtype)
+                  (values :resource rtype id representation))
               (%after-terminology-write rtype body nil)
               (%after-workflow-write rtype override)))))))
 
@@ -487,18 +499,30 @@
 (defun %etag (version)
   (cons "ETag" (format nil "W/\"~d\"" version)))
 
-(defun %created-response (rtype id)
+(defun %return-preference ()
+  (let ((prefer (and *request-prefer* (string-downcase *request-prefer*))))
+    (cond ((null prefer) :representation)
+          ((search "return=minimal" prefer) :minimal)
+          ((search "return=operationoutcome" prefer) :outcome)
+          (t :representation))))
+
+(defun %write-body (representation)
+  (ecase (%return-preference)
+    (:representation (or representation ""))
+    (:minimal "")
+    (:outcome (%json-string (%operation-outcome nil)))))
+
+(defun %created-response (rtype id &optional representation)
   (list :status 201 :reason "Created"
         :headers (list* (cons "Location"
                               (format nil "~a/~a/~a" *public-url*
                                       rtype id))
                         (%etag 1)
                         *fhir-content-type*)
-        :body (format nil "{\"id\":\"~a\",\"resourceType\":\"~a\"}"
-                      id (%json-escape rtype))))
+        :body (%write-body representation)))
 
 (defun %rest-post-base (body)
-  (multiple-value-bind (kind a b) (ingest body)
+  (multiple-value-bind (kind a b c) (ingest body)
     (ecase kind
       (:bundle
        ;; FHIR transaction: 200 OK with a transaction-response bundle;
@@ -506,7 +530,7 @@
        (list :status 200 :reason "OK"
              :headers *fhir-content-type*
              :body (%transaction-response a)))
-      (:resource (%created-response a b)))))
+      (:resource (%created-response a b c)))))
 
 (defun %rest-create (rtype body)
   (%resource-table rtype)
@@ -516,7 +540,9 @@
     (unless (equal body-type rtype)
       (fhir-error 400 "resourceType ~a does not match URL type ~a"
                   body-type rtype))
-    (%created-response rtype (%ingest-resource doc root rtype))))
+    (multiple-value-bind (id representation)
+        (%ingest-resource doc root rtype)
+      (%created-response rtype id representation))))
 
 (defun %checked-target (rtype id)
   (let ((table (gethash rtype *resource-types*)))
@@ -588,15 +614,18 @@
                (datum-ph (%qp qb (jaysimd:serialize-jsonb doc) "bytea"))
                ;; the scope gates the row as stored (pre-update state)
                (scope (%rbac-scope-clause plan :update rtype qb "r.j"))
+               ;; the representation comes out of the UPDATE itself, version stamped
+               (returning (and (eq :representation (%return-preference))
+                               "r.j::text"))
                (rows (%dynamic-query
                       (format nil "UPDATE ~a r ~
                                    SET j = binary_jsonb(~a), ~
                                        version = version + 1 ~
                                    WHERE r.id = ~a ~
                                    ~@[AND r.version = ~d ~]~@[AND ~a ~]~
-                                   RETURNING r.version"
+                                   RETURNING r.version~@[, ~a~]"
                               (%qtable table) datum-ph id-ph expected
-                              scope)
+                              scope returning)
                       (nreverse (%qb-params qb)))))
           (unless rows
             (if (and expected
@@ -618,9 +647,7 @@
           (list :status 200 :reason "OK"
                 :headers (list* (%etag (first (first rows)))
                                 *fhir-content-type*)
-                :body (format nil
-                              "{\"id\":\"~a\",\"resourceType\":\"~a\"}"
-                              id (%json-escape rtype))))))))
+                :body (%write-body (second (first rows)))))))))
 
 (defun %rest-delete (rtype id)
   (let ((table (%checked-target rtype id))
@@ -1079,8 +1106,12 @@
                                (*request-token*
                                  (%bearer-token authorization)))
                            (with-tenant (tenant)
-                             (%dispatch-rest method rtype id sub
-                                             body query))))))
+                             ;; every URL in this response is built on the base the request came
+                             ;; in on, tenant segment included
+                             (let ((*public-url*
+                                     (%request-base-url prefix)))
+                               (%dispatch-rest method rtype id sub
+                                               body query)))))))
                   (fhir-error (c)
                     (%error-plist (fhir-error-status c)
                                   (princ-to-string c)))

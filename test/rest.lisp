@@ -69,13 +69,18 @@
           ;; a create's third value is the created version
           (is (equal "W/\"1\"" etag))
           (let ((id (fetch-json-string "id" body)))
+            ;; the create answers the stored resource, version and all
+            (is (search "\"versionId\": \"1\"" body))
+            (is (search "Facadewrite" body))
             (multiple-value-bind (http-status http-body)
                 (curl-rest "POST" "/fhir/Patient" json)
               (is (= 201 http-status))
-              (is (equal http-body
-                         (replace (copy-seq body)
-                                  (fetch-json-string "id" http-body)
-                                  :start1 (search id body)))))
+              (is (equal (blank-json-string "lastUpdated" http-body)
+                         (blank-json-string
+                          "lastUpdated"
+                          (replace (copy-seq body)
+                                   (fetch-json-string "id" http-body)
+                                   :start1 (search id body))))))
             ;; the row is stored, and the facade read of it is the
             ;; same text GET answers
             (multiple-value-bind (rstatus rbody)
@@ -101,11 +106,17 @@
                                        :if-match etag)
               (is (= 200 status))
               (is (equal "W/\"2\"" new-etag))
-              (is (equal body
-                         (nth-value 1 (curl-rest
-                                       "PUT"
-                                       (format nil "/fhir/Patient/~a" id)
-                                       updated)))))
+              (is (search "\"versionId\": \"2\"" body))
+              (is (equal (blank-json-string
+                          "versionId" (blank-json-string "lastUpdated" body))
+                         (blank-json-string
+                          "versionId"
+                          (blank-json-string
+                           "lastUpdated"
+                           (nth-value 1 (curl-rest
+                                         "PUT"
+                                         (format nil "/fhir/Patient/~a" id)
+                                         updated)))))))
             (is (search "Facadekept"
                         (nth-value 1 (fhirabend:fhir-read "Patient" id))))))
         ;; octets where text is
@@ -468,6 +479,9 @@
                        "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Rest\"}]}")
           (is (= 201 status))
           (is (search (format nil "Location: ~a/Patient/" fhirabend:*public-url*) headers))
+          ;; no Prefer: the stored resource, stamps and all
+          (is (search "\"family\": \"Rest\"" body))
+          (is (search "\"versionId\": \"1\"" body))
           (let ((id (fetch-json-string "id" body)))
             ;; read: canonical jsonb text + ETag
             (multiple-value-bind (status body headers)
@@ -480,9 +494,10 @@
             (multiple-value-bind (status body headers)
                 (curl-rest "PUT" (format nil "/fhir/Patient/~a" id)
                            "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Rested\"}]}")
-              (declare (ignore body))
               (is (= 200 status))
-              (is (search "W/\"2\"" headers)))
+              (is (search "W/\"2\"" headers))
+              (is (search "\"family\": \"Rested\"" body))
+              (is (search "\"versionId\": \"2\"" body)))
             (postmodern:with-connection fhirabend:*db-spec*
               (is (equal "Rested"
                          (postmodern:query
@@ -511,6 +526,73 @@
         ;; unknown type segment
         (is (= 404 (curl-rest "GET"
                               "/fhir/NotAThing/00000000-0000-4000-8000-000000000000"))))))
+
+(deftest test-end-to-end-prefer-return ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((patient "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Preferred\"}]}")
+            (tenant-location (format nil "Location: http://localhost:~d/r4/fhir/Patient/"
+                                     *test-port*)))
+        (ensure-server)
+        ;; no Prefer at all: the stored resource, and a Location
+        ;; carrying the tenant segment the request came in on
+        (multiple-value-bind (status body headers)
+            (curl-rest "POST" "/r4/fhir/Patient" patient)
+          (is (= 201 status))
+          (is (search tenant-location headers))
+          (is (search "W/\"1\"" headers))
+          (is (search "application/fhir+json" headers))
+          (is (search "\"family\": \"Preferred\"" body))
+          (is (search "\"versionId\": \"1\"" body))
+          (is (search "\"lastUpdated\"" body))
+          (let ((id (fetch-json-string "id" body)))
+            (is (= 36 (length id)))
+            ;; the create body is the read body, byte for byte
+            (is (equal body
+                       (nth-value 1 (curl-rest
+                                     "GET"
+                                     (format nil "/r4/fhir/Patient/~a" id)))))
+            ;; an update asking for the representation answers the
+            ;; updated resource at its new version
+            (multiple-value-bind (status body headers)
+                (curl-rest "PUT" (format nil "/r4/fhir/Patient/~a" id)
+                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Preferredagain\"}]}"
+                           '("Prefer: return=representation"))
+              (is (= 200 status))
+              (is (search "W/\"2\"" headers))
+              (is (search "\"family\": \"Preferredagain\"" body))
+              (is (search "\"versionId\": \"2\"" body)))
+            ;; and one asking for none answers none
+            (multiple-value-bind (status body headers)
+                (curl-rest "PUT" (format nil "/r4/fhir/Patient/~a" id)
+                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Preferredthrice\"}]}"
+                           '("Prefer: return=minimal"))
+              (is (= 200 status))
+              (is (equal "" body))
+              (is (search "W/\"3\"" headers)))))
+        ;; return=minimal: no body, same status and headers
+        (multiple-value-bind (status body headers)
+            (curl-rest "POST" "/r4/fhir/Patient" patient
+                       '("Prefer: return=minimal"))
+          (is (= 201 status))
+          (is (equal "" body))
+          (is (search tenant-location headers))
+          (is (search "W/\"1\"" headers)))
+        ;; return=OperationOutcome: the outcome of the write
+        (multiple-value-bind (status body headers)
+            (curl-rest "POST" "/r4/fhir/Patient" patient
+                       '("Prefer: return=OperationOutcome"))
+          (is (= 201 status))
+          (is (search tenant-location headers))
+          (is (search "\"resourceType\":\"OperationOutcome\"" body))
+          (is (search "\"severity\":\"information\"" body)))
+        ;; a value the specification does not define is a preference,
+        ;; not a refusal: the default answers it
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/r4/fhir/Patient" patient
+                       '("Prefer: return=nonsense"))
+          (is (= 201 status))
+          (is (search "\"family\": \"Preferred\"" body))))))
 
 (deftest test-end-to-end-history ()
   (if (not (db-available-p))
