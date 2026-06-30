@@ -29,6 +29,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "tenancy")
                ;; canonical identity and version resolution
                (:file "canonical")
+               ;; metric registry and exposition, used by the dispatcher
+               (:file "metrics")
                (:file "fhirabend")
                (:file "textquery")
                (:file "search")
@@ -79,6 +81,7 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                (:file "sdc")
                (:file "tenancy")
                (:file "validate")
-               (:file "workflow"))
+               (:file "workflow")
+               (:file "metrics"))
   :perform (test-op (op c)
              (uiop:symbol-call '#:fhirabend/test '#:run-tests)))

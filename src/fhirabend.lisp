@@ -1075,57 +1075,82 @@
          (lambda ()
            ;; worker thread: resolve tenant, parse path, run the interaction.
            ;; Tenant and CORS resolve first so error responses carry CORS headers.
-           (multiple-value-bind (tenant prefix)
-               (%resolve-tenant-prefix path)
-             (let ((cors (when (and tenant
-                                    ;; OPTIONS responses carry the full preflight header set already;
-                                    ;; a second Allow-Origin would be rejected by browsers
-                                    (not (equal method "OPTIONS")))
-                           (let ((*tenant* tenant))
-                             (%cors-headers origin)))))
-               (%with-headers
-                cors
-                (handler-case
-                    (cond
-                      ((null tenant)
-                       (fhir-error 404 "no such endpoint"))
-                      ;; CORS preflight, answered before dispatch: no auth, no body
-                      ((equal method "OPTIONS")
-                       (list :status 204 :reason "No Content"
-                             :headers (let ((*tenant* tenant))
-                                        (%cors-headers
-                                         origin :preflight t))
-                             :body ""))
-                      (t
-                       (multiple-value-bind (rtype id sub)
-                           (%parse-fhir-path path prefix)
-                         (let ((*request-if-match* if-match)
-                               (*request-prefer* prefer)
-                               (*request-upload* body)
-                               (*request-authorization* authorization)
-                               (*request-token*
-                                 (%bearer-token authorization)))
-                           (with-tenant (tenant)
-                             ;; every URL in this response is built on the base the request came
-                             ;; in on, tenant segment included
-                             (let ((*public-url*
-                                     (%request-base-url prefix)))
-                               (%dispatch-rest method rtype id sub
-                                               body query)))))))
-                  (fhir-error (c)
-                    (%error-plist (fhir-error-status c)
-                                  (princ-to-string c)))
-                  (jaysimd:json-parse-error (c)
-                    (%error-plist 400 (princ-to-string c)))
-                  (cl-postgres-error:unique-violation (c)
-                    ;; the unique index on (url, version) answers a duplicate canonical
-                    ;; with a 409
-                    (let ((message (princ-to-string c)))
-                      (if (search "_canonical_uniq" message)
-                          (%error-plist 409 "a resource with this canonical url and version already exists")
-                          (%error-plist 400 message))))
-                  (error (c)
-                    (%error-plist 400 (princ-to-string c))))))))
+           (if (and (equal method "GET") (equal path "/metrics"))
+               ;; server-level, outside every tenant prefix and not counted in the
+               ;; HTTP metrics; runs on a worker, since it walks /proc
+               (%metrics-response authorization)
+               (multiple-value-bind (tenant prefix)
+                   (%resolve-tenant-prefix path)
+                 (let ((cors (when (and tenant
+                                        ;; OPTIONS responses carry the full preflight header set already;
+                                        ;; a second Allow-Origin would be rejected by browsers
+                                        (not (equal method "OPTIONS")))
+                               (let ((*tenant* tenant))
+                                 (%cors-headers origin))))
+                       ;; the request is timed from here, where the tenant is known; the
+                       ;; route is set once the path is parsed
+                       (tenant-label (if tenant (tenant-name tenant) "-"))
+                       (start (get-internal-real-time))
+                       (*metrics-route* "other"))
+                   (%http-in-flight tenant-label 1)
+                   (unwind-protect
+                        (let ((plist
+                                (%with-headers
+                                 cors
+                                 (handler-case
+                                     (cond
+                                       ((null tenant)
+                                        (fhir-error 404 "no such endpoint"))
+                                       ;; CORS preflight, answered before dispatch: no auth, no body
+                                       ((equal method "OPTIONS")
+                                        (list :status 204 :reason "No Content"
+                                              :headers (let ((*tenant* tenant))
+                                                         (%cors-headers
+                                                          origin :preflight t))
+                                              :body ""))
+                                       (t
+                                        (multiple-value-bind (rtype id sub)
+                                            (%parse-fhir-path path prefix)
+                                          (let ((*request-if-match* if-match)
+                                                (*request-prefer* prefer)
+                                                (*request-upload* body)
+                                                (*request-authorization* authorization)
+                                                (*request-token*
+                                                  (%bearer-token authorization)))
+                                            (with-tenant (tenant)
+                                              ;; every URL in this response is built on the base the request came
+                                              ;; in on, tenant segment included
+                                              (let ((*public-url*
+                                                      (%request-base-url prefix)))
+                                                ;; the route label, classified inside the tenant whose registry says
+                                                ;; what a resource type is
+                                                (setf *metrics-route*
+                                                      (%interaction-route
+                                                       method rtype id sub))
+                                                (%dispatch-rest method rtype id sub
+                                                                body query)))))))
+                                   (fhir-error (c)
+                                     (%error-plist (fhir-error-status c)
+                                                   (princ-to-string c)))
+                                   (jaysimd:json-parse-error (c)
+                                     (%error-plist 400 (princ-to-string c)))
+                                   (cl-postgres-error:unique-violation (c)
+                                     ;; the unique index on (url, version) answers a duplicate canonical
+                                     ;; with a 409
+                                     (let ((message (princ-to-string c)))
+                                       (if (search "_canonical_uniq" message)
+                                           (%error-plist 409 "a resource with this canonical url and version already exists")
+                                           (%error-plist 400 message))))
+                                   (error (c)
+                                     (%error-plist 400 (princ-to-string c)))))))
+                          ;; error responses and 404s are requests too
+                          (%http-observed tenant-label method *metrics-route*
+                                          (getf plist :status)
+                                          (%elapsed-microseconds start)
+                                          (length body)
+                                          (length (getf plist :body)))
+                          plist)
+                     (%http-in-flight tenant-label -1))))))
          #'%complete-plist)))))
 
 (defstruct (%change-sub (:constructor %make-change-sub)
@@ -1454,6 +1479,10 @@
   ;; FHIRABEND_RBAC makes access tokens required
   (when (uiop:getenv "FHIRABEND_RBAC")
     (setf *rbac* t))
+  ;; GET /metrics is open unless FHIRABEND_METRICS_TOKEN is set
+  (let ((token (uiop:getenv "FHIRABEND_METRICS_TOKEN")))
+    (when (and token (plusp (length token)))
+      (setf *metrics-token* token)))
   ;; FHIRABEND_GATE_STATS: report the gate counters periodically; the
   ;; value is the interval in seconds
   (let ((gate-stats (uiop:getenv "FHIRABEND_GATE_STATS")))
