@@ -126,11 +126,16 @@
                          previous (%type-name (metric-type metric))))
                (%render-metric out metric)))
     (%render-process out)
-    (%render-runtime out)))
+    (%render-runtime out)
+    (%render-domain out)))
+
+(defun %emit-family (out name type help samples)
+  (format out "# HELP ~a ~a~%# TYPE ~a ~a~%" name help name type)
+  (loop for (labels . value) in samples
+        do (format out "~a~a ~a~%" name (%label-string labels) value)))
 
 (defun %emit (out name type help value &optional labels)
-  (format out "# HELP ~a ~a~%# TYPE ~a ~a~%~a~a ~a~%"
-          name help name type name (%label-string labels) value))
+  (%emit-family out name type help (list (cons labels value))))
 
 (defun %proc-stat-fields ()
   (let ((line (ignore-errors
@@ -195,11 +200,12 @@
 (pushnew '%note-gc sb-ext:*after-gc-hooks*)
 
 (defun %render-runtime (out)
-  (format out "# HELP sbcl_dynamic_space_bytes The dynamic space, used and total.~%~
-               # TYPE sbcl_dynamic_space_bytes gauge~%~
-               sbcl_dynamic_space_bytes{state=\"used\"} ~d~%~
-               sbcl_dynamic_space_bytes{state=\"total\"} ~d~%"
-          (sb-kernel:dynamic-usage) (sb-ext:dynamic-space-size))
+  (%emit-family out "sbcl_dynamic_space_bytes" "gauge"
+                "The dynamic space, used and total."
+                (list (cons (list (cons "state" "used"))
+                            (sb-kernel:dynamic-usage))
+                      (cons (list (cons "state" "total"))
+                            (sb-ext:dynamic-space-size))))
   (%emit out "sbcl_gc_runs_total" "counter"
          "Garbage collections since start." *gc-runs*)
   (%emit out "sbcl_gc_seconds_total" "counter"
@@ -257,6 +263,93 @@
             "Request body octets." size-labels request-bytes)
     (%count "fhirabend_http_response_size_bytes_total"
             "Response body octets." size-labels response-bytes)))
+
+(defun %pool-idle ()
+  (let ((idle 0))
+    (postmodern::with-pool-lock
+      (maphash (lambda (key connections)
+                 (declare (ignore key))
+                 (incf idle (length connections)))
+               postmodern::*connection-pools*))
+    idle))
+
+(defun %pool-busy ()
+  (count-if (lambda (thread)
+              (typep (sb-thread:symbol-value-in-thread
+                      'postmodern:*database* thread nil)
+                     'postmodern::pooled-database-connection))
+            (sb-thread:list-all-threads)))
+
+(defvar *workers* 0)
+
+(defun %autoindex-by-schema ()
+  (let ((counts (make-hash-table :test #'equal)))
+    (dolist (key (getf (auto-index-report) :created) counts)
+      (let ((dot (position #\. key)))
+        (when dot
+          (incf (gethash (subseq key 0 dot) counts 0)))))))
+
+(defvar *terminology-compile-seconds*
+  (make-hash-table :test #'equal :synchronized t))
+
+(defun %note-terminology-compile (tenant seconds)
+  (setf (gethash tenant *terminology-compile-seconds*) seconds))
+
+(defun %render-domain (out)
+  (%emit-family out "fhirabend_db_pool_connections" "gauge"
+                "Pooled database connections, borrowed and idle."
+                (list (cons (list (cons "state" "busy")) (%pool-busy))
+                      (cons (list (cons "state" "idle")) (%pool-idle))))
+  (%emit out "fhirabend_db_pool_max_connections" "gauge"
+         "The connection-pool ceiling, 0 when unbounded."
+         (or postmodern:*max-pool-size* 0))
+  (%emit out "fhirabend_workers" "gauge"
+         "Worker threads the server asked hclo for." *workers*)
+  (let ((created (%autoindex-by-schema))
+        (concepts '()) (compiles '()) (indexes '()))
+    (loop for tenant being the hash-values of *tenants*
+          for labels = (list (cons "tenant" (tenant-name tenant)))
+          for index = (tenant-term-index tenant)
+          do (push (cons labels (if index (term-index-live index) 0))
+                   concepts)
+             (let ((seconds (gethash (tenant-name tenant)
+                                     *terminology-compile-seconds*)))
+               (when seconds
+                 (push (cons labels (format nil "~,6f" seconds)) compiles)))
+             (push (cons labels (gethash (tenant-schema tenant) created 0))
+                   indexes))
+    (%emit-family out "fhirabend_terminology_concepts" "gauge"
+                  "Concepts in the tenant's compiled terminology index."
+                  concepts)
+    (%emit-family out "fhirabend_terminology_compile_seconds" "gauge"
+                  "Wall time of the tenant's last full terminology compile."
+                  compiles)
+    (%emit-family out "fhirabend_autoindex_indexes" "gauge"
+                  "Indexes the adaptive indexer has created." indexes))
+  (%render-workflow out))
+
+(defun %validation-observed (tenant tier outcome start)
+  (let ((labels (list (cons "tenant" tenant) (cons "tier" tier))))
+    (%count "fhirabend_validation_total"
+            "Resources through the write gate, by tier and outcome."
+            (append labels (list (cons "outcome" outcome))))
+    (%observe "fhirabend_validation_duration_seconds"
+              "Wall time in the write gate, in seconds."
+              labels (%elapsed-microseconds start))))
+
+(defparameter *workflow-metric-names*
+  #("conditions_matched" "events_enqueued" "events_processed"
+    "events_failed" "actions_applied" "events_skipped" "depth_capped"
+    "timers_armed" "timers_fired" "timers_orphaned"))
+
+(defun %render-workflow (out)
+  (loop for name across *workflow-metric-names*
+        for index from 0
+        do (%emit out (format nil "fhirabend_workflow_~a_total" name)
+                  "counter"
+                  (format nil "Workflow engine: ~a."
+                          (substitute #\Space #\_ name))
+                  (svref *workflow-stats* index))))
 
 (defvar *metrics-token* nil)
 

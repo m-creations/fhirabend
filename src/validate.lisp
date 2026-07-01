@@ -91,27 +91,38 @@
 (defvar *gate-stats* (vector 0 0 0 0 0 0 0 0))
 
 (defun %gate-schematicl (rtype resource)
-  (multiple-value-bind (conformant decided) (%conformant-p resource rtype)
-    (cond ((not decided) (incf (svref *gate-stats* 2)))
-          (conformant (incf (svref *gate-stats* 0)))
-          (t (incf (svref *gate-stats* 1))))
-    (when (and decided conformant)
-      (return-from %gate-schematicl))
-    (let* ((start (get-internal-real-time))
-           (errors (remove "warning" (%schematicl-violations rtype resource)
-                           :key #'second :test #'equal)))
-      (incf (svref *gate-stats* 3) (- (get-internal-real-time) start))
-      (cond
-        (errors
-         ;; fail-fast changes only how much of the result is disclosed
-         (%reject (if (%fail-fast-p) (list (first errors)) errors)))
-        ((and decided (not conformant))
-         (format *error-output*
-                 "~&[validate] ~a: compiled validator rejected a ~a the ~
-                  interpreted validator finds clean — tier disagreement, ~
-                  rejecting~%"
-                 (tenant-name *tenant*) rtype)
-         (fhir-error 422 "~a failed conformance validation" rtype))))))
+  ;; tier and outcome are decided here; the metric is recorded on
+  ;; each of the four ways out
+  (let ((gate-start (get-internal-real-time))
+        (tenant (let ((tenant (%effective-tenant)))
+                  (if tenant (tenant-name tenant) "-"))))
+    (multiple-value-bind (conformant decided) (%conformant-p resource rtype)
+      (cond ((not decided) (incf (svref *gate-stats* 2)))
+            (conformant (incf (svref *gate-stats* 0)))
+            (t (incf (svref *gate-stats* 1))))
+      (let ((tier (if decided "compiled" "interpreted")))
+        (when (and decided conformant)
+          (%validation-observed tenant tier "accepted" gate-start)
+          (return-from %gate-schematicl))
+        (let* ((start (get-internal-real-time))
+               (errors (remove "warning"
+                               (%schematicl-violations rtype resource)
+                               :key #'second :test #'equal)))
+          (incf (svref *gate-stats* 3) (- (get-internal-real-time) start))
+          (cond
+            (errors
+             ;; fail-fast changes only how much of the result is disclosed
+             (%validation-observed tenant tier "rejected" gate-start)
+             (%reject (if (%fail-fast-p) (list (first errors)) errors)))
+            ((and decided (not conformant))
+             (%validation-observed tenant tier "rejected" gate-start)
+             (format *error-output*
+                     "~&[validate] ~a: compiled validator rejected a ~a the ~
+                      interpreted validator finds clean — tier disagreement, ~
+                      rejecting~%"
+                     (tenant-name *tenant*) rtype)
+             (fhir-error 422 "~a failed conformance validation" rtype))
+            (t (%validation-observed tenant tier "accepted" gate-start))))))))
 
 (defun %maybe-validate-parsed (rtype resource)
   (when *validate-writes*

@@ -460,13 +460,21 @@
 
 (defun %compile-terminology ()
   (sb-thread:with-recursive-lock (*term-compile-lock*)
-    (loop for attempt from 1
-          do (handler-case (return (%compile-terminology-pass))
-               (term-compile-drift (c)
-                 (format t "~&[terminology] ~a - retrying on a fresh ~
-                            snapshot (attempt ~d)~%" c attempt)
-                 (finish-output)
-                 (when (= attempt 3) (error c)))))))
+    (let ((start (get-internal-real-time)))
+      (multiple-value-prog1
+          (loop for attempt from 1
+                do (handler-case (return (%compile-terminology-pass))
+                     (term-compile-drift (c)
+                       (format t "~&[terminology] ~a - retrying on a fresh ~
+                                  snapshot (attempt ~d)~%" c attempt)
+                       (finish-output)
+                       (when (= attempt 3) (error c)))))
+        ;; the compile's duration, retries included
+        (let ((tenant (%effective-tenant)))
+          (%note-terminology-compile
+           (if tenant (tenant-name tenant) "-")
+           (/ (- (get-internal-real-time) start)
+              (float internal-time-units-per-second 1.0d0))))))))
 
 (defun %compile-terminology-pass ()
   (postmodern:with-transaction (term-compile-snapshot :repeatable-read-ro)

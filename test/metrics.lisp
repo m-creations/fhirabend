@@ -33,6 +33,10 @@
                          labels))
           sum value))
 
+(defun metric-series (samples name)
+  (loop for sample in samples
+        when (equal name (first sample)) collect sample))
+
 (defun scrape (&optional token)
   (multiple-value-bind (status body)
       (curl-rest "GET" "/metrics" nil
@@ -163,3 +167,83 @@
                 (is (zerop code))
                 (unless (zerop code)
                   (warn "exposition rejected: ~a~a" output error)))))))))
+
+(deftest test-metrics-domain-families ()
+  (if (not (db-available-p))
+      (warn "fhirabend metrics test SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let* ((tenant fhirabend:*default-tenant-name*)
+               (tenant-label (list (cons "tenant" tenant)))
+               (cs-url (format nil "http://example.org/metrics-cs~d"
+                               (get-universal-time)))
+               (before (scrape))
+               (gates-before (+ (svref fhirabend::*gate-stats* 0)
+                                (svref fhirabend::*gate-stats* 1)
+                                (svref fhirabend::*gate-stats* 2))))
+          (is (= 201 (curl-rest
+                      "POST" "/fhir/CodeSystem"
+                      (format nil "{\"resourceType\":\"CodeSystem\",\"url\":\"~a\",\"name\":\"MetricsCS\",\"status\":\"active\",\"content\":\"complete\",\"concept\":[{\"code\":\"m1\",\"display\":\"One\"},{\"code\":\"m2\",\"display\":\"Two\"}]}"
+                              cs-url))))
+          (is (plusp (fhirabend:load-terminology)))
+          ;; one resource through the write gate
+          (setf fhirabend::*validate-writes* t)
+          (unwind-protect
+               (is (= 201 (curl-rest
+                           "POST" "/fhir/Patient"
+                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Metricgate\"}]}")))
+            (setf fhirabend::*validate-writes* nil))
+          (let* ((after (scrape))
+                 (gates-after (+ (svref fhirabend::*gate-stats* 0)
+                                 (svref fhirabend::*gate-stats* 1)
+                                 (svref fhirabend::*gate-stats* 2))))
+            (flet ((moved (name &optional labels)
+                     (- (metric-sample after name labels)
+                        (metric-sample before name labels))))
+              ;; the gate counter moved, tenant-labelled, by exactly what the
+              ;; gate's own vector did
+              (is (plusp (moved "fhirabend_validation_total" tenant-label)))
+              (is (= (- gates-after gates-before)
+                     (moved "fhirabend_validation_total")))
+              ;; the histogram counted the same trips
+              (is (= (moved "fhirabend_validation_total" tenant-label)
+                     (moved "fhirabend_validation_duration_seconds_count"
+                            tenant-label)))
+              (is (plusp (moved "fhirabend_validation_duration_seconds_bucket"
+                                (append tenant-label
+                                        (list (cons "le" "+Inf")))))))
+            ;; terminology: the compile filled both gauges for this tenant
+            (is (plusp (metric-sample after "fhirabend_terminology_concepts"
+                                      tenant-label)))
+            (is (plusp (metric-sample after
+                                      "fhirabend_terminology_compile_seconds"
+                                      tenant-label)))
+            ;; the pool: both states present, and within the ceiling where one
+            ;; is set (unbounded here, so the gauge is 0)
+            (is (= 2 (length (metric-series
+                              after "fhirabend_db_pool_connections"))))
+            (let ((busy (metric-sample after "fhirabend_db_pool_connections"
+                                       '(("state" . "busy"))))
+                  (idle (metric-sample after "fhirabend_db_pool_connections"
+                                       '(("state" . "idle"))))
+                  (ceiling (metric-sample after
+                                          "fhirabend_db_pool_max_connections")))
+              (is (plusp idle))
+              (is (or (zerop ceiling) (<= (+ busy idle) ceiling))))
+            ;; the workers: what ENSURE-SERVER let START default to
+            (is (= 4 (metric-sample after "fhirabend_workers")))
+            ;; the auto-indexer: a gauge per tenant, zero or more
+            (is (metric-series after "fhirabend_autoindex_indexes"))
+            ;; the engine's counters against its own vector; the scrape is
+            ;; older than the read, so it cannot be ahead
+            (is (= 10 (length fhirabend::*workflow-metric-names*)))
+            (loop for name across fhirabend::*workflow-metric-names*
+                  for index from 0
+                  do (is (<= (metric-sample
+                              after (format nil "fhirabend_workflow_~a_total"
+                                            name))
+                             (svref fhirabend::*workflow-stats* index))))
+            ;; the workflow suite ran before this file, so the engine has
+            ;; processed events
+            (is (plusp (metric-sample
+                        after "fhirabend_workflow_events_processed_total"))))))))

@@ -1448,6 +1448,8 @@
         do (with-tenant (tenant) (compile-terminology)))
   ;; pick up roles and tokens when access control is on
   (when *rbac* (rbac-reload))
+  ;; the number asked for: hclo has no accessor for the pool it builds
+  (setf *workers* workers)
   (let* ((server (hclo:make-server))
          (host (hclo:add-host server "default" port))
          (pool (hclo:start-async-worker-pool server workers)))
