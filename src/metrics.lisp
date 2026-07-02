@@ -371,3 +371,11 @@
             :headers '(("Content-Type" . "text/plain; charset=utf-8")
                        ("WWW-Authenticate" . "Bearer"))
             :body (format nil "metrics require a bearer token~%"))))
+
+(defun %maybe-serve-metrics (req method path authorization)
+  (when (and (equal method "GET") (equal path "/metrics"))
+    (let ((plist (%metrics-response authorization)))
+      (hclo:respond req (getf plist :status) (getf plist :reason)
+                    :headers (getf plist :headers)
+                    :body (getf plist :body)))
+    t))

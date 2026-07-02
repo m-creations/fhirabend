@@ -247,3 +247,40 @@
             ;; processed events
             (is (plusp (metric-sample
                         after "fhirabend_workflow_events_processed_total"))))))))
+
+(deftest test-metrics-scrape-is-not-queued ()
+  (if (not (db-available-p))
+      (warn "fhirabend metrics test SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((gate (sb-thread:make-semaphore))
+              (blocked (round (metric-sample (scrape) "fhirabend_workers")))
+              (original (fdefinition 'fhirabend::%interaction-route))
+              (threads '()))
+          (unwind-protect
+               (progn
+                 (setf (fdefinition 'fhirabend::%interaction-route)
+                       (lambda (&rest arguments)
+                         (sb-thread:wait-on-semaphore gate :timeout 30)
+                         (apply original arguments)))
+                 (dotimes (i blocked)
+                   (push (sb-thread:make-thread
+                          (lambda () (curl-rest "GET" "/fhir/metadata")))
+                         threads))
+                 ;; long enough for all of them to be on a worker, inside the block
+                 (sleep 2)
+                 (let ((start (get-internal-real-time)))
+                   (multiple-value-bind (samples status) (scrape)
+                     (is (= 200 status))
+                     ;; the exposition shows every worker holding an unanswered
+                     ;; request
+                     (is (= blocked
+                            (round (metric-sample
+                                    samples
+                                    "fhirabend_http_requests_in_flight"))))
+                     (is (< (/ (- (get-internal-real-time) start)
+                               internal-time-units-per-second)
+                            5)))))
+            (setf (fdefinition 'fhirabend::%interaction-route) original)
+            (sb-thread:signal-semaphore gate (length threads))
+            (mapc #'sb-thread:join-thread threads))))))
