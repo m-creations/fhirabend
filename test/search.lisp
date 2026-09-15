@@ -150,6 +150,41 @@
             (is (= 400 (curl-rest "GET" "/fhir/Patient?_include=Observation:subject")))
             (is (= 400 (curl-rest "GET" "/fhir/Patient?_total=sometimes"))))))))
 
+(deftest test-end-to-end-search-default-total ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Tot~d" (get-universal-time)))
+            (saved fhirabend::*search-default-total*))
+        (ensure-server)
+        (is (= 201 (curl-rest "POST" "/fhir/Patient"
+                              (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}" fam))))
+        (unwind-protect
+             (progn
+               (setf fhirabend::*search-default-total* "none")
+               ;; the matches, and no total
+               (multiple-value-bind (status body)
+                   (curl-rest "GET" (format nil "/fhir/Patient?family=~a" fam))
+                 (is (= 200 status))
+                 (is (= 1 (match-count body)))
+                 (is (null (search "\"total\":" body))))
+               ;; an explicit _total wins
+               (multiple-value-bind (status body)
+                   (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_total=accurate" fam))
+                 (is (= 200 status))
+                 (is (= 1 (fetch-total body))))
+               ;; _count=0 asks for the count
+               (multiple-value-bind (status body)
+                   (curl-rest "GET" (format nil "/fhir/Patient?family=~a&_count=0" fam))
+                 (is (= 200 status))
+                 (is (zerop (match-count body)))
+                 (is (= 1 (fetch-total body)))))
+          (setf fhirabend::*search-default-total* saved))
+        ;; the shipped default counts
+        (multiple-value-bind (status body)
+            (curl-rest "GET" (format nil "/fhir/Patient?family=~a" fam))
+          (is (= 200 status))
+          (is (= 1 (fetch-total body)))))))
+
 (deftest test-end-to-end-text-search ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")

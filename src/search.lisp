@@ -624,6 +624,8 @@
 (defparameter *max-page-size* 1000)
 (defparameter *include-cap* 1000)
 
+(defparameter *search-default-total* "accurate")
+
 (defparameter *subsetted-tag*
   "[{\"system\":\"http://terminology.hl7.org/CodeSystem/v3-ObservationValue\",\"code\":\"SUBSETTED\"}]")
 
@@ -869,7 +871,8 @@
           (clauses '())
           (page-size *default-page-size*)
           (max-results nil)
-          (total-mode "accurate")
+          (total-mode *search-default-total*)
+          (total-asked nil)
           (sort-keys '())
           (elements '())
           (includes '())
@@ -891,7 +894,8 @@
              (unless (member value '("none" "estimate" "accurate")
                              :test #'equal)
                (fhir-error 400 "invalid _total ~a" value))
-             (setf total-mode value))
+             (setf total-mode value
+                   total-asked t))
             ((equal name "_sort")
              (setf sort-keys (append sort-keys
                                      (%split-string value #\,))))
@@ -978,6 +982,10 @@
                    (unless (and (%lenient-p)
                                 (= 400 (fhir-error-status c)))
                      (error c)))))))))
+      ;; a metadata-only request asks for the count; an explicit
+      ;; _total still wins
+      (when (and (zerop page-size) (not total-asked))
+        (setf total-mode "accurate"))
       ;; _elements under a masked role is rejected, not served unmasked
       (when (and mask elements)
         (fhir-error 501 "_elements is not implemented for roles with ~

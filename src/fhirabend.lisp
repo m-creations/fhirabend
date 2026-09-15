@@ -1482,6 +1482,14 @@
   (let ((token (uiop:getenv "FHIRABEND_METRICS_TOKEN")))
     (when (and token (plusp (length token)))
       (setf *metrics-token* token)))
+  ;; the total mode of a search that names no _total
+  (let ((total (uiop:getenv "FHIRABEND_SEARCH_DEFAULT_TOTAL")))
+    (when total
+      (unless (member total '("none" "estimate" "accurate")
+                      :test #'equal)
+        (error "FHIRABEND_SEARCH_DEFAULT_TOTAL is ~a, not none, ~
+                estimate or accurate" total))
+      (setf *search-default-total* total)))
   ;; FHIRABEND_GATE_STATS: report the gate counters periodically; the
   ;; value is the interval in seconds
   (let ((gate-stats (uiop:getenv "FHIRABEND_GATE_STATS")))
