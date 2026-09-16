@@ -123,6 +123,12 @@
 (defun %single-segment-p (path)
   (not (find #\. path)))
 
+(defun %path-split (path)
+  (let ((dot (position #\. path)))
+    (if dot
+        (values (subseq path 0 dot) (subseq path dot))
+        (values path ""))))
+
 (defun %like-pattern (value)
   (with-output-to-string (s)
     (loop for ch across value
@@ -150,11 +156,11 @@
                    (or (second parts) "")
                    (first parts)))
          (frags '()))
-    (flet ((shapes (root vars-or-nil c-lit s-lit)
-             ;; ROOT is the jsonpath prefix; literals are inlined when
-             ;; VARS-OR-NIL is NIL
-             (let ((c (if vars-or-nil "$c" (format nil "\"~a\"" c-lit)))
-                   (s (if vars-or-nil "$s" (format nil "\"~a\"" s-lit))))
+    (flet ((shapes (root c-lit s-lit)
+             ;; ROOT is the jsonpath prefix the shapes hang off; the
+             ;; literals are inlined, escaped by %JP-LIT
+             (let ((c (format nil "\"~a\"" c-lit))
+                   (s (format nil "\"~a\"" s-lit)))
                (cond
                  ((and system (plusp (length system))
                        (plusp (length code)))
@@ -177,20 +183,12 @@
                    (when (member code '("true" "false") :test #'equal)
                      (list (format nil "~a ? (@ == ~a)" root code)))))))))
       (dolist (path paths)
-        (if (%single-segment-p path)
-            ;; indexable: GIN jsonb_path_ops on (j->'path') serves @?
-            (dolist (jp (shapes "$" nil (%jp-lit code)
-                                (and system (%jp-lit system))))
-              (push (format nil "~a->'~a' @? '~a'" col path jp) frags))
-            (let ((v (%qp qb (cond
-                               ((and system (plusp (length system))
-                                     (plusp (length code)))
-                                (%vars-json "s" system "c" code))
-                               ((and system (plusp (length system)))
-                                (%vars-json "s" system))
-                               (t (%vars-json "c" code))))))
-              (dolist (jp (shapes (format nil "$.~a" path) v nil nil))
-                (push (%jp-exists col jp v) frags))))))
+        ;; indexable: GIN jsonb_path_ops on (j->'head')
+        ;; serves @?; the rest of the path is in the jsonpath
+        (multiple-value-bind (head tail) (%path-split path)
+          (dolist (jp (shapes (format nil "$~a" tail) (%jp-lit code)
+                              (and system (%jp-lit system))))
+            (push (format nil "~a->'~a' @? '~a'" col head jp) frags)))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %text-contains (col root value)
@@ -343,6 +341,18 @@
                expr (window "lt") expr (window "eq")))
       (t (format nil "~a && ~a" expr (window prefix))))))
 
+(defun %interval-prefilter (expr prefix window-fn param)
+  (flet ((overlap (mode)
+           (format nil "~a && ~a(~a, '~a')" expr window-fn param mode)))
+    (cond
+      ((member prefix '(nil "eq") :test #'equal) (overlap "eq"))
+      ((member prefix '("gt" "sa") :test #'equal) (overlap "gt"))
+      ((member prefix '("lt" "eb") :test #'equal) (overlap "lt"))
+      ((equal prefix "ge")
+       (format nil "(~a OR ~a)" (overlap "gt") (overlap "eq")))
+      ((equal prefix "le")
+       (format nil "(~a OR ~a)" (overlap "lt") (overlap "eq"))))))
+
 (defun %compile-date (qb col paths value)
   (multiple-value-bind (prefix rest) (%value-prefix value)
     (when (equal prefix "ap")
@@ -416,6 +426,18 @@
               tests)))
     (format nil "(~{~a~^ AND ~})" (nreverse tests))))
 
+(defun %quantity-span-expr (col path)
+  (format nil "fhirabend.fhir_quantity_span(jsonb_path_query_array(~a, '$.~a'))"
+          col path))
+
+(defun %quantity-prefilter (qb col path value)
+  (multiple-value-bind (prefix number)
+      (%value-prefix (first (%split-fhir-values value #\|)))
+    (unless (equal prefix "ne")
+      (%interval-prefilter (%quantity-span-expr col path) prefix
+                           "fhirabend.fhir_number_window"
+                           (%qp qb number "text")))))
+
 (defun %compile-quantity (qb col paths value)
   (let* ((parts (%split-fhir-values value #\|))
          (system (when (>= (length parts) 2) (second parts)))
@@ -432,13 +454,18 @@
                     ;; range expression serves every prefix
                     (%quantity-fragment qb (format nil "~a->'~a'" col path)
                                         prefix number system code)
-                    (format nil
-                            "EXISTS (SELECT 1 FROM jsonb_array_elements(~
-                             jsonb_path_query_array(~a, '$.~a')) AS e ~
-                             WHERE ~a)"
-                            col path
-                            (%quantity-fragment qb "e.value" prefix number
-                                                system code)))
+                    (let ((walk
+                            (format nil
+                                    "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                                     jsonb_path_query_array(~a, '$.~a')) AS e ~
+                                     WHERE ~a)"
+                                    col path
+                                    (%quantity-fragment qb "e.value" prefix
+                                                        number system code)))
+                          (pre (%quantity-prefilter qb col path value)))
+                      (if pre
+                          (format nil "(~a AND ~a)" pre walk)
+                          walk)))
                 frags))
         (format nil "(~{~a~^ OR ~})" (nreverse frags))))))
 
@@ -486,6 +513,17 @@
     (:uri (%compile-uri qb col paths value))
     (:reference (%compile-reference qb col paths targets value))))
 
+(defun %component-prefilter (qb col rtype ptype paths value)
+  (case ptype
+    ((:token :uri) (%compile-typed-value qb col rtype ptype paths
+                                         nil nil value))
+    (:quantity
+     (let ((frags (remove nil (mapcar (lambda (path)
+                                        (%quantity-prefilter qb col path
+                                                             value))
+                                      paths))))
+       (when frags (format nil "(~{~a~^ OR ~})" frags))))))
+
 (defun %compile-composite (qb col rtype code components value)
   (destructuring-bind (roots comps) components
     (let ((parts (%split-fhir-values value #\$)))
@@ -498,31 +536,43 @@
               (mapcar
                (lambda (root)
                  (let* ((deep (plusp (length root)))
+                        (pre '())
                         (tests
                           (mapcar
                            (lambda (comp part)
                              (destructuring-bind (ctype ccode cpaths) comp
-                               (let ((ptype (intern (string-upcase ctype)
-                                                    :keyword)))
-                                 (unless deep
-                                   (dolist (p cpaths)
-                                     (%note-index-candidate
-                                      (%index-candidate rtype ptype p))))
-                                 (handler-case
-                                     (%compile-typed-value
-                                      qb (if deep "e.value" col)
-                                      rtype ptype cpaths nil nil part)
-                                   (fhir-error (c)
-                                     (fhir-error 400 "composite ~a, ~
-                                                      component ~a: ~a"
-                                                 code ccode c))))))
+                               (let* ((ptype (intern (string-upcase ctype)
+                                                     :keyword))
+                                      (joined (mapcar
+                                               (lambda (p)
+                                                 (%sp-join root p))
+                                               cpaths)))
+                                 (dolist (p joined)
+                                   (%note-index-candidate
+                                    (%index-candidate rtype ptype p)))
+                                 (prog1
+                                     (handler-case
+                                         (%compile-typed-value
+                                          qb (if deep "e.value" col)
+                                          rtype ptype cpaths nil nil part)
+                                       (fhir-error (c)
+                                         (fhir-error 400 "composite ~a, ~
+                                                          component ~a: ~a"
+                                                     code ccode c)))
+                                   (when deep
+                                     (let ((f (%component-prefilter
+                                               qb col rtype ptype joined
+                                               part)))
+                                       (when f (push f pre))))))))
                            comps parts)))
                    (if deep
-                       (format nil
-                               "EXISTS (SELECT 1 FROM jsonb_array_elements(~
-                                jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
-                                WHERE ~{~a~^ AND ~})"
-                               col root tests)
+                       (format nil "(~{~a~^ AND ~})"
+                               (append (nreverse pre)
+                                       (list (format nil
+                                                     "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                                                      jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
+                                                      WHERE ~{~a~^ AND ~})"
+                                                     col root tests))))
                        (format nil "(~{~a~^ AND ~})" tests))))
                roots)))))
 

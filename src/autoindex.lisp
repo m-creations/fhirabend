@@ -33,11 +33,13 @@
   (string-downcase (remove-if-not #'alphanumericp element)))
 
 (defun %index-candidate (rtype ptype path)
-  (let ((table (gethash rtype *resource-types*))
-        (path (if (eq ptype :date) (%date-base path) path)))
-    (when (and table (%single-segment-p path))
-      (flet ((cand (suffix ddl-body signature)
-               (let ((name (format nil "~a_~a_~a" table (%ident path)
+  (let* ((table (gethash rtype *resource-types*))
+         (path (if (eq ptype :date) (%date-base path) path))
+         (deep (not (%single-segment-p path))))
+    (when (and table (or (not deep)
+                         (member ptype '(:token :uri :quantity))))
+      (flet ((cand (key suffix ddl-body signature)
+               (let ((name (format nil "~a_~a_~a" table (%ident key)
                                    suffix)))
                  (%make-index-candidate
                   :name name :schema *schema* :table table
@@ -45,14 +47,16 @@
                   :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" ~a"
                                name *schema* table ddl-body)))))
         (ecase ptype
-          ;; :uri compiles to the same @? form as a token code
+          ;; :uri compiles to the same @? form as a token code; a deeper path
+          ;; is indexed by its head
           ((:token :uri)
-           (cand "gin"
-                 (format nil "USING gin ((j->'~a') jsonb_path_ops)" path)
-                 (format nil "(j->'~a'::text)" path)))
+           (let ((head (%path-split path)))
+             (cand head "gin"
+                   (format nil "USING gin ((j->'~a') jsonb_path_ops)" head)
+                   (format nil "(j->'~a'::text)" head))))
           (:date
            ;; the stored interval, which every prefix compares as a range
-           (cand "range"
+           (cand path "range"
                  (format nil "USING gist (~a)"
                          (%date-element-expr "j" path))
                  (format nil "fhirabend.fhir_date_range(COALESCE(~{~a~^,~}))"
@@ -61,27 +65,33 @@
                                            path spelling))
                                  (cons "" *date-choice-spellings*)))))
           (:reference
-           (cand "ref"
+           (cand path "ref"
                  (format nil "((j->'~a'->>'reference'))" path)
                  (format nil "(j->'~a'::text)->>'reference'::text" path)))
           (:string
            ;; no signature: the name check suffices. The f_unaccent wrapper
            ;; must match the compiler's predicate.
-           (cand "trgm"
+           (cand path "trgm"
                  (format nil "USING gin ((fhirabend.f_unaccent(jsonb_path_query_array(j, '$.~a.** ? (@.type() == \"string\")')::text)) gin_trgm_ops)"
                          path)
                  nil))
           (:number
-           (cand "num"
+           (cand path "num"
                  (format nil "(((j->>'~a')::numeric))" path)
                  (format nil "(j->>'~a'::text)" path)))
           (:quantity
-           ;; the interval the stored quantity spans, compared as a range
-           (cand "qrange"
-                 (format nil "USING gist (fhirabend.fhir_quantity_range(j->'~a'))"
-                         path)
-                 (format nil "fhirabend.fhir_quantity_range((j->'~a'::text))"
-                         path)))
+           ;; the interval the stored quantity spans, compared as a range; for a
+           ;; repeating path, the interval enclosing every instance
+           (if deep
+               (cand path "qspan"
+                     (format nil "USING gist (~a)"
+                             (%quantity-span-expr "j" path))
+                     nil)
+               (cand path "qrange"
+                     (format nil "USING gist (fhirabend.fhir_quantity_range(j->'~a'))"
+                             path)
+                     (format nil "fhirabend.fhir_quantity_range((j->'~a'::text))"
+                             path))))
           ;; a composite notes its candidates through its components' types
           (:composite nil))))))
 

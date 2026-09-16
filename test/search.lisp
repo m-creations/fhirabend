@@ -592,7 +592,12 @@
                          ("component-value-quantity" "lt90" 1)
                          ("combo-value-quantity" "eq120" 2)
                          ("component-value-quantity" "gt100||mm[Hg]" 2)
-                         ("component-value-quantity" "gt100||/min" 0))
+                         ("component-value-quantity" "gt100||/min" 0)
+                         ;; 100 lies inside both rows' enclosing intervals and neither row
+                         ;; carries a component of 100: the walk has to reject both
+                         ("component-value-quantity" "eq100" 0)
+                         ("combo-value-quantity" "eq100" 0)
+                         ("component-value-quantity" "eq160" 1))
                   do (is (eql expected
                               (search-total
                                (format nil "/fhir/Observation?~
@@ -851,3 +856,28 @@
              "DELETE FROM r4.observation
               WHERE j->'code'->>'text' = 'autoindex-seed'")
             (postmodern:query "ANALYZE r4.observation"))))))
+
+(deftest test-component-index-candidates ()
+  (let ((types (make-hash-table :test #'equal)))
+    (setf (gethash "Observation" types) "observation")
+    (let ((fhirabend::*resource-types* types)
+          (fhirabend::*schema* "r4"))
+      (flet ((ddl (ptype path)
+               (let ((c (fhirabend::%index-candidate "Observation" ptype
+                                                     path)))
+                 (and c (fhirabend::index-candidate-ddl c)))))
+        ;; component-code-value-quantity and combo-code-value-quantity
+        ;; ask their token half of Observation.component.code
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_component_gin ON r4.\"observation\" USING gin ((j->'component') jsonb_path_ops)"
+                   (ddl :token "component.code")))
+        ;; component-value-quantity, and the component half of
+        ;; combo-value-quantity and of both code composites
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qspan ON r4.\"observation\" USING gist (fhirabend.fhir_quantity_span(jsonb_path_query_array(j, '$.component.valueQuantity')))"
+                   (ddl :quantity "component.valueQuantity")))
+        ;; the resource-rooted halves are the indexes left from before
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_code_gin ON r4.\"observation\" USING gin ((j->'code') jsonb_path_ops)"
+                   (ddl :token "code")))
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_valuequantity_qrange ON r4.\"observation\" USING gist (fhirabend.fhir_quantity_range(j->'valueQuantity'))"
+                   (ddl :quantity "valueQuantity")))
+        ;; a deep path of a type with no operator form still gets none
+        (is (null (ddl :string "component.code")))))))
