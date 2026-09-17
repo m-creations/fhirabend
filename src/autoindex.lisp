@@ -37,7 +37,7 @@
          (path (if (eq ptype :date) (%date-base path) path))
          (deep (not (%single-segment-p path))))
     (when (and table (or (not deep)
-                         (member ptype '(:token :uri :quantity))))
+                         (member ptype '(:token :uri :reference :quantity))))
       (flet ((cand (key suffix ddl-body signature)
                (let ((name (format nil "~a_~a_~a" table (%ident key)
                                    suffix)))
@@ -47,13 +47,15 @@
                   :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" ~a"
                                name *schema* table ddl-body)))))
         (ecase ptype
-          ;; :uri compiles to the same @? form as a token code; a deeper path
-          ;; is indexed by its head
-          ((:token :uri)
+          ;; :uri and :reference compile to the same @? form as a token code;
+          ;; a deeper path is indexed by its head
+          ((:token :uri :reference)
+           ;; no signature: the GIN names are consistent, so the name check
+           ;; settles it
            (let ((head (%path-split path)))
              (cand head "gin"
                    (format nil "USING gin ((j->'~a') jsonb_path_ops)" head)
-                   (format nil "(j->'~a'::text)" head))))
+                   nil)))
           (:date
            ;; the stored interval, which every prefix compares as a range
            (cand path "range"
@@ -64,10 +66,6 @@
                                    (format nil "(j->'~a~a'::text)"
                                            path spelling))
                                  (cons "" *date-choice-spellings*)))))
-          (:reference
-           (cand path "ref"
-                 (format nil "((j->'~a'->>'reference'))" path)
-                 (format nil "(j->'~a'::text)->>'reference'::text" path)))
           (:string
            ;; no signature: the name check suffices. The f_unaccent wrapper
            ;; must match the compiler's predicate.

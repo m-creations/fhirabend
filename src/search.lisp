@@ -484,6 +484,7 @@
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %compile-reference (qb col paths targets value)
+  (declare (ignore qb))
   (let ((frags '())
         (literals (if (or (find #\/ value) (find #\: value))
                       (list value)
@@ -493,14 +494,12 @@
                           (list value)))))
     (dolist (path paths)
       (dolist (literal literals)
-        (if (%single-segment-p path)
-            ;; indexable: B-tree on ((j->'path'->>'reference'))
-            (push (format nil "~a->'~a'->>'reference' = ~a"
-                          col path (%qp qb literal "text"))
-                  frags)
-            (let ((v (%qp qb (%vars-json "v" literal))))
-              (push (%jp-exists col (format nil "$.~a.reference ? (@ == $v)" path) v)
-                    frags)))))
+        ;; indexable: GIN jsonb_path_ops on (j->'head') serves @? at
+        ;; any cardinality and path depth
+        (multiple-value-bind (head tail) (%path-split path)
+          (push (format nil "~a->'~a' @? '$~a.reference ? (@ == \"~a\")'"
+                        col head tail (%jp-lit literal))
+                frags))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %compile-typed-value (qb col rtype ptype paths targets modifier value)
@@ -523,6 +522,9 @@
                                                              value))
                                       paths))))
        (when frags (format nil "(~{~a~^ OR ~})" frags))))))
+
+(defun %composite-filter (fragment)
+  (format nil "(~a IS TRUE)" fragment))
 
 (defun %compile-composite (qb col rtype code components value)
   (destructuring-bind (roots comps) components
@@ -550,21 +552,28 @@
                                  (dolist (p joined)
                                    (%note-index-candidate
                                     (%index-candidate rtype ptype p)))
-                                 (prog1
-                                     (handler-case
-                                         (%compile-typed-value
-                                          qb (if deep "e.value" col)
-                                          rtype ptype cpaths nil nil part)
-                                       (fhir-error (c)
-                                         (fhir-error 400 "composite ~a, ~
-                                                          component ~a: ~a"
-                                                     code ccode c)))
-                                   (when deep
-                                     (let ((f (%component-prefilter
-                                               qb col rtype ptype joined
-                                               part)))
-                                       (when f (push f pre))))))))
-                           comps parts)))
+                                 (cons ptype
+                                       (prog1
+                                           (handler-case
+                                               (%compile-typed-value
+                                                qb (if deep "e.value" col)
+                                                rtype ptype cpaths nil nil
+                                                part)
+                                             (fhir-error (c)
+                                               (fhir-error 400 "composite ~a, ~
+                                                                component ~a: ~a"
+                                                           code ccode c)))
+                                         (when deep
+                                           (let ((f (%component-prefilter
+                                                     qb col rtype ptype joined
+                                                     part)))
+                                             (when f (push f pre)))))))))
+                           comps parts))
+                        (driven (and (not deep) (null (rest roots))
+                                     (find-if (lambda (te)
+                                                (member (car te)
+                                                        '(:token :uri)))
+                                              tests))))
                    (if deep
                        (format nil "(~{~a~^ AND ~})"
                                (append (nreverse pre)
@@ -572,8 +581,16 @@
                                                      "EXISTS (SELECT 1 FROM jsonb_array_elements(~
                                                       jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
                                                       WHERE ~{~a~^ AND ~})"
-                                                     col root tests))))
-                       (format nil "(~{~a~^ AND ~})" tests))))
+                                                     col root
+                                                     (mapcar #'cdr tests)))))
+                       (format nil "(~{~a~^ AND ~})"
+                               (mapcar (lambda (te)
+                                         (if (and driven
+                                                  (not (member (car te)
+                                                               '(:token :uri))))
+                                             (%composite-filter (cdr te))
+                                             (cdr te)))
+                                       tests)))))
                roots)))))
 
 (defun %compile-simple-clause (qb col rtype code modifier value)

@@ -651,7 +651,10 @@
             (dolist (spec
                      '("\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8867-4\"}]},\"valueQuantity\":{\"value\":110,\"unit\":\"/min\"}"
                        "\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":120,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":80,\"unit\":\"mm[Hg]\"}}]"
-                       "\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":90,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":130,\"unit\":\"mm[Hg]\"}}]"))
+                       "\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":90,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":130,\"unit\":\"mm[Hg]\"}}]"
+                       ;; the code and no readable quantity beside it: the range half is
+                       ;; NULL on this row, and a NULL is no match
+                       "\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8867-4\"}]},\"valueString\":\"not a number\""))
               (is (= 201 (curl-rest
                           "POST" "/fhir/Observation"
                           (format nil "{\"resourceType\":\"Observation\",~
@@ -661,6 +664,10 @@
                                   pid spec)))))
             (loop for (param value expected)
                     in '(("code-value-quantity" "8867-4$gt100" 1)
+                         ;; two Observations carry 8867-4 and only one
+                         ;; of them carries a quantity
+                         ("code-value-quantity" "8867-4$gt0" 1)
+                         ("code" "8867-4" 2)
                          ("code-value-quantity" "8867-4$gt120" 0)
                          ("code-value-quantity" "8867-4$lt120" 1)
                          ;; a component code is not a top-level code
@@ -881,3 +888,97 @@
                    (ddl :quantity "valueQuantity")))
         ;; a deep path of a type with no operator form still gets none
         (is (null (ddl :string "component.code")))))))
+
+(deftest test-reference-index-candidates ()
+  (let ((types (make-hash-table :test #'equal)))
+    (setf (gethash "Observation" types) "observation")
+    (setf (gethash "Encounter" types) "encounter")
+    (let ((fhirabend::*resource-types* types)
+          (fhirabend::*schema* "r4"))
+      (flet ((ddl (rtype path)
+               (let ((c (fhirabend::%index-candidate rtype :reference
+                                                     path)))
+                 (and c (fhirabend::index-candidate-ddl c)))))
+        ;; Observation.subject, a 0..1 reference
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_subject_gin ON r4.\"observation\" USING gin ((j->'subject') jsonb_path_ops)"
+                   (ddl "Observation" "subject")))
+        ;; Observation.performer, a 0..* reference
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_performer_gin ON r4.\"observation\" USING gin ((j->'performer') jsonb_path_ops)"
+                   (ddl "Observation" "performer")))
+        ;; Encounter.participant.individual, a reference under a
+        ;; repeating element: the head is what is indexed
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS encounter_participant_gin ON r4.\"encounter\" USING gin ((j->'participant') jsonb_path_ops)"
+                   (ddl "Encounter" "participant.individual")))))))
+
+(deftest test-end-to-end-reference-repeating ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Rep~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let* ((pid (fetch-json-string "id" body))
+                 ;; the three Practitioners must exist; the third is referenced by
+                 ;; nothing
+                 (prs (loop repeat 3
+                            collect (multiple-value-bind (s b)
+                                        (curl-rest
+                                         "POST" "/fhir/Practitioner"
+                                         "{\"resourceType\":\"Practitioner\"}")
+                                      (is (= 201 s))
+                                      (fetch-json-string "id" b))))
+                 (pr-a (first prs))
+                 (pr-b (second prs))
+                 (pr-c (third prs)))
+            ;; one Observation whose performer is a two-element array
+            (is (= 201 (curl-rest
+                        "POST" "/fhir/Observation"
+                        (format nil "{\"resourceType\":\"Observation\",~
+                                     \"status\":\"final\",~
+                                     \"code\":{\"text\":\"rep\"},~
+                                     \"subject\":{\"reference\":\"Patient/~a\"},~
+                                     \"performer\":[{\"reference\":\"Practitioner/~a\"},~
+                                                    {\"reference\":\"Practitioner/~a\"}]}"
+                                pid pr-a pr-b))))
+            ;; one Encounter whose participant is a repeating element
+            ;; carrying the reference one level down
+            (is (= 201 (curl-rest
+                        "POST" "/fhir/Encounter"
+                        (format nil "{\"resourceType\":\"Encounter\",~
+                                     \"status\":\"finished\",~
+                                     \"class\":{\"code\":\"AMB\"},~
+                                     \"subject\":{\"reference\":\"Patient/~a\"},~
+                                     \"participant\":[{\"individual\":~
+                                                       {\"reference\":\"Practitioner/~a\"}}]}"
+                                pid pr-a))))
+            (loop for (rtype param value expected)
+                    in (list
+                        ;; both members of the array are found
+                        (list "Observation" "performer"
+                              (format nil "Practitioner/~a" pr-a) 1)
+                        (list "Observation" "performer"
+                              (format nil "Practitioner/~a" pr-b) 1)
+                        (list "Observation" "performer"
+                              (format nil "Practitioner/~a" pr-c) 0)
+                        ;; a comma list is the disjunction of them
+                        (list "Observation" "performer"
+                              (format nil "Practitioner/~a,Practitioner/~a"
+                                      pr-c pr-a) 1)
+                        ;; the 0..1 reference is unchanged
+                        (list "Observation" "subject"
+                              (format nil "Patient/~a" pid) 1)
+                        ;; a reference under a repeating element
+                        (list "Encounter" "participant"
+                              (format nil "Practitioner/~a" pr-a) 1)
+                        (list "Encounter" "participant"
+                              (format nil "Practitioner/~a" pr-c) 0)
+                        (list "Encounter" "subject"
+                              (format nil "Patient/~a" pid) 1))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/~a?subject=Patient/~a&~a=~a"
+                                       rtype pid param (url-encode value))))
+                         "~a?~a=~a" rtype param value)))))))
