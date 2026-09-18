@@ -341,17 +341,18 @@
                expr (window "lt") expr (window "eq")))
       (t (format nil "~a && ~a" expr (window prefix))))))
 
-(defun %interval-prefilter (expr prefix window-fn param)
+(defun %interval-prefilter (expr prefix window-fn param &optional eq-form)
   (flet ((overlap (mode)
            (format nil "~a && ~a(~a, '~a')" expr window-fn param mode)))
-    (cond
-      ((member prefix '(nil "eq") :test #'equal) (overlap "eq"))
-      ((member prefix '("gt" "sa") :test #'equal) (overlap "gt"))
-      ((member prefix '("lt" "eb") :test #'equal) (overlap "lt"))
-      ((equal prefix "ge")
-       (format nil "(~a OR ~a)" (overlap "gt") (overlap "eq")))
-      ((equal prefix "le")
-       (format nil "(~a OR ~a)" (overlap "lt") (overlap "eq"))))))
+    (let ((eq (or eq-form (overlap "eq"))))
+      (cond
+        ((member prefix '(nil "eq") :test #'equal) eq)
+        ((member prefix '("gt" "sa") :test #'equal) (overlap "gt"))
+        ((member prefix '("lt" "eb") :test #'equal) (overlap "lt"))
+        ((equal prefix "ge")
+         (format nil "(~a OR ~a)" (overlap "gt") eq))
+        ((equal prefix "le")
+         (format nil "(~a OR ~a)" (overlap "lt") eq))))))
 
 (defun %compile-date (qb col paths value)
   (multiple-value-bind (prefix rest) (%value-prefix value)
@@ -430,13 +431,56 @@
   (format nil "fhirabend.fhir_quantity_span(jsonb_path_query_array(~a, '$.~a'))"
           col path))
 
+(defparameter *quantity-bucket-sentinel* -9223372036854775808)
+
+(defun %quantity-buckets-expr (col path)
+  (format nil "fhirabend.fhir_quantity_buckets(jsonb_path_query_array(~a, '$.~a'))"
+          col path))
+
+(defun %plain-decimal (string)
+  ;; the string as an exact rational and its scale, or NIL where it is
+  ;; not a plain decimal the way fhir_number_bounds reads one
+  (let* ((len (length string))
+         (start (if (and (plusp len)
+                         (member (char string 0) '(#\+ #\-)))
+                    1 0))
+         (dot (position #\. string :start start)))
+    (when (and (> len start)
+               (loop for i from start below len
+                     always (or (digit-char-p (char string i))
+                                (eql i dot))))
+      (let ((digits (remove #\. (subseq string start)))
+            (scale (if dot (- len dot 1) 0)))
+        (when (plusp (length digits))
+          (let ((magnitude (/ (parse-integer digits) (expt 10 scale))))
+            (values (if (eql (char string 0) #\-) (- magnitude) magnitude)
+                    scale)))))))
+
+(defun %quantity-bucket-overlap (qb col path number)
+  (multiple-value-bind (value scale) (%plain-decimal number)
+    (when value
+      (let ((half (/ 1 (* 2 (expt 10 scale)))))
+        (format nil "~a && ~a"
+                (%quantity-buckets-expr col path)
+                (%qp qb (format nil "{~d,~d,~d}"
+                                (floor (- value half))
+                                (floor (+ value half))
+                                *quantity-bucket-sentinel*)
+                     "bigint[]"))))))
+
 (defun %quantity-prefilter (qb col path value)
   (multiple-value-bind (prefix number)
       (%value-prefix (first (%split-fhir-values value #\|)))
     (unless (equal prefix "ne")
-      (%interval-prefilter (%quantity-span-expr col path) prefix
-                           "fhirabend.fhir_number_window"
-                           (%qp qb number "text")))))
+      (let ((eq-form (when (member prefix '(nil "eq" "ge" "le")
+                                   :test #'equal)
+                       (%quantity-bucket-overlap qb col path number))))
+        (if (and eq-form (member prefix '(nil "eq") :test #'equal))
+            eq-form
+            (%interval-prefilter (%quantity-span-expr col path) prefix
+                                 "fhirabend.fhir_number_window"
+                                 (%qp qb number "text")
+                                 eq-form))))))
 
 (defun %compile-quantity (qb col paths value)
   (let* ((parts (%split-fhir-values value #\|))
@@ -551,7 +595,11 @@
                                                cpaths)))
                                  (dolist (p joined)
                                    (%note-index-candidate
-                                    (%index-candidate rtype ptype p)))
+                                    (%index-candidate rtype ptype p))
+                                   (when (eq ptype :quantity)
+                                     (%note-index-candidate
+                                      (%index-candidate
+                                       rtype :quantity-buckets p))))
                                  (cons ptype
                                        (prog1
                                            (handler-case
@@ -609,7 +657,12 @@
       ;; notes its components' candidates itself
       (unless (or (equal modifier "exact") (eq ptype :composite))
         (dolist (path paths)
-          (%note-index-candidate (%index-candidate rtype ptype path))))
+          (%note-index-candidate (%index-candidate rtype ptype path))
+          ;; a repeating quantity leaves two candidates,
+          ;; one per condition the compiler emits
+          (when (eq ptype :quantity)
+            (%note-index-candidate
+             (%index-candidate rtype :quantity-buckets path)))))
       (let ((disjuncts
               (mapcar (lambda (one)
                         (cond

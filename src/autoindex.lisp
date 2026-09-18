@@ -36,8 +36,12 @@
   (let* ((table (gethash rtype *resource-types*))
          (path (if (eq ptype :date) (%date-base path) path))
          (deep (not (%single-segment-p path))))
-    (when (and table (or (not deep)
-                         (member ptype '(:token :uri :reference :quantity))))
+    (when (and table
+               (if deep
+                   (member ptype '(:token :uri :reference :quantity
+                                   :quantity-buckets))
+                   ;; buckets for the repeating case only: at the root GiST is exact
+                   (not (eq ptype :quantity-buckets))))
       (flet ((cand (key suffix ddl-body signature)
                (let ((name (format nil "~a_~a_~a" table (%ident key)
                                    suffix)))
@@ -90,6 +94,13 @@
                              path)
                      (format nil "fhirabend.fhir_quantity_range((j->'~a'::text))"
                              path))))
+          (:quantity-buckets
+           ;; integer parts of the instances the path selects, as a GIN over
+           ;; bigint[]: a second candidate beside the GiST one
+           (cand path "qbuckets"
+                 (format nil "USING gin (~a)"
+                         (%quantity-buckets-expr "j" path))
+                 nil))
           ;; a composite notes its candidates through its components' types
           (:composite nil))))))
 

@@ -605,6 +605,60 @@
                                        pid param (url-encode value))))
                          "~a=~a" param value)))))))
 
+(deftest test-end-to-end-quantity-buckets ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Bkt~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (value
+                     ;; the floors bracket the search value without
+                     ;; either component being it
+                     '("\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":100.6,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":99.4,\"unit\":\"mm[Hg]\"}}]"
+                       ;; inside [99.5, 100.5), so an answer
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":100.2,\"unit\":\"mm[Hg]\"}}]"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Observation"
+                          (format nil "{\"resourceType\":\"Observation\",~
+                                       \"status\":\"final\",~
+                                       \"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},~
+                                       \"subject\":{\"reference\":\"Patient/~a\"},~
+                                       ~a}"
+                                  pid value)))))
+            (loop for (param value expected)
+                    in '(("component-value-quantity" "eq100" 1)
+                         ("combo-value-quantity" "eq100" 1)
+                         ("component-value-quantity" "100" 1)
+                         ;; the eq half of ge and le reads the same
+                         ;; condition, and the gt and lt halves are
+                         ;; where 100.6 and 99.4 answer
+                         ("component-value-quantity" "ge100" 2)
+                         ("component-value-quantity" "le100" 2)
+                         ;; the scale of the search value is its
+                         ;; precision: eq100.6 is [100.55, 100.65)
+                         ("component-value-quantity" "eq100.6" 1)
+                         ("component-value-quantity" "eq99.4" 1)
+                         ("component-value-quantity" "eq100.2" 1)
+                         ;; a window a whole unit away from both
+                         ("component-value-quantity" "eq98" 0)
+                         ("component-value-quantity" "eq102" 0)
+                         ;; the walk still decides: gt100 is
+                         ;; (100.5, infinity)
+                         ("component-value-quantity" "gt100" 1)
+                         ("component-value-quantity" "lt100" 1)
+                         ("combo-value-quantity" "eq100.2" 1))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Observation?~
+                                            subject=Patient/~a&~a=~a"
+                                       pid param (url-encode value))))
+                         "~a=~a" param value)))))))
+
 (deftest test-end-to-end-quantity-range ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
@@ -881,6 +935,11 @@
         ;; combo-value-quantity and of both code composites
         (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qspan ON r4.\"observation\" USING gist (fhirabend.fhir_quantity_span(jsonb_path_query_array(j, '$.component.valueQuantity')))"
                    (ddl :quantity "component.valueQuantity")))
+        ;; the second condition over the same path: a GIN over the buckets
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qbuckets ON r4.\"observation\" USING gin (fhirabend.fhir_quantity_buckets(jsonb_path_query_array(j, '$.component.valueQuantity')))"
+                   (ddl :quantity-buckets "component.valueQuantity")))
+        ;; and none at the resource root
+        (is (null (ddl :quantity-buckets "valueQuantity")))
         ;; the resource-rooted halves are the indexes left from before
         (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_code_gin ON r4.\"observation\" USING gin ((j->'code') jsonb_path_ops)"
                    (ddl :token "code")))
