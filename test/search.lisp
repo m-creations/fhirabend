@@ -659,6 +659,55 @@
                                        pid param (url-encode value))))
                          "~a=~a" param value)))))))
 
+(deftest test-end-to-end-quantity-ladder ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Ldr~d" (get-universal-time)))
+            (values '("99.4" "100.6" "999.5" "1000.4" "-3" "12345")))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (v values)
+              ;; the same number twice: as the Observation's own value
+              ;; and as the value of a single component
+              (dolist (spec
+                       (list (format nil "\"valueQuantity\":{\"value\":~a,\"unit\":\"mm[Hg]\"}" v)
+                             (format nil "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},~
+                                          \"valueQuantity\":{\"value\":~a,\"unit\":\"mm[Hg]\"}}]" v)))
+                (is (= 201 (curl-rest
+                            "POST" "/fhir/Observation"
+                            (format nil "{\"resourceType\":\"Observation\",~
+                                         \"status\":\"final\",~
+                                         \"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8867-4\"}]},~
+                                         \"subject\":{\"reference\":\"Patient/~a\"},~
+                                         ~a}"
+                                    pid spec))))))
+            (loop for (search expected) in '(("100"   (0 4 2 4 2))
+                                             ("1000"  (1 1 4 2 5))
+                                             ("0"     (0 5 1 5 1))
+                                             ("10000" (0 1 5 1 5)))
+                  do (loop for prefix in '("eq" "gt" "lt" "ge" "le")
+                           for want in expected
+                           do (loop for (param template)
+                                      in '(("value-quantity" "~a~a")
+                                           ("code-value-quantity" "8867-4$~a~a")
+                                           ("component-value-quantity" "~a~a")
+                                           ("component-code-value-quantity"
+                                            "8480-6$~a~a"))
+                                    do (let ((value (format nil template
+                                                            prefix search)))
+                                         (is (eql want
+                                                  (search-total
+                                                   (format nil "/fhir/Observation?~
+                                                                subject=Patient/~a&~a=~a"
+                                                           pid param
+                                                           (url-encode value))))
+                                             "~a=~a" param value))))))))))
+
 (deftest test-end-to-end-quantity-range ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
@@ -933,13 +982,22 @@
                    (ddl :token "component.code")))
         ;; component-value-quantity, and the component half of
         ;; combo-value-quantity and of both code composites
-        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qspan ON r4.\"observation\" USING gist (fhirabend.fhir_quantity_span(jsonb_path_query_array(j, '$.component.valueQuantity')))"
+        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qkeys ON r4.\"observation\" USING gin (fhirabend.fhir_quantity_keys(jsonb_path_query_array(j, '$.component.valueQuantity')))"
                    (ddl :quantity "component.valueQuantity")))
-        ;; the second condition over the same path: a GIN over the buckets
-        (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qbuckets ON r4.\"observation\" USING gin (fhirabend.fhir_quantity_buckets(jsonb_path_query_array(j, '$.component.valueQuantity')))"
-                   (ddl :quantity-buckets "component.valueQuantity")))
-        ;; and none at the resource root
-        (is (null (ddl :quantity-buckets "valueQuantity")))
+        (is (null (search "qspan" (ddl :quantity "component.valueQuantity"))))
+        (is (null (search "qbuckets"
+                          (ddl :quantity "component.valueQuantity"))))
+        ;; the composite's own index, a multicolumn GIN over the token
+        ;; head and the ladder keys of the quantity component
+        (flet ((cddl (code token quantity)
+                 (let ((c (fhirabend::%composite-index-candidate
+                           "Observation" code token quantity)))
+                   (and c (fhirabend::index-candidate-ddl c)))))
+          (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_codevaluequantity_qcomposite ON r4.\"observation\" USING gin ((j->'code') jsonb_path_ops, fhirabend.fhir_quantity_keys(j->'valueQuantity'))"
+                     (cddl "code-value-quantity" "code" "valueQuantity")))
+          (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentcodevaluequantity_qcomposite ON r4.\"observation\" USING gin ((j->'component') jsonb_path_ops, fhirabend.fhir_quantity_keys(jsonb_path_query_array(j, '$.component.valueQuantity')))"
+                     (cddl "component-code-value-quantity" "component.code"
+                           "component.valueQuantity"))))
         ;; the resource-rooted halves are the indexes left from before
         (is (equal "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_code_gin ON r4.\"observation\" USING gin ((j->'code') jsonb_path_ops)"
                    (ddl :token "code")))
@@ -947,6 +1005,57 @@
                    (ddl :quantity "valueQuantity")))
         ;; a deep path of a type with no operator form still gets none
         (is (null (ddl :string "component.code")))))))
+
+(deftest test-quantity-key-cover ()
+  (flet ((cover (value)
+           (sort (copy-list (fhirabend::%quantity-cover value)) #'<)))
+    ;; the two unit blocks a one-unit window spans
+    (is (equal '(6 792 800) (cover "eq100")))
+    ;; below zero, then the tens 0..5
+    (is (equal '(1 4 6 9 17 25 33 41) (cover "lt60")))
+    ;; the tens 14..19, the hundreds 2..9, the thousands 1..9, and
+    ;; everything from ten thousand up
+    (is (equal '(5 6 11 18 19 26 27 34 35 42 43 50 51 58 59 66 67 74 75
+                 113 121 129 137 145 153)
+               (cover "gt140")))
+    ;; the unit block of 29 for the window's own foot, then whole tens
+    (is (equal '(5 6 10 11 18 19 25 26 27 33 34 35 41 42 43 49 50 51
+                 57 58 59 65 66 67 73 74 75 232)
+               (cover "ge30")))
+    (is (equal '(0 4 6 8 16 24 32 40) (cover "le5")))
+    ;; a window in the negatives: the unit blocks -5..-1 and the
+    ;; thousands 0..9 above them
+    (is (equal '(-40 -32 -24 -16 -8 3 5 6 11 19 27 35 43 51 59 67 75)
+               (cover "gt-5")))
+    ;; ne has no stretch, and a stretch wider than the cap is not asked
+    (is (null (cover "ne100")))
+    (is (null (cover "lt99999")))
+    ;; an exponent is not a spelling the reader recognises
+    (is (null (cover "gt1e2")))))
+
+(deftest test-quantity-key-cover-necessary ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (dolist (sweep '("SELECT x FROM generate_series(0::numeric, 12000::numeric, 7::numeric) AS x"
+                       "SELECT x FROM generate_series(-500::numeric, -1::numeric, 3::numeric) AS x"
+                       "SELECT x FROM generate_series(0::numeric, 1200::numeric, 0.5::numeric) AS x"))
+        (dolist (value '("100" "eq100" "lt60" "gt140" "ge30" "le5" "gt-5"
+                         "eq99.4" "le1000" "gt10000" "lt0" "eq0" "ge12000"))
+          (multiple-value-bind (prefix number) (fhirabend::%value-prefix value)
+            (let* ((keys (fhirabend::%quantity-cover value))
+                   (walk (fhirabend::%interval-fragment
+                          "fhirabend.fhir_quantity_range(s.q)" prefix
+                          "fhirabend.fhir_number_window"
+                          (format nil "'~a'" number)))
+                   (lost (postmodern:with-connection fhirabend:*db-spec*
+                           (postmodern:query
+                            (format nil
+                                    "SELECT count(*) FROM (SELECT jsonb_build_object('value', x) AS q ~
+                                     FROM (~a) g) s WHERE ~a AND NOT (fhirabend.fhir_quantity_keys(s.q) ~
+                                     && '{~{~d~^,~}}'::bigint[])"
+                                    sweep walk (sort (copy-list keys) #'<))
+                            :single))))
+              (is (eql 0 lost) "~a over ~a" value sweep)))))))
 
 (deftest test-reference-index-candidates ()
   (let ((types (make-hash-table :test #'equal)))

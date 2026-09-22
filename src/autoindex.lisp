@@ -37,11 +37,8 @@
          (path (if (eq ptype :date) (%date-base path) path))
          (deep (not (%single-segment-p path))))
     (when (and table
-               (if deep
-                   (member ptype '(:token :uri :reference :quantity
-                                   :quantity-buckets))
-                   ;; buckets for the repeating case only: at the root GiST is exact
-                   (not (eq ptype :quantity-buckets))))
+               (or (not deep)
+                   (member ptype '(:token :uri :reference :quantity))))
       (flet ((cand (key suffix ddl-body signature)
                (let ((name (format nil "~a_~a_~a" table (%ident key)
                                    suffix)))
@@ -83,26 +80,29 @@
                  (format nil "(j->>'~a'::text)" path)))
           (:quantity
            ;; the interval the stored quantity spans, compared as a range; for a
-           ;; repeating path, the interval enclosing every instance
+           ;; repeating path, the ladder keys of every instance
            (if deep
-               (cand path "qspan"
-                     (format nil "USING gist (~a)"
-                             (%quantity-span-expr "j" path))
+               (cand path "qkeys"
+                     (format nil "USING gin (~a)"
+                             (%quantity-keys-expr "j" path))
                      nil)
                (cand path "qrange"
                      (format nil "USING gist (fhirabend.fhir_quantity_range(j->'~a'))"
                              path)
                      (format nil "fhirabend.fhir_quantity_range((j->'~a'::text))"
                              path))))
-          (:quantity-buckets
-           ;; integer parts of the instances the path selects, as a GIN over
-           ;; bigint[]: a second candidate beside the GiST one
-           (cand path "qbuckets"
-                 (format nil "USING gin (~a)"
-                         (%quantity-buckets-expr "j" path))
-                 nil))
           ;; a composite notes its candidates through its components' types
           (:composite nil))))))
+
+(defun %composite-index-candidate (rtype code token-path quantity-path)
+  (let ((table (gethash rtype *resource-types*)))
+    (when table
+      (let ((name (format nil "~a_~a_qcomposite" table (%ident code))))
+        (%make-index-candidate
+         :name name :schema *schema* :table table
+         :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" USING gin ((j->'~a') jsonb_path_ops, ~a)"
+                      name *schema* table (%path-split token-path)
+                      (%quantity-keys-expr "j" quantity-path)))))))
 
 (defun %content-candidate (rtype)
   (let ((table (gethash rtype *resource-types*)))

@@ -341,19 +341,6 @@
                expr (window "lt") expr (window "eq")))
       (t (format nil "~a && ~a" expr (window prefix))))))
 
-(defun %interval-prefilter (expr prefix window-fn param &optional eq-form)
-  (flet ((overlap (mode)
-           (format nil "~a && ~a(~a, '~a')" expr window-fn param mode)))
-    (let ((eq (or eq-form (overlap "eq"))))
-      (cond
-        ((member prefix '(nil "eq") :test #'equal) eq)
-        ((member prefix '("gt" "sa") :test #'equal) (overlap "gt"))
-        ((member prefix '("lt" "eb") :test #'equal) (overlap "lt"))
-        ((equal prefix "ge")
-         (format nil "(~a OR ~a)" (overlap "gt") eq))
-        ((equal prefix "le")
-         (format nil "(~a OR ~a)" (overlap "lt") eq))))))
-
 (defun %compile-date (qb col paths value)
   (multiple-value-bind (prefix rest) (%value-prefix value)
     (when (equal prefix "ap")
@@ -427,15 +414,60 @@
               tests)))
     (format nil "(~{~a~^ AND ~})" (nreverse tests))))
 
-(defun %quantity-span-expr (col path)
-  (format nil "fhirabend.fhir_quantity_span(jsonb_path_query_array(~a, '$.~a'))"
-          col path))
+(defun %quantity-keys-expr (col path)
+  (if (%single-segment-p path)
+      (format nil "fhirabend.fhir_quantity_keys(~a->'~a')" col path)
+      (format nil "fhirabend.fhir_quantity_keys(jsonb_path_query_array(~a, '$.~a'))"
+              col path)))
 
-(defparameter *quantity-bucket-sentinel* -9223372036854775808)
+(defun %quantity-stretch (prefix value scale)
+  ;; the half-open stretch [lo, hi) a prefix asks about, NIL standing
+  ;; for unbounded on that side; the window is fhir_number_bounds's
+  (let* ((half (/ 1 (* 2 (expt 10 scale))))
+         (lo (- value half))
+         (hi (+ value half)))
+    (cond
+      ((member prefix '(nil "eq") :test #'equal) (values lo hi))
+      ((member prefix '("gt" "sa") :test #'equal) (values hi nil))
+      ((member prefix '("lt" "eb") :test #'equal) (values nil lo))
+      ((equal prefix "ge") (values lo nil))
+      ((equal prefix "le") (values nil hi)))))
 
-(defun %quantity-buckets-expr (col path)
-  (format nil "fhirabend.fhir_quantity_buckets(jsonb_path_query_array(~a, '$.~a'))"
-          col path))
+(defparameter *quantity-key-classes* '(:negative 4 :large 5 :sentinel 6))
+
+(defparameter *quantity-key-cover-cap* 64)
+
+(defparameter *quantity-key-top* 10000)
+
+(defun %quantity-key-cover (lo hi)
+  ;; the keys covering [lo, hi), NIL meaning unbounded on that side;
+  ;; NIL where the cover is too wide
+  (let ((keys (list (getf *quantity-key-classes* :sentinel)))
+        (low lo) (high hi))
+    (unless low
+      (push (getf *quantity-key-classes* :negative) keys)
+      (setf low 0))
+    (unless high
+      (push (getf *quantity-key-classes* :large) keys)
+      (setf high *quantity-key-top*))
+    (when (< low high)
+      (let ((p (floor low))
+            (q (1- (ceiling high)))
+            (level 0))
+        (flet ((key (block) (+ (* block 8) level)))
+          (block ascend
+            (loop while (and (< level 3) (<= p q))
+                  do (loop while (and (<= p q) (plusp (mod p 10)))
+                           do (push (key p) keys) (incf p))
+                     (loop while (and (<= p q) (plusp (mod (1+ q) 10)))
+                           do (push (key q) keys) (decf q))
+                     (when (> p q) (return-from ascend))
+                     (setf p (floor p 10)
+                           q (1- (floor (1+ q) 10))
+                           level (1+ level))))
+          (loop while (<= p q) do (push (key p) keys) (incf p)))))
+    (when (<= (length keys) *quantity-key-cover-cap*)
+      keys)))
 
 (defun %plain-decimal (string)
   ;; the string as an exact rational and its scale, or NIL where it is
@@ -456,31 +488,24 @@
             (values (if (eql (char string 0) #\-) (- magnitude) magnitude)
                     scale)))))))
 
-(defun %quantity-bucket-overlap (qb col path number)
-  (multiple-value-bind (value scale) (%plain-decimal number)
-    (when value
-      (let ((half (/ 1 (* 2 (expt 10 scale)))))
-        (format nil "~a && ~a"
-                (%quantity-buckets-expr col path)
-                (%qp qb (format nil "{~d,~d,~d}"
-                                (floor (- value half))
-                                (floor (+ value half))
-                                *quantity-bucket-sentinel*)
-                     "bigint[]"))))))
-
-(defun %quantity-prefilter (qb col path value)
+(defun %quantity-cover (value)
+  ;; the ladder keys covering what the search value asks about, or NIL
+  ;; where no condition is to be emitted
   (multiple-value-bind (prefix number)
       (%value-prefix (first (%split-fhir-values value #\|)))
-    (unless (equal prefix "ne")
-      (let ((eq-form (when (member prefix '(nil "eq" "ge" "le")
-                                   :test #'equal)
-                       (%quantity-bucket-overlap qb col path number))))
-        (if (and eq-form (member prefix '(nil "eq") :test #'equal))
-            eq-form
-            (%interval-prefilter (%quantity-span-expr col path) prefix
-                                 "fhirabend.fhir_number_window"
-                                 (%qp qb number "text")
-                                 eq-form))))))
+    (multiple-value-bind (v scale) (%plain-decimal number)
+      (when v
+        (multiple-value-bind (lo hi) (%quantity-stretch prefix v scale)
+          (when (or lo hi)
+            (%quantity-key-cover lo hi)))))))
+
+(defun %quantity-prefilter (qb col path value)
+  (let ((keys (%quantity-cover value)))
+    (when keys
+      (format nil "~a && ~a"
+              (%quantity-keys-expr col path)
+              (%qp qb (format nil "{~{~d~^,~}}" (sort keys #'<))
+                   "bigint[]")))))
 
 (defun %compile-quantity (qb col paths value)
   (let* ((parts (%split-fhir-values value #\|))
@@ -578,68 +603,82 @@
                          (~{~a~^$~}), got ~d"
                     code (length comps)
                     (mapcar #'second comps) (length parts)))
-      (format nil "(~{~a~^ OR ~})"
-              (mapcar
-               (lambda (root)
-                 (let* ((deep (plusp (length root)))
-                        (pre '())
-                        (tests
-                          (mapcar
-                           (lambda (comp part)
-                             (destructuring-bind (ctype ccode cpaths) comp
-                               (let* ((ptype (intern (string-upcase ctype)
-                                                     :keyword))
-                                      (joined (mapcar
-                                               (lambda (p)
-                                                 (%sp-join root p))
-                                               cpaths)))
-                                 (dolist (p joined)
-                                   (%note-index-candidate
-                                    (%index-candidate rtype ptype p))
-                                   (when (eq ptype :quantity)
-                                     (%note-index-candidate
-                                      (%index-candidate
-                                       rtype :quantity-buckets p))))
-                                 (cons ptype
-                                       (prog1
-                                           (handler-case
-                                               (%compile-typed-value
-                                                qb (if deep "e.value" col)
-                                                rtype ptype cpaths nil nil
-                                                part)
-                                             (fhir-error (c)
-                                               (fhir-error 400 "composite ~a, ~
-                                                                component ~a: ~a"
-                                                           code ccode c)))
-                                         (when deep
-                                           (let ((f (%component-prefilter
-                                                     qb col rtype ptype joined
-                                                     part)))
-                                             (when f (push f pre)))))))))
-                           comps parts))
-                        (driven (and (not deep) (null (rest roots))
-                                     (find-if (lambda (te)
-                                                (member (car te)
-                                                        '(:token :uri)))
-                                              tests))))
-                   (if deep
+      (flet ((comp-of (&rest types)
+               (find-if (lambda (c)
+                          (member (intern (string-upcase (first c)) :keyword)
+                                  types))
+                        comps)))
+        (let* ((token (comp-of :token :uri))
+               (quantity (comp-of :quantity))
+               ;; a token beside a quantity under one root is the shape
+               ;; the multicolumn GIN answers whole
+               (paired (and token quantity (null (rest roots)))))
+          (format nil "(~{~a~^ OR ~})"
+                  (mapcar
+                   (lambda (root)
+                     (let* ((deep (plusp (length root)))
+                            (pre '())
+                            (tests
+                              (mapcar
+                               (lambda (comp part)
+                                 (destructuring-bind (ctype ccode cpaths) comp
+                                   (let* ((ptype (intern (string-upcase ctype)
+                                                         :keyword))
+                                          (joined (mapcar
+                                                   (lambda (p)
+                                                     (%sp-join root p))
+                                                   cpaths)))
+                                     (dolist (p joined)
+                                       (%note-index-candidate
+                                        (%index-candidate rtype ptype p)))
+                                     (cons ptype
+                                           (prog1
+                                               (handler-case
+                                                   (%compile-typed-value
+                                                    qb (if deep "e.value" col)
+                                                    rtype ptype cpaths nil nil
+                                                    part)
+                                                 (fhir-error (c)
+                                                   (fhir-error 400 "composite ~a, ~
+                                                                    component ~a: ~a"
+                                                               code ccode c)))
+                                             (when (or deep
+                                                       (and paired
+                                                            (eq ptype :quantity)))
+                                               (let ((f (%component-prefilter
+                                                         qb col rtype ptype joined
+                                                         part)))
+                                                 (when f (push f pre)))))))))
+                               comps parts))
+                            (driven (and (not deep) (null (rest roots))
+                                         (find-if (lambda (te)
+                                                    (member (car te)
+                                                            '(:token :uri)))
+                                                  tests))))
+                       (when paired
+                         (%note-index-candidate
+                          (%composite-index-candidate
+                           rtype code
+                           (%sp-join root (first (third token)))
+                           (%sp-join root (first (third quantity))))))
                        (format nil "(~{~a~^ AND ~})"
-                               (append (nreverse pre)
-                                       (list (format nil
-                                                     "EXISTS (SELECT 1 FROM jsonb_array_elements(~
-                                                      jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
-                                                      WHERE ~{~a~^ AND ~})"
-                                                     col root
-                                                     (mapcar #'cdr tests)))))
-                       (format nil "(~{~a~^ AND ~})"
-                               (mapcar (lambda (te)
-                                         (if (and driven
-                                                  (not (member (car te)
-                                                               '(:token :uri))))
-                                             (%composite-filter (cdr te))
-                                             (cdr te)))
-                                       tests)))))
-               roots)))))
+                               (append
+                                (nreverse pre)
+                                (if deep
+                                    (list (format nil
+                                                  "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                                                   jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
+                                                   WHERE ~{~a~^ AND ~})"
+                                                  col root
+                                                  (mapcar #'cdr tests)))
+                                    (mapcar (lambda (te)
+                                              (if (and driven
+                                                       (not (member (car te)
+                                                                    '(:token :uri))))
+                                                  (%composite-filter (cdr te))
+                                                  (cdr te)))
+                                            tests))))))
+                   roots)))))))
 
 (defun %compile-simple-clause (qb col rtype code modifier value)
   (let ((entry (%search-param rtype code)))
@@ -657,12 +696,7 @@
       ;; notes its components' candidates itself
       (unless (or (equal modifier "exact") (eq ptype :composite))
         (dolist (path paths)
-          (%note-index-candidate (%index-candidate rtype ptype path))
-          ;; a repeating quantity leaves two candidates,
-          ;; one per condition the compiler emits
-          (when (eq ptype :quantity)
-            (%note-index-candidate
-             (%index-candidate rtype :quantity-buckets path)))))
+          (%note-index-candidate (%index-candidate rtype ptype path))))
       (let ((disjuncts
               (mapcar (lambda (one)
                         (cond
