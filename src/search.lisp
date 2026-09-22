@@ -333,12 +333,15 @@
                expr expr (window "eq")))
       ((equal prefix "sa") (format nil "~a >> ~a" expr (window "eq")))
       ((equal prefix "eb") (format nil "~a << ~a" expr (window "eq")))
-      ((equal prefix "ge")
-       (format nil "(~a && ~a OR ~a <@ ~a)"
-               expr (window "gt") expr (window "eq")))
-      ((equal prefix "le")
-       (format nil "(~a && ~a OR ~a <@ ~a)"
-               expr (window "lt") expr (window "eq")))
+      ((member prefix '("ge" "le") :test #'equal)
+       ;; the convex window holding both halves first, as an operator
+       ;; form an index serves, then the pair itself as a filter
+       (format nil "(~a && ~a AND ~a)"
+               expr (window prefix)
+               (%composite-filter
+                (format nil "(~a && ~a OR ~a <@ ~a)"
+                        expr (window (if (equal prefix "ge") "gt" "lt"))
+                        expr (window "eq")))))
       (t (format nil "~a && ~a" expr (window prefix))))))
 
 (defun %compile-date (qb col paths value)

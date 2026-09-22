@@ -458,6 +458,76 @@
                 (is (search before body)
                     "le must find the period that starts before the day"))))))))
 
+(deftest test-interval-fragment-ge-le-window ()
+  (let ((date (fhirabend::%date-element-expr "r.j" "effective"))
+        (quantity "fhirabend.fhir_quantity_range(r.j->'valueQuantity')"))
+    (flet ((frag (expr prefix fn)
+             (fhirabend::%interval-fragment expr prefix fn "$1::text")))
+      (is (equal "(fhirabend.fhir_date_range(COALESCE(r.j->'effective', r.j->'effectiveDateTime', r.j->'effectivePeriod', r.j->'effectiveInstant')) && fhirabend.fhir_date_window($1::text, 'ge') AND ((fhirabend.fhir_date_range(COALESCE(r.j->'effective', r.j->'effectiveDateTime', r.j->'effectivePeriod', r.j->'effectiveInstant')) && fhirabend.fhir_date_window($1::text, 'gt') OR fhirabend.fhir_date_range(COALESCE(r.j->'effective', r.j->'effectiveDateTime', r.j->'effectivePeriod', r.j->'effectiveInstant')) <@ fhirabend.fhir_date_window($1::text, 'eq')) IS TRUE))"
+                 (frag date "ge" "fhirabend.fhir_date_window")))
+      (is (equal "(fhirabend.fhir_date_range(COALESCE(r.j->'effective', r.j->'effectiveDateTime', r.j->'effectivePeriod', r.j->'effectiveInstant')) && fhirabend.fhir_date_window($1::text, 'le') AND ((fhirabend.fhir_date_range(COALESCE(r.j->'effective', r.j->'effectiveDateTime', r.j->'effectivePeriod', r.j->'effectiveInstant')) && fhirabend.fhir_date_window($1::text, 'lt') OR fhirabend.fhir_date_range(COALESCE(r.j->'effective', r.j->'effectiveDateTime', r.j->'effectivePeriod', r.j->'effectiveInstant')) <@ fhirabend.fhir_date_window($1::text, 'eq')) IS TRUE))"
+                 (frag date "le" "fhirabend.fhir_date_window")))
+      (is (equal "(fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'ge') AND ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt') OR fhirabend.fhir_quantity_range(r.j->'valueQuantity') <@ fhirabend.fhir_number_window($1::text, 'eq')) IS TRUE))"
+                 (frag quantity "ge" "fhirabend.fhir_number_window")))
+      (is (equal "(fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'le') AND ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'lt') OR fhirabend.fhir_quantity_range(r.j->'valueQuantity') <@ fhirabend.fhir_number_window($1::text, 'eq')) IS TRUE))"
+                 (frag quantity "le" "fhirabend.fhir_number_window")))
+      ;; the seven other prefixes keep the shape they had
+      (is (equal "fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')"
+                 (frag quantity "gt" "fhirabend.fhir_number_window")))
+      (is (equal "fhirabend.fhir_quantity_range(r.j->'valueQuantity') <@ fhirabend.fhir_number_window($1::text, 'eq')"
+                 (frag quantity "eq" "fhirabend.fhir_number_window"))))))
+
+(deftest test-end-to-end-date-ge-le-window ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Win~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body))
+                (ids '()))
+            (dolist (period
+                     '(;; in from below, ending inside the day
+                       "{\"start\":\"2021-06-10\",\"end\":\"2021-06-15T12:00:00Z\"}"
+                       ;; wholly inside it
+                       "{\"start\":\"2021-06-15T06:00:00Z\",\"end\":\"2021-06-15T18:00:00Z\"}"
+                       ;; wholly above it
+                       "{\"start\":\"2021-06-20\",\"end\":\"2021-06-25\"}"
+                       ;; starting inside and reaching out above
+                       "{\"start\":\"2021-06-15T12:00:00Z\",\"end\":\"2021-06-20\"}"))
+              (multiple-value-bind (status body)
+                  (curl-rest "POST" "/fhir/Observation"
+                             (format nil "{\"resourceType\":\"Observation\",~
+                                          \"status\":\"final\",~
+                                          \"code\":{\"coding\":[{\"code\":\"~a\"}]},~
+                                          \"subject\":{\"reference\":\"Patient/~a\"},~
+                                          \"effectivePeriod\":~a}"
+                                     fam pid period))
+                (is (= 201 status))
+                (push (fetch-json-string "id" body) ids)))
+            (destructuring-bind (out above inside below) ids
+              (flet ((found (value)
+                       (multiple-value-bind (status body)
+                           (curl-rest "GET"
+                                      (format nil "/fhir/Observation?~
+                                                   subject=Patient/~a&date=~a"
+                                              pid value))
+                         (is (= 200 status))
+                         (loop for id in (list below inside above out)
+                               when (search id body) collect id))))
+                ;; ge: the two above the day and the one inside it; the period
+                ;; reaching in from below is not an answer to ge
+                (is (equal (list inside above out) (found "ge2021-06-15")))
+                ;; le: the mirror, and the period reaching out above is
+                ;; the row its window admits
+                (is (equal (list below inside) (found "le2021-06-15")))
+                (is (equal (list inside) (found "eq2021-06-15")))
+                (is (equal (list above out) (found "gt2021-06-15")))
+                (is (equal (list below) (found "lt2021-06-15"))))))))))
+
 (deftest test-end-to-end-date-choice-element ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
