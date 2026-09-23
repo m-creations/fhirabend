@@ -72,7 +72,15 @@
   (count 0)
   ;; ts_rank expressions of the full-text predicates, for
   ;; Bundle.entry.search.score; empty means no score
-  (ranks '()))
+  (ranks '())
+  ;; (or-string . arms) per disjunction a scan may be split along
+  (arms '()))
+
+(defun %note-arms (qb frags)
+  (let ((clause (format nil "(~{~a~^ OR ~})" frags)))
+    (when (rest frags)
+      (push (cons clause frags) (%qb-arms qb)))
+    clause))
 
 (defun %dynamic-query (sql params)
   (let ((conn postmodern:*database*))
@@ -539,7 +547,7 @@
                           (format nil "(~a AND ~a)" pre walk)
                           walk)))
                 frags))
-        (format nil "(~{~a~^ OR ~})" (nreverse frags))))))
+        (%note-arms qb (nreverse frags))))))
 
 (defun %compile-uri (qb col paths value)
   (let ((frags '()))
@@ -615,73 +623,75 @@
                (quantity (comp-of :quantity))
                ;; a token beside a quantity under one root is the shape
                ;; the multicolumn GIN answers whole
-               (paired (and token quantity (null (rest roots)))))
-          (format nil "(~{~a~^ OR ~})"
-                  (mapcar
-                   (lambda (root)
-                     (let* ((deep (plusp (length root)))
-                            (pre '())
-                            (tests
-                              (mapcar
-                               (lambda (comp part)
-                                 (destructuring-bind (ctype ccode cpaths) comp
-                                   (let* ((ptype (intern (string-upcase ctype)
-                                                         :keyword))
-                                          (joined (mapcar
-                                                   (lambda (p)
-                                                     (%sp-join root p))
-                                                   cpaths)))
-                                     (dolist (p joined)
-                                       (%note-index-candidate
-                                        (%index-candidate rtype ptype p)))
-                                     (cons ptype
-                                           (prog1
-                                               (handler-case
-                                                   (%compile-typed-value
-                                                    qb (if deep "e.value" col)
-                                                    rtype ptype cpaths nil nil
-                                                    part)
-                                                 (fhir-error (c)
-                                                   (fhir-error 400 "composite ~a, ~
-                                                                    component ~a: ~a"
-                                                               code ccode c)))
-                                             (when (or deep
-                                                       (and paired
-                                                            (eq ptype :quantity)))
-                                               (let ((f (%component-prefilter
-                                                         qb col rtype ptype joined
-                                                         part)))
-                                                 (when f (push f pre)))))))))
-                               comps parts))
-                            (driven (and (not deep) (null (rest roots))
-                                         (find-if (lambda (te)
-                                                    (member (car te)
-                                                            '(:token :uri)))
-                                                  tests))))
-                       (when paired
-                         (%note-index-candidate
-                          (%composite-index-candidate
-                           rtype code
-                           (%sp-join root (first (third token)))
-                           (%sp-join root (first (third quantity))))))
-                       (format nil "(~{~a~^ AND ~})"
-                               (append
-                                (nreverse pre)
-                                (if deep
-                                    (list (format nil
-                                                  "EXISTS (SELECT 1 FROM jsonb_array_elements(~
-                                                   jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
-                                                   WHERE ~{~a~^ AND ~})"
-                                                  col root
-                                                  (mapcar #'cdr tests)))
-                                    (mapcar (lambda (te)
-                                              (if (and driven
-                                                       (not (member (car te)
-                                                                    '(:token :uri))))
-                                                  (%composite-filter (cdr te))
-                                                  (cdr te)))
-                                            tests))))))
-                   roots)))))))
+               (paired (and token quantity))
+               (one-root (null (rest roots))))
+          (%note-arms
+           qb
+           (mapcar
+            (lambda (root)
+              (let* ((deep (plusp (length root)))
+                     (pre '())
+                     (tests
+                       (mapcar
+                        (lambda (comp part)
+                          (destructuring-bind (ctype ccode cpaths) comp
+                            (let* ((ptype (intern (string-upcase ctype)
+                                                  :keyword))
+                                   (joined (mapcar
+                                            (lambda (p)
+                                              (%sp-join root p))
+                                            cpaths)))
+                              (dolist (p joined)
+                                (%note-index-candidate
+                                 (%index-candidate rtype ptype p)))
+                              (cons ptype
+                                    (prog1
+                                        (handler-case
+                                            (%compile-typed-value
+                                             qb (if deep "e.value" col)
+                                             rtype ptype cpaths nil nil
+                                             part)
+                                          (fhir-error (c)
+                                            (fhir-error 400 "composite ~a, ~
+                                                             component ~a: ~a"
+                                                        code ccode c)))
+                                      (when (or deep
+                                                (and paired
+                                                     (eq ptype :quantity)))
+                                        (let ((f (%component-prefilter
+                                                  qb col rtype ptype joined
+                                                  part)))
+                                          (when f (push f pre)))))))))
+                        comps parts))
+                     (driven (and (not deep)
+                                  (find-if (lambda (te)
+                                             (member (car te)
+                                                     '(:token :uri)))
+                                           tests))))
+                (when (and paired one-root)
+                  (%note-index-candidate
+                   (%composite-index-candidate
+                    rtype code
+                    (%sp-join root (first (third token)))
+                    (%sp-join root (first (third quantity))))))
+                (format nil "(~{~a~^ AND ~})"
+                        (append
+                         (nreverse pre)
+                         (if deep
+                             (list (format nil
+                                           "EXISTS (SELECT 1 FROM jsonb_array_elements(~
+                                            jsonb_path_query_array(~a, '$.~a[*]')) AS e ~
+                                            WHERE ~{~a~^ AND ~})"
+                                           col root
+                                           (mapcar #'cdr tests)))
+                             (mapcar (lambda (te)
+                                       (if (and driven
+                                                (not (member (car te)
+                                                             '(:token :uri))))
+                                           (%composite-filter (cdr te))
+                                           (cdr te)))
+                                     tests))))))
+            roots)))))))
 
 (defun %compile-simple-clause (qb col rtype code modifier value)
   (let ((entry (%search-param rtype code)))
@@ -1017,6 +1027,35 @@
                               rows)))))))))))
     rows))
 
+(defun %replace-once (string old new)
+  (let ((at (search old string)))
+    (if at
+        (concatenate 'string (subseq string 0 at) new
+                     (subseq string (+ at (length old))))
+        string)))
+
+(defun %arm-wheres (qb clauses order limit)
+  (let ((noted (%qb-arms qb)))
+    (when (and (equal order "") (plusp limit)
+               noted (null (rest noted)))
+      (destructuring-bind (clause . arms) (first noted)
+        (when (= 1 (count-if (lambda (c) (search clause c)) clauses))
+          (mapcar (lambda (arm)
+                    (format nil "WHERE ~{~a~^ AND ~}"
+                            (mapcar (lambda (c)
+                                      (%replace-once c clause arm))
+                                    clauses)))
+                  arms))))))
+
+(defun %page-sql (table cols where arm-wheres order limit)
+  (flet ((scan (w)
+           (format nil "SELECT ~a FROM ~a r ~a ~a LIMIT ~d"
+                   cols table w order limit)))
+    (if arm-wheres
+        (format nil "SELECT * FROM (~{(~a)~^ UNION ~}) u LIMIT ~d"
+                (mapcar #'scan arm-wheres) limit)
+        (scan where))))
+
 (defun %rest-search (rtype query-string)
   (let ((table (gethash rtype *resource-types*))
         (plan (%rbac-plan rtype)))
@@ -1158,9 +1197,9 @@
                                        (second param))))))
       (let ((scope (%rbac-scope-clause plan :search rtype qb "r.j")))
         (when scope (push scope clauses)))
-      (let* ((where (if clauses
-                        (format nil "WHERE ~{~a~^ AND ~}"
-                                (nreverse clauses))
+      (let* ((clauses (nreverse clauses))
+             (where (if clauses
+                        (format nil "WHERE ~{~a~^ AND ~}" clauses)
                         ""))
              (where-params (nreverse (%qb-params qb)))
              ;; a score only where full-text is involved; of several
@@ -1173,7 +1212,10 @@
              (order (if sort-keys
                         (%order-by rtype (nreverse sort-keys) score-expr)
                         ""))
-             (limit (min page-size (or max-results page-size))))
+             (limit (min page-size (or max-results page-size)))
+             ;; an unsorted page of a disjunction may be assembled
+             ;; from a scan per arm
+             (arm-wheres (%arm-wheres qb clauses order limit)))
         (multiple-value-bind (select-sql select-params)
             (if mask
                 (values "binary_jsonb_out(r.j)~*" '())
@@ -1183,11 +1225,12 @@
             (let* ((matches
                      (unless (zerop limit)
                        (%dynamic-query
-                        (format nil "SELECT ~a, id::text~@[, ~a~] FROM ~a r ~a ~a LIMIT ~d"
-                                (format nil select-sql
-                                        (1+ (length where-params)))
-                                score-expr
-                                (%qtable table) where order limit)
+                        (%page-sql (%qtable table)
+                                   (format nil "~a, id::text~@[, ~a~]"
+                                           (format nil select-sql
+                                                   (1+ (length where-params)))
+                                           score-expr)
+                                   where arm-wheres order limit)
                         (append where-params select-params))))
                    (total (unless (equal total-mode "none")
                             (caar (%dynamic-query

@@ -883,6 +883,107 @@
                                         8480-6%24gtx" pid))
               (is (= 400 status))
               (is (search "component-value-quantity" body))))))))
+
+(deftest test-union-of-arms-sql ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (labels ((page (pairs &key (order "") (limit 20))
+                 (let* ((qb (fhirabend::make-%query-builder))
+                        (clauses
+                          (loop for (code value) in pairs
+                                collect (fhirabend::%compile-simple-clause
+                                         qb "r.j" "Observation" code nil
+                                         value)))
+                        (where (format nil "WHERE ~{~a~^ AND ~}" clauses)))
+                   (values (fhirabend::%page-sql
+                            "r4.\"observation\"" "j::text, id::text" where
+                            (fhirabend::%arm-wheres qb clauses order limit)
+                            order limit)
+                           where))))
+        (ensure-server)
+        ;; the two-root parameter alone: one scan per arm, the page
+        ;; size on each of them and on the union
+        (is (equal "SELECT * FROM ((SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')))  LIMIT 20) UNION (SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt')))))  LIMIT 20)) u LIMIT 20"
+                   (page '(("combo-value-quantity" "gt80")))))
+        ;; beside a second clause: the subject stands in both arms
+        (is (equal "SELECT * FROM ((SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt'))) AND ((r.j->'subject' @? '$.reference ? (@ == \"Patient/x\")'))  LIMIT 20) UNION (SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt'))))) AND ((r.j->'subject' @? '$.reference ? (@ == \"Patient/x\")'))  LIMIT 20)) u LIMIT 20"
+                   (page '(("combo-value-quantity" "gt80")
+                           ("subject" "Patient/x")))))
+        ;; sorted: the OR, and one scan
+        (is (equal "SELECT j::text, id::text FROM r4.\"observation\" r WHERE (((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')) OR (fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt')))))) ORDER BY COALESCE(jsonb_path_query_first(r.j, '$.effective'::jsonpath), jsonb_path_query_first(r.j, '$.effectiveDateTime'::jsonpath)) ASC NULLS LAST, r.id LIMIT 20"
+                   (page '(("combo-value-quantity" "gt80"))
+                         :order (fhirabend::%order-by "Observation"
+                                                      '("date") nil))))
+        ;; _total=accurate counts over the OR, page or no page
+        (is (equal "WHERE (((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')) OR (fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt'))))))"
+                   (nth-value 1 (page '(("combo-value-quantity" "gt80"))))))
+        ;; a page of no rows has no arm to stop early
+        (is (null (nth-value
+                   0 (let* ((qb (fhirabend::make-%query-builder))
+                            (clauses
+                              (list (fhirabend::%compile-simple-clause
+                                     qb "r.j" "Observation"
+                                     "combo-value-quantity" nil "gt80"))))
+                       (fhirabend::%arm-wheres qb clauses "" 0))))))))
+
+(deftest test-end-to-end-union-of-arms ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Uni~d" (get-universal-time))))
+        (ensure-server)
+        (labels ((patient ()
+                   (multiple-value-bind (status body)
+                       (curl-rest "POST" "/fhir/Patient"
+                                  (format nil "{\"resourceType\":\"Patient\",~
+                                               \"name\":[{\"family\":\"~a\"}]}"
+                                          fam))
+                     (is (= 201 status))
+                     (fetch-json-string "id" body)))
+                 (obs (pid root component)
+                   (multiple-value-bind (status body)
+                       (curl-rest "POST" "/fhir/Observation"
+                                  (format nil "{\"resourceType\":\"Observation\",~
+                                               \"status\":\"final\",~
+                                               \"code\":{\"coding\":[{\"code\":\"~a\"}]},~
+                                               \"subject\":{\"reference\":\"Patient/~a\"}~
+                                               ~@[,\"valueQuantity\":{\"value\":~d,\"unit\":\"mg\"}~]~
+                                               ~@[,\"component\":[{\"code\":{\"coding\":~
+                                                 [{\"code\":\"cmp\"}]},~
+                                                 \"valueQuantity\":{\"value\":~d,\"unit\":\"mg\"}}]~]}"
+                                          fam pid root component))
+                     (is (= 201 status))
+                     (fetch-json-string "id" body)))
+                 (found (pid count)
+                   (multiple-value-bind (status body)
+                       (curl-rest "GET"
+                                  (format nil "/fhir/Observation?~
+                                               subject=Patient/~a&~
+                                               combo-value-quantity=eq4242&~
+                                               _count=~d"
+                                          pid count))
+                     (is (= 200 status))
+                     body)))
+          ;; both arms return the same row, and the page holds it once
+          (let* ((pid (patient))
+                 (id (obs pid 4242 4242))
+                 (body (found pid 20)))
+            (is (search id body))
+            (is (= 1 (count-substring "fullUrl" body))
+                "a row both arms return appears once"))
+          ;; one arm short of the page, the other filling it
+          (let* ((pid (patient))
+                 (root (loop repeat 2 collect (obs pid 4242 nil)))
+                 (comp (loop repeat 8 collect (obs pid nil 4242)))
+                 (other (loop repeat 3 collect (obs pid 7 nil)))
+                 (body (found pid 5)))
+            (is (= 5 (count-substring "fullUrl" body))
+                "the arm that has rows fills the page")
+            (dolist (id other)
+              (is (null (search id body))
+                  "a row that does not match is not on the page"))
+            (is (= 5 (count-if (lambda (id) (search id body))
+                               (append root comp)))
+                "every row on the page matches"))))))
 (deftest test-end-to-end-uri-search ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
