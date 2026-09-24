@@ -119,15 +119,6 @@
               col path vars-placeholder)
       (format nil "jsonb_path_exists(~a, '~a'::jsonpath)" col path)))
 
-(defun %sql-quote (string)
-  (with-output-to-string (s)
-    (loop for ch across string
-          do (write-char ch s)
-             (when (char= ch #\') (write-char #\' s)))))
-
-(defun %jp-lit (value)
-  (%sql-quote (%json-escape value)))
-
 (defun %single-segment-p (path)
   (not (find #\. path)))
 
@@ -165,8 +156,8 @@
                    (first parts)))
          (frags '()))
     (flet ((shapes (root c-lit s-lit)
-             ;; ROOT is the jsonpath prefix the shapes hang off; the
-             ;; literals are inlined, escaped by %JP-LIT
+             ;; ROOT is the jsonpath prefix of the shapes; literals are
+             ;; escaped by %JSON-ESCAPE and the path is a parameter
              (let ((c (format nil "\"~a\"" c-lit))
                    (s (format nil "\"~a\"" s-lit)))
                (cond
@@ -192,11 +183,13 @@
                      (list (format nil "~a ? (@ == ~a)" root code)))))))))
       (dolist (path paths)
         ;; indexable: GIN jsonb_path_ops on (j->'head')
-        ;; serves @?; the rest of the path is in the jsonpath
+        ;; serves @?; the rest of the path is a parameter
         (multiple-value-bind (head tail) (%path-split path)
-          (dolist (jp (shapes (format nil "$~a" tail) (%jp-lit code)
-                              (and system (%jp-lit system))))
-            (push (format nil "~a->'~a' @? '~a'" col head jp) frags)))))
+          (dolist (jp (shapes (format nil "$~a" tail) (%json-escape code)
+                              (and system (%json-escape system))))
+            (push (format nil "~a->'~a' @? ~a" col head
+                          (%qp qb jp "jsonpath"))
+                  frags)))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %text-contains (col root value)
@@ -553,10 +546,12 @@
   (let ((frags '()))
     (dolist (path paths)
       (if (%single-segment-p path)
-          ;; indexable: GIN jsonb_path_ops on (j->'path'); lax jsonpath
-          ;; unwraps the array, so 0..1 and 0..* uri elements both match
-          (push (format nil "~a->'~a' @? '$ ? (@ == \"~a\")'"
-                        col path (%jp-lit value))
+          ;; indexable: GIN jsonb_path_ops on (j->'path'), path as a
+          ;; parameter; lax jsonpath unwraps a 0..* uri element's array
+          (push (format nil "~a->'~a' @? ~a" col path
+                        (%qp qb (format nil "$ ? (@ == \"~a\")"
+                                        (%json-escape value))
+                             "jsonpath"))
                 frags)
           (let ((v (%qp qb (%vars-json "v" value))))
             (push (%jp-exists col (format nil "$.~a ? (@ == $v)" path) v)
@@ -564,7 +559,6 @@
     (format nil "(~{~a~^ OR ~})" frags)))
 
 (defun %compile-reference (qb col paths targets value)
-  (declare (ignore qb))
   (let ((frags '())
         (literals (if (or (find #\/ value) (find #\: value))
                       (list value)
@@ -575,10 +569,12 @@
     (dolist (path paths)
       (dolist (literal literals)
         ;; indexable: GIN jsonb_path_ops on (j->'head') serves @? at
-        ;; any cardinality and path depth
+        ;; any cardinality and path depth; the path is a parameter
         (multiple-value-bind (head tail) (%path-split path)
-          (push (format nil "~a->'~a' @? '$~a.reference ? (@ == \"~a\")'"
-                        col head tail (%jp-lit literal))
+          (push (format nil "~a->'~a' @? ~a" col head
+                        (%qp qb (format nil "$~a.reference ? (@ == \"~a\")"
+                                        tail (%json-escape literal))
+                             "jsonpath"))
                 frags))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
