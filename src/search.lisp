@@ -186,49 +186,85 @@
 
 ;;; Per-type value compilers: each returns one SQL disjunct.
 
-(defun %compile-token (qb col paths value)
+(defparameter +token-shape-kinds+
+  '(:concept :coding :value :primitive :boolean))
+
+(defun %primitive-type-p (type)
+  (and (plusp (length type))
+       (or (lower-case-p (char type 0))
+           (eql 0 (search "System." type)))))
+
+(defun %token-shape-kind (type)
+  (cond ((equal type "CodeableConcept") :concept)
+        ((equal type "Coding") :coding)
+        ((member type '("Identifier" "ContactPoint") :test #'equal) :value)
+        ((equal type "boolean") :boolean)
+        ((%primitive-type-p type) :primitive)
+        (t :any)))
+
+(defun %token-kinds (types)
+  ;; a choice element keeps every shape its types take; a type
+  ;; not in the list above takes every shape
+  (let ((kinds (remove-duplicates (mapcar #'%token-shape-kind types))))
+    (if (or (null kinds) (member :any kinds))
+        +token-shape-kinds+
+        kinds)))
+
+(defun %compile-token (qb col paths types value)
   (let* ((parts (%split-fhir-values value #\|))
          (system (when (>= (length parts) 2) (first parts)))
          (code (if (>= (length parts) 2)
                    (or (second parts) "")
                    (first parts)))
          (frags '()))
-    (flet ((shapes (root c-lit s-lit)
-             ;; ROOT is the jsonpath prefix of the shapes; literals are
-             ;; escaped by %JSON-ESCAPE and the path is a parameter
-             (let ((c (format nil "\"~a\"" c-lit))
-                   (s (format nil "\"~a\"" s-lit)))
-               (cond
-                 ((and system (plusp (length system))
-                       (plusp (length code)))
-                  (list (format nil "~a.coding ? (@.code == ~a && @.system == ~a)" root c s)
-                        (format nil "~a ? (@.code == ~a && @.system == ~a)" root c s)
-                        (format nil "~a ? (@.value == ~a && @.system == ~a)" root c s)))
-                 ((and system (plusp (length system)))
-                  (list (format nil "~a.coding ? (@.system == ~a)" root s)
-                        (format nil "~a ? (@.system == ~a)" root s)))
-                 ((and system (zerop (length system)))
-                  (list (format nil "~a.coding ? (@.code == ~a && !exists(@.system))" root c)
-                        (format nil "~a ? (@.code == ~a && !exists(@.system))" root c)
-                        (format nil "~a ? (@ == ~a)" root c)))
-                 (t
-                  (append
-                   (list (format nil "~a.coding ? (@.code == ~a)" root c)
-                         (format nil "~a ? (@.code == ~a)" root c)
-                         (format nil "~a ? (@.value == ~a)" root c)
-                         (format nil "~a ? (@ == ~a)" root c))
-                   (when (member code '("true" "false") :test #'equal)
-                     (list (format nil "~a ? (@ == ~a)" root code)))))))))
-      (dolist (path paths)
-        ;; indexable: GIN jsonb_path_ops on (j->'head')
-        ;; serves @?; the rest of the path is a parameter
-        (multiple-value-bind (head tail) (%path-split path)
-          (dolist (jp (shapes (format nil "$~a" tail) (%json-escape code)
-                              (and system (%json-escape system))))
-            (push (format nil "~a->'~a' @? ~a" col head
-                          (%qp qb jp "jsonpath"))
-                  frags)))))
-    (format nil "(~{~a~^ OR ~})" frags)))
+    (flet ((shapes (root c-lit s-lit kinds)
+             ;; ROOT is the jsonpath prefix; literals are escaped by
+             ;; %JSON-ESCAPE; KINDS selects shapes, each written once
+             (let* ((c (format nil "\"~a\"" c-lit))
+                    (s (format nil "\"~a\"" s-lit))
+                    (by-kind
+                      (cond
+                        ((and system (plusp (length system))
+                              (plusp (length code)))
+                         (list (cons :concept (format nil "~a.coding ? (@.code == ~a && @.system == ~a)" root c s))
+                               (cons :coding (format nil "~a ? (@.code == ~a && @.system == ~a)" root c s))
+                               (cons :value (format nil "~a ? (@.value == ~a && @.system == ~a)" root c s))))
+                        ((and system (plusp (length system)))
+                         (list (cons :concept (format nil "~a.coding ? (@.system == ~a)" root s))
+                               (cons :coding (format nil "~a ? (@.system == ~a)" root s))
+                               (cons :value (format nil "~a ? (@.system == ~a)" root s))))
+                        ((and system (zerop (length system)))
+                         (list (cons :concept (format nil "~a.coding ? (@.code == ~a && !exists(@.system))" root c))
+                               (cons :coding (format nil "~a ? (@.code == ~a && !exists(@.system))" root c))
+                               (cons :primitive (format nil "~a ? (@ == ~a)" root c))))
+                        (t
+                         (append
+                          (list (cons :concept (format nil "~a.coding ? (@.code == ~a)" root c))
+                                (cons :coding (format nil "~a ? (@.code == ~a)" root c))
+                                (cons :value (format nil "~a ? (@.value == ~a)" root c))
+                                (cons :primitive (format nil "~a ? (@ == ~a)" root c)))
+                          (when (member code '("true" "false") :test #'equal)
+                            (list (cons :boolean (format nil "~a ? (@ == ~a)" root code)))))))))
+               (remove-duplicates
+                (loop for (kind . jp) in by-kind
+                      when (member kind kinds) collect jp)
+                :test #'equal :from-end t))))
+      (loop for path in paths
+            for path-types in (or types (make-list (length paths)))
+            do
+               ;; indexable: GIN jsonb_path_ops on (j->'head')
+               ;; serves @?; the rest of the path is a parameter
+               (multiple-value-bind (head tail) (%path-split path)
+                 (dolist (jp (shapes (format nil "$~a" tail)
+                                     (%json-escape code)
+                                     (and system (%json-escape system))
+                                     (%token-kinds path-types)))
+                   (push (format nil "~a->'~a' @? ~a" col head
+                                 (%qp qb jp "jsonpath"))
+                         frags)))))
+    (if frags
+        (format nil "(~{~a~^ OR ~})" frags)
+        "FALSE")))
 
 (defun %text-contains (col root value)
   (%jp-exists col
@@ -616,9 +652,16 @@
                 frags))))
     (format nil "(~{~a~^ OR ~})" frags)))
 
-(defun %compile-typed-value (qb col rtype ptype paths targets modifier value)
+(defun %path-types (rtype paths)
+  (when *search-path-types*
+    (mapcar (lambda (path)
+              (gethash (cons rtype path) *search-path-types*))
+            paths)))
+
+(defun %compile-typed-value (qb col rtype ptype paths types targets
+                             modifier value)
   (ecase ptype
-    (:token (%compile-token qb col paths value))
+    (:token (%compile-token qb col paths types value))
     (:string (%compile-string qb col rtype paths modifier value))
     (:date (%compile-date qb col paths value))
     (:number (%compile-number qb col paths value))
@@ -629,6 +672,7 @@
 (defun %component-prefilter (qb col rtype ptype paths value)
   (case ptype
     ((:token :uri) (%compile-typed-value qb col rtype ptype paths
+                                         (%path-types rtype paths)
                                          nil nil value))
     (:quantity
      (let ((frags (remove nil (mapcar (lambda (path)
@@ -683,8 +727,9 @@
                                         (handler-case
                                             (%compile-typed-value
                                              qb (if deep "e.value" col)
-                                             rtype ptype cpaths nil nil
-                                             part)
+                                             rtype ptype cpaths
+                                             (%path-types rtype joined)
+                                             nil nil part)
                                           (fhir-error (c)
                                             (fhir-error 400 "composite ~a, ~
                                                              component ~a: ~a"
@@ -764,6 +809,7 @@
                                                components one))
                           (t
                            (%compile-typed-value qb col rtype ptype paths
+                                                 (%path-types rtype paths)
                                                  targets modifier one))))
                       (%split-fhir-values value #\,))))
         (format nil "(~{~a~^ OR ~})" disjuncts)))))
