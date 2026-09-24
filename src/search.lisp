@@ -82,11 +82,49 @@
       (push (cons clause frags) (%qb-arms qb)))
     clause))
 
+(defvar *statement-names*
+  (make-hash-table :test 'eq :weakness :key :synchronized t))
+
+(defstruct (%statements (:conc-name %st-))
+  (names (make-hash-table :test 'equal))  ; SQL text -> statement name
+  (order '())                             ; the same texts, newest first
+  (next 0))
+
+(defparameter *max-prepared-statements* 200)
+
+(defun %open-statements (conn)
+  (declare (ignore conn))
+  (make-%statements))
+
+(defun %statement-name (conn sql)
+  (let* ((cache (or (gethash conn *statement-names*)
+                    (setf (gethash conn *statement-names*)
+                          (%open-statements conn))))
+         (names (%st-names cache)))
+    (or (gethash sql names)
+        (let ((name (format nil "fa~d" (incf (%st-next cache)))))
+          (cl-postgres:prepare-query conn name sql)
+          (setf (gethash sql names) name)
+          (push sql (%st-order cache))
+          (when (> (hash-table-count names) *max-prepared-statements*)
+            (let* ((oldest (car (last (%st-order cache))))
+                   (evicted (gethash oldest names)))
+              (setf (%st-order cache) (nbutlast (%st-order cache)))
+              (remhash oldest names)
+              (cl-postgres:exec-query
+               conn (format nil "DEALLOCATE ~a" evicted))))
+          name))))
+
 (defun %dynamic-query (sql params)
   (let ((conn postmodern:*database*))
-    (cl-postgres:prepare-query conn "" sql)
-    (cl-postgres:exec-prepared conn "" params
-                               'cl-postgres:list-row-reader)))
+    (flet ((run ()
+             (cl-postgres:exec-prepared
+              conn (%statement-name conn sql) params
+              'cl-postgres:list-row-reader)))
+      (handler-case (run)
+        (cl-postgres-error:invalid-sql-statement-name ()
+          (remhash conn *statement-names*)
+          (run))))))
 
 (defun %dynamic-query-rows (sql params fn)
   (let ((conn postmodern:*database*))
