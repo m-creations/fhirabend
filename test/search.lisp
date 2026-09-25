@@ -984,6 +984,174 @@
             (is (= 5 (count-if (lambda (id) (search id body))
                                (append root comp)))
                 "every row on the page matches"))))))
+
+(deftest test-registry-path-types ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (fhirabend::with-tenant ((fhirabend::%effective-tenant))
+          (flet ((types (rtype path)
+                   (gethash (cons rtype path)
+                            fhirabend::*search-path-types*))
+                 (model-types (path)
+                   (schematicl-fhirpath:element-types-at-path
+                    (fhirabend::%tenant-model) path)))
+            (is (equal '("CodeableConcept") (types "Observation" "code")))
+            (is (equal '("CodeableConcept") (types "Observation" "category")))
+            (is (equal '("CodeableConcept")
+                       (types "Observation" "component.code")))
+            (is (equal '("Coding") (types "Encounter" "class")))
+            (is (equal '("Identifier") (types "Patient" "identifier")))
+            (is (equal '("ContactPoint") (types "Patient" "telecom")))
+            (is (equal '("code") (types "Encounter" "status")))
+            (is (equal '("code") (types "Patient" "gender")))
+            (is (equal '("Reference") (types "Observation" "subject")))
+            (is (equal '("uri") (types "ValueSet" "url")))
+            ;; a choice element keeps every type its path allows
+            (is (equal '("boolean" "dateTime")
+                       (model-types "Patient.deceased[x]")))
+            (is (member "CodeableConcept" (model-types "Observation.value[x]")
+                        :test #'equal))
+            (is (equal '("CodeableConcept" "Quantity" "Range" "Reference"
+                         "boolean")
+                       (types "Group" "characteristic.value")))
+            ;; and the kinds the compiler writes shapes for follow
+            (is (equal '(:concept) (fhirabend::%token-kinds
+                                    '("CodeableConcept"))))
+            (is (equal '(:value) (fhirabend::%token-kinds '("Identifier"))))
+            (is (equal '(:boolean :primitive)
+                       (fhirabend::%token-kinds '("boolean" "dateTime"))))
+            ;; unresolved, and a type with no shape of its own
+            (is (equal fhirabend::+token-shape-kinds+
+                       (fhirabend::%token-kinds nil)))
+            (is (equal fhirabend::+token-shape-kinds+
+                       (fhirabend::%token-kinds
+                        (types "Group" "characteristic.value")))))))))
+
+(deftest test-token-shape-sql ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (fhirabend::with-tenant ((fhirabend::%effective-tenant))
+          (flet ((clause (rtype code value)
+                   (let* ((qb (fhirabend::make-%query-builder))
+                          (sql (fhirabend::%compile-simple-clause
+                                qb "r.j" rtype code nil value)))
+                     (list sql (reverse (fhirabend::%qb-params qb))))))
+            ;; CodeableConcept, in its four spellings
+            (is (equal '("((r.j->'code' @? $1::jsonpath))"
+                         ("$.coding ? (@.code == \"8867-4\")"))
+                       (clause "Observation" "code" "8867-4")))
+            (is (equal '("((r.j->'code' @? $1::jsonpath))"
+                         ("$.coding ? (@.code == \"8867-4\" && @.system == \"http://loinc.org\")"))
+                       (clause "Observation" "code" "http://loinc.org|8867-4")))
+            (is (equal '("((r.j->'code' @? $1::jsonpath))"
+                         ("$.coding ? (@.system == \"http://loinc.org\")"))
+                       (clause "Observation" "code" "http://loinc.org|")))
+            (is (equal '("((r.j->'code' @? $1::jsonpath))"
+                         ("$.coding ? (@.code == \"8867-4\" && !exists(@.system))"))
+                       (clause "Observation" "code" "|8867-4")))
+            ;; Coding, Identifier, ContactPoint, a primitive, a boolean
+            (is (equal '("((r.j->'class' @? $1::jsonpath))"
+                         ("$ ? (@.code == \"AMB\")"))
+                       (clause "Encounter" "class" "AMB")))
+            (is (equal '("((r.j->'identifier' @? $1::jsonpath))"
+                         ("$ ? (@.value == \"12345\" && @.system == \"urn:oid:1.2.3\")"))
+                       (clause "Patient" "identifier" "urn:oid:1.2.3|12345")))
+            (is (equal '("((r.j->'telecom' @? $1::jsonpath))"
+                         ("$ ? (@.value == \"555-1234\")"))
+                       (clause "Patient" "telecom" "555-1234")))
+            (is (equal '("((r.j->'status' @? $1::jsonpath))"
+                         ("$ ? (@ == \"finished\")"))
+                       (clause "Encounter" "status" "finished")))
+            (is (equal '("((r.j->'active' @? $1::jsonpath))"
+                         ("$ ? (@ == true)"))
+                       (clause "Patient" "active" "true")))
+            ;; the token half of a composite, at the root and under
+            ;; the repeating element
+            (is (search "(r.j->'code' @? $1::jsonpath)"
+                        (first (clause "Observation" "code-value-quantity"
+                                       "8867-4$lt60"))))
+            (is (equal "$.coding ? (@.code == \"8867-4\")"
+                       (first (second (clause "Observation"
+                                              "code-value-quantity"
+                                              "8867-4$lt60")))))
+            (is (equal '("$.coding ? (@.code == \"8462-4\")"
+                         "$.code.coding ? (@.code == \"8462-4\")")
+                       (subseq (second (clause
+                                        "Observation"
+                                        "component-code-value-quantity"
+                                        "8462-4$lt60"))
+                               0 2)))
+            ;; a system on an element that cannot carry one
+            (is (equal '("(FALSE)" ())
+                       (clause "Encounter" "status"
+                               "http://hl7.org/fhir/encounter-status|finished")))
+            ;; no types: every shape, as before the phase
+            (let ((qb (fhirabend::make-%query-builder)))
+              (is (equal "(r.j->'code' @? $5::jsonpath OR r.j->'code' @? $4::jsonpath OR r.j->'code' @? $3::jsonpath OR r.j->'code' @? $2::jsonpath OR r.j->'code' @? $1::jsonpath)"
+                         (fhirabend::%compile-token qb "r.j" '("code") nil
+                                                    "true")))
+              (is (equal '("$.coding ? (@.code == \"true\")"
+                           "$ ? (@.code == \"true\")"
+                           "$ ? (@.value == \"true\")"
+                           "$ ? (@ == \"true\")"
+                           "$ ? (@ == true)")
+                         (reverse (fhirabend::%qb-params qb))))))))))
+
+(deftest test-end-to-end-token-element-types ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let* ((stamp (format nil "~d" (get-universal-time)))
+             (value (format nil "mrn-~a" stamp))
+             (system "http://example.org/mrn")
+             (class-system
+               "http://terminology.hl7.org/CodeSystem/v3-ActCode"))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"identifier\":[{\"system\":\"~a\",~
+                                                    \"value\":\"~a\"}]}"
+                               system value))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (is (= 201 (curl-rest
+                        "POST" "/fhir/Encounter"
+                        (format nil "{\"resourceType\":\"Encounter\",~
+                                     \"status\":\"finished\",~
+                                     \"class\":{\"system\":\"~a\",~
+                                               \"code\":\"AMB\"},~
+                                     \"subject\":{\"reference\":\"Patient/~a\"}}"
+                                class-system pid))))
+            (flet ((total (path &rest args)
+                     (multiple-value-bind (status body)
+                         (curl-rest "GET" (apply #'format nil path args))
+                       (is (= 200 status))
+                       (fetch-total body))))
+              ;; Identifier: the value alone, and with its system
+              (is (= 1 (total "/fhir/Patient?identifier=~a" value)))
+              (is (= 1 (total "/fhir/Patient?identifier=~a|~a"
+                              system value)))
+              (is (= 0 (total "/fhir/Patient?identifier=http://example.org/other|~a"
+                              value)))
+              ;; Coding: the code alone, and with its system
+              (is (= 1 (total "/fhir/Encounter?subject=Patient/~a&class=AMB"
+                              pid)))
+              (is (= 1 (total "/fhir/Encounter?subject=Patient/~a&class=~a|AMB"
+                              pid class-system)))
+              (is (= 0 (total "/fhir/Encounter?subject=Patient/~a&~
+                               class=http://example.org/other|AMB"
+                              pid)))
+              ;; the primitive beside them
+              (is (= 1 (total "/fhir/Encounter?subject=Patient/~a&~
+                               status=finished"
+                              pid)))
+              (is (= 0 (total "/fhir/Encounter?subject=Patient/~a&~
+                               status=planned"
+                              pid)))))))))
 (deftest test-end-to-end-uri-search ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")
