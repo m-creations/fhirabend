@@ -74,7 +74,10 @@
   ;; Bundle.entry.search.score; empty means no score
   (ranks '())
   ;; (or-string . arms) per disjunction a scan may be split along
-  (arms '()))
+  (arms '())
+  ;; the parameter type of each clause %COMPILE-SIMPLE-CLAUSE
+  ;; wrote; decides whether the statement may be named
+  (kinds '()))
 
 (defun %note-arms (qb frags)
   (let ((clause (format nil "(~{~a~^ OR ~})" frags)))
@@ -115,16 +118,29 @@
                conn (format nil "DEALLOCATE ~a" evicted))))
           name))))
 
-(defun %dynamic-query (sql params)
+(defun %dynamic-query (sql params &optional (named t))
   (let ((conn postmodern:*database*))
     (flet ((run ()
+             (unless named
+               (cl-postgres:prepare-query conn "" sql))
              (cl-postgres:exec-prepared
-              conn (%statement-name conn sql) params
+              conn (if named (%statement-name conn sql) "") params
               'cl-postgres:list-row-reader)))
       (handler-case (run)
         (cl-postgres-error:invalid-sql-statement-name ()
           (remhash conn *statement-names*)
           (run))))))
+
+(defparameter *unnamed-clause-kinds* '(:token :uri :reference))
+
+(defun %unnamed-statement-p (qb clauses)
+  (let ((kinds (%qb-kinds qb)))
+    (and clauses
+         ;; chain, _id, full-text and scope clauses note no kind,
+         ;; so the counts disagree
+         (= (length kinds) (length clauses))
+         (every (lambda (kind) (member kind *unnamed-clause-kinds*))
+                kinds))))
 
 (defun %dynamic-query-rows (sql params fn)
   (let ((conn postmodern:*database*))
@@ -812,6 +828,9 @@
                                                  (%path-types rtype paths)
                                                  targets modifier one))))
                       (%split-fhir-values value #\,))))
+        ;; the clause kind for the naming rule; :text on a token
+        ;; counts as full-text
+        (push (if (equal modifier "text") :text ptype) (%qb-kinds qb))
         (format nil "(~{~a~^ OR ~})" disjuncts)))))
 
 (defun %compile-chained-clause (qb col rtype name value)
@@ -1295,7 +1314,10 @@
              (limit (min page-size (or max-results page-size)))
              ;; an unsorted page of a disjunction may be assembled
              ;; from a scan per arm
-             (arm-wheres (%arm-wheres qb clauses order limit)))
+             (arm-wheres (%arm-wheres qb clauses order limit))
+             ;; a page of plain token predicates runs unnamed: its
+             ;; generic plan is wrong
+             (named (not (%unnamed-statement-p qb clauses))))
         (multiple-value-bind (select-sql select-params)
             (if mask
                 (values "binary_jsonb_out(r.j)~*" '())
@@ -1311,12 +1333,13 @@
                                                    (1+ (length where-params)))
                                            score-expr)
                                    where arm-wheres order limit)
-                        (append where-params select-params))))
+                        (append where-params select-params)
+                        named)))
                    (total (unless (equal total-mode "none")
                             (caar (%dynamic-query
                                    (format nil "SELECT count(*) FROM ~a r ~a"
                                            (%qtable table) where)
-                                   where-params))))
+                                   where-params named))))
                    (match-ids (mapcar #'second matches))
                    (match-rows (mapcar (lambda (row)
                                          ;; (type id json [score])
