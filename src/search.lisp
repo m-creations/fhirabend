@@ -593,13 +593,38 @@
           (when (or lo hi)
             (%quantity-key-cover lo hi)))))))
 
-(defun %quantity-prefilter (qb col path value)
-  (let ((keys (%quantity-cover value)))
-    (when keys
-      (format nil "~a && ~a"
-              (%quantity-keys-expr col path)
-              (%qp qb (format nil "{~{~d~^,~}}" (sort keys #'<))
-                   "bigint[]")))))
+(defparameter *quantity-bound-shapes*
+  '(("gt" "hi" ">" "lower" "gt")
+    ("sa" "hi" ">" "lower" "gt")
+    ("ge" "hi" ">" "lower" "ge")
+    ("lt" "lo" "<" "upper" "lt")
+    ("eb" "lo" "<" "upper" "lt")
+    ("le" "lo" "<" "upper" "le")))
+
+(defun %quantity-bound-expr (bound col path)
+  (format nil "fhirabend.fhir_quantity_~a(jsonb_path_query_array(~a, '$.~a'))"
+          bound col path))
+
+(defun %quantity-bound-condition (qb col path value)
+  ;; the B-tree condition, or NIL where the prefix is not one-sided
+  ;; or the number is not one fhir_number_bounds reads
+  (multiple-value-bind (prefix number)
+      (%value-prefix (first (%split-fhir-values value #\|)))
+    (let ((shape (assoc prefix *quantity-bound-shapes* :test #'equal)))
+      (when (and shape (%plain-decimal number))
+        (destructuring-bind (bound op edge mode) (rest shape)
+          (format nil "~a ~a ~a(fhirabend.fhir_number_window(~a, '~a'))"
+                  (%quantity-bound-expr bound col path) op edge
+                  (%qp qb number "text") mode))))))
+
+(defun %quantity-prefilter (qb col path value &optional bounds)
+  (or (and bounds (%quantity-bound-condition qb col path value))
+      (let ((keys (%quantity-cover value)))
+        (when keys
+          (format nil "~a && ~a"
+                  (%quantity-keys-expr col path)
+                  (%qp qb (format nil "{~{~d~^,~}}" (sort keys #'<))
+                       "bigint[]"))))))
 
 (defun %compile-quantity (qb col paths value)
   (let* ((parts (%split-fhir-values value #\|))
@@ -625,7 +650,7 @@
                                     col path
                                     (%quantity-fragment qb "e.value" prefix
                                                         number system code)))
-                          (pre (%quantity-prefilter qb col path value)))
+                          (pre (%quantity-prefilter qb col path value t)))
                       (if pre
                           (format nil "(~a AND ~a)" pre walk)
                           walk)))
@@ -800,11 +825,14 @@
                           (and (eq ptype :token)
                                (equal modifier "text")))))
         (fhir-error 400 "unsupported modifier :~a on ~a" modifier code))
-      ;; note the queried path for adaptive indexing; a composite
-      ;; notes its components' candidates itself
+      ;; note the queried path for adaptive indexing; a composite notes
+      ;; its components itself, a repeating quantity its two B-trees
       (unless (or (equal modifier "exact") (eq ptype :composite))
         (dolist (path paths)
-          (%note-index-candidate (%index-candidate rtype ptype path))))
+          (%note-index-candidate (%index-candidate rtype ptype path))
+          (when (eq ptype :quantity)
+            (dolist (c (%quantity-bound-candidates rtype path))
+              (%note-index-candidate c)))))
       (let ((disjuncts
               (mapcar (lambda (one)
                         (cond

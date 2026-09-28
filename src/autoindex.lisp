@@ -94,6 +94,19 @@
           ;; a composite notes its candidates through its components' types
           (:composite nil))))))
 
+(defun %quantity-bound-candidates (rtype path)
+  (let ((table (gethash rtype *resource-types*)))
+    (when (and table (not (%single-segment-p path)))
+      (mapcar (lambda (bound)
+                (let ((name (format nil "~a_~a_q~a" table (%ident path)
+                                    bound)))
+                  (%make-index-candidate
+                   :name name :schema *schema* :table table
+                   :ddl (format nil "CREATE INDEX CONCURRENTLY IF NOT EXISTS ~a ON ~a.\"~a\" USING btree (~a)"
+                                name *schema* table
+                                (%quantity-bound-expr bound "j" path)))))
+              '("lo" "hi")))))
+
 (defun %composite-index-candidate (rtype code token-path quantity-path)
   (let ((table (gethash rtype *resource-types*)))
     (when table

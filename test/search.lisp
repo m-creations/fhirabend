@@ -729,6 +729,62 @@
                                        pid param (url-encode value))))
                          "~a=~a" param value)))))))
 
+(deftest test-end-to-end-quantity-bounds ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((fam (format nil "Bnd~d" (get-universal-time))))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (curl-rest "POST" "/fhir/Patient"
+                       (format nil "{\"resourceType\":\"Patient\",~
+                                    \"name\":[{\"family\":\"~a\"}]}" fam))
+          (is (= 201 status))
+          (let ((pid (fetch-json-string "id" body)))
+            (dolist (value
+                     '(;; both sides of the gt140 edge in one row
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":140.4,\"unit\":\"mm[Hg]\"}},{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":140.6,\"unit\":\"mm[Hg]\"}}]"
+                       ;; a Range with no low bound: everything below 50.5
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"high\":{\"value\":50,\"unit\":\"mm[Hg]\"}}}]"
+                       ;; a Range with no high bound: 199.5 and up
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"low\":{\"value\":200,\"unit\":\"mm[Hg]\"}}}]"
+                       ;; the same two values one to a row, where the
+                       ;; bound alone separates them at gt140
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8480-6\"}]},\"valueQuantity\":{\"value\":140.4,\"unit\":\"mm[Hg]\"}}]"
+                       "\"component\":[{\"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"8462-4\"}]},\"valueQuantity\":{\"value\":140.6,\"unit\":\"mm[Hg]\"}}]"))
+              (is (= 201 (curl-rest
+                          "POST" "/fhir/Observation"
+                          (format nil "{\"resourceType\":\"Observation\",~
+                                       \"status\":\"final\",~
+                                       \"code\":{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"85354-9\"}]},~
+                                       \"subject\":{\"reference\":\"Patient/~a\"},~
+                                       ~a}"
+                                  pid value)))))
+            (loop for (value expected)
+                    in '(;; 100: above the open high range, below the pair
+                         ("gt100" 4) ("lt100" 1) ("ge100" 4) ("le100" 1)
+                         ("eq100" 0)
+                         ;; 140: gt140 drops the row whose only component is 140.4; ge140
+                         ;; keeps it, since [139.5, 140.5) contains it whole
+                         ("gt140" 3) ("lt140" 1) ("ge140" 4) ("le140" 3)
+                         ("eq140" 2)
+                         ;; 40: below every stored value, inside the
+                         ;; open high range
+                         ("gt40" 5) ("lt40" 1) ("ge40" 5) ("le40" 1)
+                         ("eq40" 0)
+                         ;; 250: above every stored value, inside the
+                         ;; open low range
+                         ("gt250" 1) ("lt250" 5) ("ge250" 1) ("le250" 5)
+                         ("eq250" 0)
+                         ;; the stretch no ladder cover fits
+                         ("lt99999" 5) ("le99999" 5) ("gt99999" 1))
+                  do (is (eql expected
+                              (search-total
+                               (format nil "/fhir/Observation?~
+                                            subject=Patient/~a&~
+                                            component-value-quantity=~a"
+                                       pid (url-encode value))))
+                         "component-value-quantity=~a" value)))))))
+
 (deftest test-end-to-end-quantity-ladder ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
@@ -903,19 +959,19 @@
         (ensure-server)
         ;; the two-root parameter alone: one scan per arm, the page
         ;; size on each of them and on the union
-        (is (equal "SELECT * FROM ((SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')))  LIMIT 20) UNION (SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt')))))  LIMIT 20)) u LIMIT 20"
+        (is (equal "SELECT * FROM ((SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')))  LIMIT 20) UNION (SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_hi(jsonb_path_query_array(r.j, '$.component.valueQuantity')) > lower(fhirabend.fhir_number_window($3::text, 'gt')) AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt')))))  LIMIT 20)) u LIMIT 20"
                    (page '(("combo-value-quantity" "gt80")))))
         ;; beside a second clause: the subject stands in both arms
-        (is (equal "SELECT * FROM ((SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt'))) AND ((r.j->'subject' @? $4::jsonpath))  LIMIT 20) UNION (SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt'))))) AND ((r.j->'subject' @? $4::jsonpath))  LIMIT 20)) u LIMIT 20"
+        (is (equal "SELECT * FROM ((SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt'))) AND ((r.j->'subject' @? $4::jsonpath))  LIMIT 20) UNION (SELECT j::text, id::text FROM r4.\"observation\" r WHERE ((fhirabend.fhir_quantity_hi(jsonb_path_query_array(r.j, '$.component.valueQuantity')) > lower(fhirabend.fhir_number_window($3::text, 'gt')) AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt'))))) AND ((r.j->'subject' @? $4::jsonpath))  LIMIT 20)) u LIMIT 20"
                    (page '(("combo-value-quantity" "gt80")
                            ("subject" "Patient/x")))))
         ;; sorted: the OR, and one scan
-        (is (equal "SELECT j::text, id::text FROM r4.\"observation\" r WHERE (((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')) OR (fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt')))))) ORDER BY COALESCE(jsonb_path_query_first(r.j, '$.effective'::jsonpath), jsonb_path_query_first(r.j, '$.effectiveDateTime'::jsonpath)) ASC NULLS LAST, r.id LIMIT 20"
+        (is (equal "SELECT j::text, id::text FROM r4.\"observation\" r WHERE (((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')) OR (fhirabend.fhir_quantity_hi(jsonb_path_query_array(r.j, '$.component.valueQuantity')) > lower(fhirabend.fhir_number_window($3::text, 'gt')) AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt')))))) ORDER BY COALESCE(jsonb_path_query_first(r.j, '$.effective'::jsonpath), jsonb_path_query_first(r.j, '$.effectiveDateTime'::jsonpath)) ASC NULLS LAST, r.id LIMIT 20"
                    (page '(("combo-value-quantity" "gt80"))
                          :order (fhirabend::%order-by "Observation"
                                                       '("date") nil))))
         ;; _total=accurate counts over the OR, page or no page
-        (is (equal "WHERE (((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')) OR (fhirabend.fhir_quantity_keys(jsonb_path_query_array(r.j, '$.component.valueQuantity')) && $3::bigint[] AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt'))))))"
+        (is (equal "WHERE (((fhirabend.fhir_quantity_range(r.j->'valueQuantity') && fhirabend.fhir_number_window($1::text, 'gt')) OR (fhirabend.fhir_quantity_hi(jsonb_path_query_array(r.j, '$.component.valueQuantity')) > lower(fhirabend.fhir_number_window($3::text, 'gt')) AND EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(r.j, '$.component.valueQuantity')) AS e WHERE (fhirabend.fhir_quantity_range(e.value) && fhirabend.fhir_number_window($2::text, 'gt'))))))"
                    (nth-value 1 (page '(("combo-value-quantity" "gt80"))))))
         ;; a page of no rows has no arm to stop early
         (is (null (nth-value
@@ -1326,6 +1382,17 @@
         (is (null (search "qspan" (ddl :quantity "component.valueQuantity"))))
         (is (null (search "qbuckets"
                           (ddl :quantity "component.valueQuantity"))))
+        ;; the two B-trees over the bounds of the same element list, read by
+        ;; the one-sided prefixes; with the ladder, three candidates
+        (flet ((bounds (path)
+                 (mapcar #'fhirabend::index-candidate-ddl
+                         (fhirabend::%quantity-bound-candidates
+                          "Observation" path))))
+          (is (equal '("CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qlo ON r4.\"observation\" USING btree (fhirabend.fhir_quantity_lo(jsonb_path_query_array(j, '$.component.valueQuantity')))"
+                       "CREATE INDEX CONCURRENTLY IF NOT EXISTS observation_componentvaluequantity_qhi ON r4.\"observation\" USING btree (fhirabend.fhir_quantity_hi(jsonb_path_query_array(j, '$.component.valueQuantity')))")
+                     (bounds "component.valueQuantity")))
+          ;; the resource root keeps the GiST index alone
+          (is (null (bounds "valueQuantity"))))
         ;; the composite's own index, a multicolumn GIN over the token
         ;; head and the ladder keys of the quantity component
         (flet ((cddl (code token quantity)
