@@ -327,7 +327,7 @@ conformance-inferno-image:
     - |
       set -o pipefail
       python3 conformance/inferno/seed-us-core.py \
-        --examples "$FHIR_PACKAGE_LINK_DIR/hl7.fhir.us.core#6.1.0/package/example" \
+        --examples "$FHIR_PACKAGE_LINK_DIR/hl7.fhir.us.core#6.1.0/example" \
         --url "http://localhost:$FHIRABEND_PORT/$TENANT/fhir" \
         --map-out conformance/inferno/results/us-core-ids.json \
         | tee conformance/inferno/results/seed-us-core.log
