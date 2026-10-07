@@ -59,9 +59,11 @@ bundle exec puma -C config/puma.rb > /tmp/inferno.log 2>&1 &
 echo $! > /tmp/inferno.pid
 trap 'kill "$(cat /tmp/inferno.pid)" 2>/dev/null || true' EXIT
 
-for _ in $(seq 1 40); do
+# Up to ten minutes: the boot opens a validator session per suite.
+for i in $(seq 1 100); do
   curl -sf -o /dev/null "$INFERNO_BASE_URL" && break
-  sleep 3
+  [ $((i % 10)) -eq 0 ] && echo "  still booting ($((i * 6))s): $(tail -1 /tmp/inferno.log | cut -c1-100)"
+  sleep 6
 done
 curl -sf -o /dev/null "$INFERNO_BASE_URL" || {
   echo "Inferno did not come up; last 60 lines:" >&2
