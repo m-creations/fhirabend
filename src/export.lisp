@@ -14,7 +14,7 @@
 (defun %job-update (job-id &rest updates)
   (sb-thread:with-mutex (*export-jobs-lock*)
     (let ((job (gethash job-id *export-jobs*)))
-      (when job
+      (when (and job (not (eq (getf job :status) :cancelled)))
         (loop for (k v) on updates by #'cddr
               do (setf (getf job k) v))
         (setf (gethash job-id *export-jobs*) job)))))
@@ -184,10 +184,12 @@
              :headers '(("Content-Type" . "application/json"))
              :body
              (with-output-to-string (s)
+               ;; the file handler is gated like the rest of the protocol
                (format s "{\"transactionTime\":\"~a\",\"request\":\"~a\",~
-                          \"requiresAccessToken\":false,\"output\":["
+                          \"requiresAccessToken\":~:[false~;true~],\"output\":["
                        (getf job :transaction-time)
-                       (%json-escape (getf job :request)))
+                       (%json-escape (getf job :request))
+                       *rbac*)
                (loop for (rtype count) in (getf job :outputs)
                      for i from 0
                      do (when (plusp i) (write-char #\, s))
