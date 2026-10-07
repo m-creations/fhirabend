@@ -88,9 +88,10 @@ for SCRIPT in $SCRIPTS; do
   [ "$rc" -eq 0 ] || STATUS=$rc
 done
 
-mkdir -p results
-cp /tmp/inferno.log results/ 2>/dev/null || true
+RESULTS_DIR="${RESULTS_DIR:-results}"
+mkdir -p "$RESULTS_DIR"
+cp /tmp/inferno.log "$RESULTS_DIR/" 2>/dev/null || true
 cp scripts/*_expected.json scripts/*_actual_results_*.json \
-   scripts/*_compared_results_*.csv results/ 2>/dev/null || true
+   scripts/*_compared_results_*.csv "$RESULTS_DIR/" 2>/dev/null || true
 say "exit $STATUS"
 exit $STATUS

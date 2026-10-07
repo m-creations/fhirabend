@@ -311,6 +311,8 @@ conformance-inferno-image:
     INFERNO_DISABLE_TLS_TEST: "true"
     INFERNO_USERNAME: inferno-user
     SESSION_CACHE_DURATION: "-1"
+    # run.sh runs in /opt/inferno; the artifact comes from the checkout
+    RESULTS_DIR: "$CI_PROJECT_DIR/conformance/inferno/results"
   services:
     # 17.10, not 17: this tag carries the binary_jsonb extension
     - name: ${MIRROR}postgres:17.10

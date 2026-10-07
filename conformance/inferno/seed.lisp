@@ -63,11 +63,14 @@
        ;; seed-us-core.py prints the Patient the account binds to.
        (patient-id (env "PATIENT_ID" nil))
        (scopes (env "SCOPES" *conformance-scopes*))
-       ;; Inferno's redirect URI carries the suite id
-       (redirects (list (format nil "~a/custom/smart_stu2/redirect"
-                                (env "INFERNO_BASE_URL" "http://localhost:4567"))
-                        (format nil "~a/custom/smart_stu2/launch"
-                                (env "INFERNO_BASE_URL" "http://localhost:4567"))))
+       ;; Inferno's redirect URIs carry a suite id: smart_stu2 for the SMART
+       ;; suite, smart for the US Core suite's launches
+       (redirects (loop with base = (env "INFERNO_BASE_URL" "http://localhost:4567")
+                        for path in '("custom/smart_stu2/redirect"
+                                      "custom/smart_stu2/launch"
+                                      "custom/smart/redirect"
+                                      "custom/smart/launch")
+                        collect (format nil "~a/~a" base path)))
        (scope-list (remove "" (uiop:split-string
                                (substitute #\Space #\Newline scopes)
                                :separator " ")

@@ -103,14 +103,17 @@ def main():
         raise SystemExit(
             "--patient-id must be a FHIR id, got {!r}".format(args.patient_id))
 
-    # Inferno's redirect URI carries the suite id.
+    # Inferno's redirect URIs carry a suite id: smart_stu2 for the
+    # SMART suite, smart for the US Core suite's launches.
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "fixtures", "inferno-bulk-jwks.json")) as handle:
         bulk_jwks = json.load(handle)
     ours = [{
         "id": client_id,
         "redirectUris": [f"{args.base_url}/custom/smart_stu2/redirect",
-                         f"{args.base_url}/custom/smart_stu2/launch"],
+                         f"{args.base_url}/custom/smart_stu2/launch",
+                         f"{args.base_url}/custom/smart/redirect",
+                         f"{args.base_url}/custom/smart/launch"],
         "scopes": scopes,
         # Public: SMART's browser-based launch, protected by PKCE.
         "confidential": False,
