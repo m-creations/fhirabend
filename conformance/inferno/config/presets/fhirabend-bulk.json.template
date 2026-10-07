@@ -1,0 +1,22 @@
+{
+  "title": "FHIRAbend Bulk Data",
+  "id": "fhirabend-bulk",
+  "test_suite_id": "bulk_data_v200",
+  "inputs": [
+    { "name": "bulk_server_url", "type": "text", "value": "@@FHIR_BASE@@" },
+    { "name": "group_id", "type": "text", "value": "no-group-resource" },
+    { "name": "bulk_timeout", "type": "text", "value": "180" },
+    { "name": "lines_to_validate", "type": "text", "value": "100" },
+    { "name": "since_timestamp", "type": "text", "value": "2026-01-01T00:00:00Z" },
+    { "name": "smart_auth_info", "type": "auth_info",
+      "value": {
+        "auth_type": "backend_services",
+        "use_discovery": "true",
+        "client_id": "@@BULK_CLIENT_ID@@",
+        "requested_scopes": "system/*.read",
+        "encryption_algorithm": "RS384",
+        "access_token": "@@SYSTEM_TOKEN@@",
+        "expires_in": "86400"
+      } }
+  ]
+}

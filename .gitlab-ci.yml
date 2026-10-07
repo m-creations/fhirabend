@@ -320,25 +320,27 @@ conformance-inferno-image:
   script:
     - conformance/start-fhirabend.sh
     - export INFERNO_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d /+=)"
-    # seed a Patient and an Observation for the suite to read
+    - export SYSTEM_TOKEN="$(head -c 24 /dev/urandom | base64 | tr -d /+=)"
+    # load the US Core package's examples as one transaction; the
+    # loader's last line is the server id of Patient/example
+    - mkdir -p conformance/inferno/results
     - |
-      curl -sSf -X POST "http://localhost:$FHIRABEND_PORT/$TENANT/fhir" \
-        -H 'Content-Type: application/fhir+json' \
-        --data-binary @conformance/inferno/fixtures/patient-bundle.json \
-        -o /tmp/seed-bundle.json
-    - |
-      # ci-seed.py has no database driver, so the id is passed in
-      PATIENT_ID=$(psql -Atqc \
-        "SELECT id::text FROM ${TENANT}.patient LIMIT 1")
-      [ -n "$PATIENT_ID" ] || { echo "no Patient in $TENANT after seeding" >&2; exit 1; }
-      echo "seeded Patient/$PATIENT_ID"
+      set -o pipefail
+      python3 conformance/inferno/seed-us-core.py \
+        --examples "$FHIR_PACKAGE_LINK_DIR/hl7.fhir.us.core#6.1.0/package/example" \
+        --url "http://localhost:$FHIRABEND_PORT/$TENANT/fhir" \
+        --map-out conformance/inferno/results/us-core-ids.json \
+        | tee conformance/inferno/results/seed-us-core.log
+      PATIENT_ID=$(tail -1 conformance/inferno/results/seed-us-core.log)
+      echo "$PATIENT_ID" > /tmp/patient-id
       # ci-seed.py, not seed.sh: the released image carries no SBCL
       python3 conformance/inferno/ci-seed.py \
         --tenant "$TENANT" --tenant-dir "$FHIR_PACKAGE_LINK_DIR" \
         --patient-id "$PATIENT_ID" > /tmp/account.sql
       psql -f /tmp/account.sql
-    - kill "$(cat /tmp/fhirabend.pid)" && conformance/start-fhirabend.sh
-    - /opt/inferno/run.sh
+    # restart with enforcement on: from here every request needs a token
+    - kill "$(cat /tmp/fhirabend.pid)" && FHIRABEND_RBAC=1 conformance/start-fhirabend.sh
+    - PATIENT_IDS="$(cat /tmp/patient-id)" /opt/inferno/run.sh
   after_script:
     - mkdir -p conformance/inferno/results
     - tail -500 /tmp/fhirabend.log > conformance/inferno/results/fhirabend.log || true
@@ -350,14 +352,12 @@ conformance-openid-r4:
     TENANT: r4
     FHIR_PACKAGES: "hl7.fhir.r4.core@4.0.1"
 
+# US Core beside the core package: the suite and the examples use it
 conformance-inferno-r4:
   extends: .conformance-inferno
   variables:
     TENANT: r4
-    FHIR_PACKAGES: "hl7.fhir.r4.core@4.0.1"
-
-# further combinations extend .conformance-inferno with TENANT and
-# FHIR_PACKAGES
+    FHIR_PACKAGES: "hl7.fhir.r4.core@4.0.1 hl7.fhir.us.core@6.1.0"
 
 perf-nightly:
   stage: perf

@@ -1,0 +1,35 @@
+sessions:
+  - suite: bulk_data_v200
+    preset: fhirabend-bulk
+
+comparison_config:
+  expected_results_file: fhirabend_bulk_expected.json
+  normalized_strings:
+    - replacement: <INFERNO_HOST>
+      patterns:
+        - http://localhost:4567
+    - replacement: <FHIR_BASE>
+      patterns:
+        - '@@FHIR_BASE@@'
+    - replacement: <SYSTEM_TOKEN>
+      patterns:
+        - '@@SYSTEM_TOKEN@@'
+    - replacement: code_challenge=<CODE_CHALLENGE>
+      pattern: /code_challenge=[A-Za-z0-9+\/=_-]{43}/
+    - replacement: <UUID>
+      pattern: /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+    - replacement: <JWT>
+      pattern: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/
+
+steps:
+  - state_description: Session created
+    status: created
+    start_run:
+      runnable: suite
+    timeout: 1500
+    action_description: Run the whole suite
+
+  - state_description: Finished
+    status: done
+    last_completed: suite
+    action: END_SCRIPT

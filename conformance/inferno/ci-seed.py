@@ -12,8 +12,51 @@ ITERATIONS = 600_000
 SALT_LENGTH = 16
 KEY_LENGTH = 32
 
-DEFAULT_SCOPES = ("launch/patient openid fhirUser offline_access "
-                  "patient/Patient.rs patient/Observation.rs")
+DEFAULT_SCOPES = """
+    launch/patient
+    openid
+    fhirUser
+    offline_access
+    patient/Patient.rs
+    patient/AllergyIntolerance.rs
+    patient/CarePlan.rs
+    patient/CareTeam.rs
+    patient/Condition.rs
+    patient/Coverage.rs
+    patient/Device.rs
+    patient/DiagnosticReport.rs
+    patient/DocumentReference.rs
+    patient/Encounter.rs
+    patient/Endpoint.rs
+    patient/Goal.rs
+    patient/Immunization.rs
+    patient/Location.rs
+    patient/Media.rs
+    patient/Medication.rs
+    patient/MedicationDispense.rs
+    patient/MedicationRequest.rs
+    patient/Observation.rs
+    patient/Organization.rs
+    patient/Practitioner.rs
+    patient/PractitionerRole.rs
+    patient/Procedure.rs
+    patient/Provenance.rs
+    patient/QuestionnaireResponse.rs
+    patient/RelatedPerson.rs
+    patient/ServiceRequest.rs
+    patient/Specimen.rs
+    patient/Condition.rs?category=http://terminology.hl7.org/CodeSystem/condition-category|encounter-diagnosis
+    patient/Condition.rs?category=http://hl7.org/fhir/us/core/CodeSystem/condition-category|health-concern
+    patient/Observation.rs?category=http://terminology.hl7.org/CodeSystem/observation-category|laboratory
+    patient/Observation.rs?category=http://terminology.hl7.org/CodeSystem/observation-category|social-history
+    patient/Condition.rs?category=http://terminology.hl7.org/CodeSystem/condition-category|problem-list-item
+    patient/Observation.rs?category=http://terminology.hl7.org/CodeSystem/observation-category|vital-signs
+    patient/Observation.rs?category=http://terminology.hl7.org/CodeSystem/observation-category|survey
+    patient/Observation.rs?category=http://hl7.org/fhir/us/core/CodeSystem/us-core-category|sdoh
+"""
+SYSTEM_ROLE = "conformance-system"
+SYSTEM_GRANTS = ('[{"type":"*","ops":["system","create","read","update",'
+                 '"delete","search","history"]}]')
 
 
 def b64url(data):
@@ -43,12 +86,15 @@ def main():
     username = os.environ.get("INFERNO_USERNAME", "inferno-user")
     password = os.environ.get("INFERNO_PASSWORD", "inferno-pw")
     client_id = os.environ.get("CLIENT_ID", "inferno")
+    bulk_client_id = os.environ.get("BULK_CLIENT_ID", "inferno-bulk")
+    system_token = os.environ.get("SYSTEM_TOKEN", "conformance-system")
     scopes = os.environ.get("SCOPES", DEFAULT_SCOPES).split()
 
     # The SQL below is built by interpolation, so the values that reach
     # it are checked.
     for name, value in (("tenant", args.tenant),
-                        ("INFERNO_USERNAME", username)):
+                        ("INFERNO_USERNAME", username),
+                        ("SYSTEM_TOKEN", system_token)):
         if not re.fullmatch(r"[A-Za-z0-9._@-]{1,64}", value):
             raise SystemExit(
                 "{} must match [A-Za-z0-9._@-]{{1,64}}, got {!r}".format(
@@ -58,14 +104,24 @@ def main():
             "--patient-id must be a FHIR id, got {!r}".format(args.patient_id))
 
     # Inferno's redirect URI carries the suite id.
-    ours = {
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "fixtures", "inferno-bulk-jwks.json")) as handle:
+        bulk_jwks = json.load(handle)
+    ours = [{
         "id": client_id,
         "redirectUris": [f"{args.base_url}/custom/smart_stu2/redirect",
                          f"{args.base_url}/custom/smart_stu2/launch"],
         "scopes": scopes,
         # Public: SMART's browser-based launch, protected by PKCE.
         "confidential": False,
-    }
+    }, {
+        "id": bulk_client_id,
+        "redirectUris": [],
+        "scopes": ["system/*.read"],
+        "confidential": True,
+        "grantTypes": ["client_credentials"],
+        "jwks": bulk_jwks,
+    }]
 
     os.makedirs(args.tenant_dir, exist_ok=True)
     path = os.path.join(args.tenant_dir, "clients.json")
@@ -73,10 +129,23 @@ def main():
     if os.path.exists(path):
         with open(path) as handle:
             existing = [c for c in json.load(handle)
-                        if c.get("id") != client_id]
+                        if c.get("id") not in (client_id, bulk_client_id)]
     with open(path, "w") as out:
-        json.dump(existing + [ours], out, indent=2)
+        json.dump(existing + ours, out, indent=2)
         out.write("\n")
+
+    # The role with the system operation, and the static token that
+    # carries it: bulk export is a system endpoint.
+    print(
+        "INSERT INTO auth.role (tenant, name, grants) VALUES "
+        f"('{args.tenant}', '{SYSTEM_ROLE}', '{SYSTEM_GRANTS}'::jsonb) "
+        "ON CONFLICT (tenant, name) DO UPDATE SET grants = EXCLUDED.grants;"
+    )
+    print(
+        "INSERT INTO auth.token (tenant, token, roles) VALUES "
+        f"('{args.tenant}', '{system_token}', '{{{SYSTEM_ROLE}}}') "
+        "ON CONFLICT (tenant, token) DO UPDATE SET roles = EXCLUDED.roles;"
+    )
 
     # default_scope is the ceiling on what any token for this account
     # can carry.

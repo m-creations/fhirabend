@@ -15,6 +15,9 @@ comparison_config:
     - replacement: <FHIR_BASE>
       patterns:
         - '@@FHIR_BASE@@'
+    - replacement: <SYSTEM_TOKEN>
+      patterns:
+        - '@@SYSTEM_TOKEN@@'
     - replacement: code_challenge=<CODE_CHALLENGE>
       pattern: /code_challenge=[A-Za-z0-9+\/=_-]{43}/
     - replacement: <UUID>

@@ -1,0 +1,39 @@
+{
+  "title": "FHIRAbend US Core",
+  "id": "fhirabend-us-core",
+  "test_suite_id": "us_core_v610",
+  "inputs": [
+    { "name": "url", "type": "text", "value": "@@FHIR_BASE@@" },
+    { "name": "patient_ids", "type": "text", "value": "@@PATIENT_IDS@@" },
+    { "name": "smart_auth_info", "type": "auth_info",
+      "value": {
+        "auth_type": "public",
+        "use_discovery": "true",
+        "client_id": "@@CLIENT_ID@@",
+        "requested_scopes": "@@US_CORE_SCOPES@@",
+        "pkce_support": "enabled",
+        "pkce_code_challenge_method": "S256",
+        "auth_request_method": "GET"
+      } },
+    { "name": "granular_scopes_1_auth_info", "type": "auth_info",
+      "value": {
+        "auth_type": "public",
+        "use_discovery": "true",
+        "client_id": "@@CLIENT_ID@@",
+        "requested_scopes": "@@GRANULAR_SCOPES_1@@",
+        "pkce_support": "enabled",
+        "pkce_code_challenge_method": "S256",
+        "auth_request_method": "GET"
+      } },
+    { "name": "granular_scopes_2_auth_info", "type": "auth_info",
+      "value": {
+        "auth_type": "public",
+        "use_discovery": "true",
+        "client_id": "@@CLIENT_ID@@",
+        "requested_scopes": "@@GRANULAR_SCOPES_2@@",
+        "pkce_support": "enabled",
+        "pkce_code_challenge_method": "S256",
+        "auth_request_method": "GET"
+      } }
+  ]
+}

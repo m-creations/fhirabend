@@ -1,6 +1,8 @@
 source 'https://rubygems.org'
 
-gem 'smart_app_launch_test_kit', '1.0.2'
+gem 'smart_app_launch_test_kit', '1.0.3'
+gem 'us_core_test_kit', '1.1.6'
+gem 'bulk_data_test_kit', '0.13.1'
 
 group :development, :test do
   # Not selenium. The kit's own command scripts drive a headless

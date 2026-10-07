@@ -1,0 +1,93 @@
+sessions:
+  - suite: us_core_v610
+    preset: fhirabend-us-core
+    suite_options:
+      smart_app_launch_version: smart_app_launch_2
+
+comparison_config:
+  expected_results_file: fhirabend_us_core_expected.json
+  normalized_strings:
+    - replacement: <INFERNO_HOST>
+      patterns:
+        - http://localhost:4567
+    - replacement: <FHIR_BASE>
+      patterns:
+        - '@@FHIR_BASE@@'
+    - replacement: <SYSTEM_TOKEN>
+      patterns:
+        - '@@SYSTEM_TOKEN@@'
+    - replacement: code_challenge=<CODE_CHALLENGE>
+      pattern: /code_challenge=[A-Za-z0-9+\/=_-]{43}/
+    - replacement: <UUID>
+      pattern: /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+    - replacement: <JWT>
+      pattern: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/
+
+steps:
+  - state_description: Session created
+    status: created
+    start_run:
+      runnable: "1.3"
+    action_description: Standalone launch with resource-level scopes
+
+  - state_description: Waiting at the authorisation step
+    status: waiting
+    last_completed: "1.3.2.02"
+    command: bundle exec ruby scripts/authorize.rb '{wait_outputs.authorization_url}'
+    action_description: Log in and hand the code back
+
+  - state_description: Launched
+    status: done
+    last_completed: "1.3"
+    start_run:
+      runnable: "2"
+    # Fifty profile groups, each validating what it reads.
+    timeout: 2400
+    action_description: Run the FHIR API group
+
+  - state_description: FHIR API group finished
+    status: done
+    last_completed: "2"
+    start_run:
+      runnable: "3.1.1.1"
+    action_description: Standalone launch with granular scopes 1
+
+  - state_description: Waiting at the granular scopes 1 authorisation
+    status: waiting
+    last_completed: "3.1.1.1.2.02"
+    command: bundle exec ruby scripts/authorize.rb '{wait_outputs.authorization_url}'
+    action_description: Log in and hand the code back
+
+  - state_description: Granular launch 1 finished
+    status: done
+    last_completed: "3.1.1.1"
+    start_run:
+      runnable: "3.1.2"
+    timeout: 600
+    action_description: Search with granular scopes 1
+
+  - state_description: Granular API group 1 finished
+    status: done
+    last_completed: "3.1.2"
+    start_run:
+      runnable: "3.2.1.1"
+    action_description: Standalone launch with granular scopes 2
+
+  - state_description: Waiting at the granular scopes 2 authorisation
+    status: waiting
+    last_completed: "3.2.1.1.2.02"
+    command: bundle exec ruby scripts/authorize.rb '{wait_outputs.authorization_url}'
+    action_description: Log in and hand the code back
+
+  - state_description: Granular launch 2 finished
+    status: done
+    last_completed: "3.2.1.1"
+    start_run:
+      runnable: "3.2.2"
+    timeout: 600
+    action_description: Search with granular scopes 2
+
+  - state_description: Finished
+    status: done
+    last_completed: "3.2.2"
+    action: END_SCRIPT

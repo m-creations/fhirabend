@@ -10,6 +10,8 @@ export INFERNO_BASE_URL="${INFERNO_BASE_URL:-http://localhost:4567}"
 # Not USERNAME: it is already set in any interactive shell.
 export INFERNO_USERNAME="${INFERNO_USERNAME:-inferno-user}"
 export INFERNO_PASSWORD="${INFERNO_PASSWORD:-inferno-pw}"
+export BULK_CLIENT_ID="${BULK_CLIENT_ID:-inferno-bulk}"
+export SYSTEM_TOKEN="${SYSTEM_TOKEN:-conformance-system}"
 
 sbcl --dynamic-space-size 4096 --non-interactive \
      --eval '(ql:quickload "fhirabend" :silent t)' \

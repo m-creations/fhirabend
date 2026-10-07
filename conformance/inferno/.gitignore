@@ -1,8 +1,8 @@
 vendor/
 .bundle/
 results/
-config/presets/fhirabend.json
+config/presets/*.json
 data/
-scripts/.resolved.yaml
+scripts/.resolved*.yaml
 scripts/*_actual_results_*.json
 scripts/*_compared_results_*.csv
