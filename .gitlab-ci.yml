@@ -181,6 +181,12 @@ conformance-inferno-image:
     CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend-conformance-inferno"
     DOCKERFILE: conformance/images/inferno/Dockerfile
 
+conformance-isik-image:
+  extends: .conformance-image
+  variables:
+    CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend-conformance-isik"
+    DOCKERFILE: conformance/images/isik/Dockerfile
+
 .conformance:
   stage: conformance
   rules:
@@ -361,6 +367,34 @@ conformance-inferno-r4:
     TENANT: r4
     FHIR_PACKAGES: "hl7.fhir.r4.core@4.0.1 hl7.fhir.us.core@6.1.0"
 
+.conformance-isik:
+  extends: .conformance
+  needs: [conformance-isik-image]
+  image: ${MIRROR}fhirabend-conformance-isik:$IMAGE_TAG
+  variables:
+    FHIR_BASE: http://localhost:8080/fhir
+    SUITE_DIR: /opt/isik
+    MAVEN_REPO: /opt/isik/.m2
+    TESTS_TO_RUN: "@Stufe5 and @Basis and (not @Optional)"
+    # run.sh runs in /opt/isik; the artifact comes from the checkout
+    RESULTS_DIR: "$CI_PROJECT_DIR/conformance/isik/results"
+  services:
+    - name: ${MIRROR}postgres:17.10
+      alias: postgres
+  script:
+    - conformance/start-fhirabend.sh
+    - /opt/isik/harness/run.sh
+  after_script:
+    - mkdir -p conformance/isik/results
+    - tail -500 /tmp/fhirabend.log > conformance/isik/results/fhirabend.log || true
+    - echo "$CI_JOB_STATUS" > "conformance/isik/results/$CI_JOB_NAME.status"
+
+conformance-isik-r4:
+  extends: .conformance-isik
+  variables:
+    TENANT: r4
+    FHIR_PACKAGES: "hl7.fhir.r4.core@4.0.1"
+
 perf-nightly:
   stage: perf
   # these variables are set in the rule, where they are expanded in
@@ -389,6 +423,7 @@ nightly-report:
     - unit-tests
     - conformance-openid-r4
     - conformance-inferno-r4
+    - conformance-isik-r4
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends curl
   script:
@@ -398,12 +433,13 @@ nightly-report:
         echo "FHIRAbend nightly $IMAGE_TAG"
         echo "$CI_PIPELINE_URL"
         echo
-        for job in unit-tests conformance-openid-r4 conformance-inferno-r4; do
+        for job in unit-tests conformance-openid-r4 conformance-inferno-r4 conformance-isik-r4; do
           # "no result": the job did not reach its after_script
           status="no result"
           for f in "results/$job.status" \
                    "conformance/openid/results/$job.status" \
-                   "conformance/inferno/results/$job.status"; do
+                   "conformance/inferno/results/$job.status" \
+                   "conformance/isik/results/$job.status"; do
             [ -f "$f" ] && { status="$(cat "$f")"; break; }
           done
           printf -- '- %s: %s\n' "$job" "$status"

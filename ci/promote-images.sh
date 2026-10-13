@@ -34,7 +34,7 @@ ACCEPT=(
   -H 'Accept: application/vnd.docker.distribution.manifest.v2+json'
 )
 
-for image in fhirabend fhirabend-conformance-openid fhirabend-conformance-inferno; do
+for image in fhirabend fhirabend-conformance-openid fhirabend-conformance-inferno fhirabend-conformance-isik; do
   repo="${REGISTRY_PREFIX:+$REGISTRY_PREFIX/}$image"
   echo "  $repo:$CANDIDATE"
   # Fetch the manifest and put it back under the release tag: same

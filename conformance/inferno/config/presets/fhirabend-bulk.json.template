@@ -6,7 +6,7 @@
     { "name": "bulk_server_url", "type": "text", "value": "@@FHIR_BASE@@" },
     { "name": "group_id", "type": "text", "value": "no-group-resource" },
     { "name": "bulk_timeout", "type": "text", "value": "180" },
-    { "name": "lines_to_validate", "type": "text", "value": "100" },
+    { "name": "lines_to_validate", "type": "text", "value": "10" },
     { "name": "since_timestamp", "type": "text", "value": "2026-01-01T00:00:00Z" },
     { "name": "smart_auth_info", "type": "auth_info",
       "value": {

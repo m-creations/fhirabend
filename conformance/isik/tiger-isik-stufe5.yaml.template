@@ -1,0 +1,14 @@
+tigerProxy:
+  adminPort: 9011
+  proxyRoutes:
+    - from: "http://fhirserver"
+      to: "@@FHIR_BASE@@"
+lib:
+  activateWorkflowUi: false
+  createIntermediateReports: true
+logging:
+  level:
+    de.gematik.rbellogger.converter: WARN
+additionalConfigurationFiles:
+  - filename: testdata/Stufe5/basis.yaml
+    baseKey: basis

@@ -1,0 +1,2479 @@
+{
+  "resourceType": "Bundle",
+  "type": "transaction",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "Patient-Read-Example",
+        "identifier": [
+          {
+            "system": "http://fhir.de/sid/gkv/kvid-10",
+            "value": "X485231029",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://fhir.de/CodeSystem/identifier-type-de-basis",
+                  "code": "KVZ10"
+                }
+              ]
+            }
+          },
+          {
+            "system": "http://testkrankenhaus.de/fhir/sid/Patient",
+            "value": "IdentifierValuepatient-read",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "MR"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "family": "Graf von und zu Mustermann",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://fhir.de/StructureDefinition/humanname-namenszusatz",
+                  "valueString": "Graf"
+                },
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Mustermann"
+                },
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-prefix",
+                  "valueString": "von und zu"
+                }
+              ]
+            },
+            "given": [
+              "Max"
+            ],
+            "prefix": [
+              "Prof."
+            ],
+            "_prefix": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-EN-qualifier",
+                    "valueCode": "AC"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "telecom": [
+          {
+            "system": "phone",
+            "value": "030 1234567",
+            "use": "home"
+          }
+        ],
+        "gender": "male",
+        "birthDate": "1968-05-12",
+        "address": [
+          {
+            "extension": [
+              {
+                "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-precinct",
+                "valueString": "Mitte"
+              }
+            ],
+            "type": "both",
+            "line": [
+              "Unter den Linden 3",
+              "1. Etage Hinterhaus",
+              "Mitte"
+            ],
+            "_line": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-streetName",
+                    "valueString": "Unter den Linden"
+                  },
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-houseNumber",
+                    "valueString": "3"
+                  }
+                ]
+              },
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-additionalLocator",
+                    "valueString": "1. Etage Hinterhaus"
+                  }
+                ]
+              },
+              null
+            ],
+            "city": "Berlin",
+            "postalCode": "10117",
+            "country": "DE"
+          },
+          {
+            "type": "postal",
+            "line": [
+              "Postfach 4711"
+            ],
+            "_line": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-postBox",
+                    "valueString": "Postfach 4711"
+                  }
+                ]
+              }
+            ],
+            "city": "Berlin",
+            "postalCode": "10117",
+            "country": "DE"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPatient"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "Patient-Read-Extended-Example",
+        "identifier": [
+          {
+            "system": "http://testkrankenhaus.de/fhir/sid/Patient",
+            "value": "IdentifierValuepatient-read-extended",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "MR"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "family": "Gräfin Müßtermánn",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://fhir.de/StructureDefinition/humanname-namenszusatz",
+                  "valueString": "Gräfin"
+                },
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Müßtermánn"
+                }
+              ]
+            },
+            "given": [
+              "Miléna,Marçya"
+            ],
+            "prefix": [
+              "Dr."
+            ],
+            "_prefix": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-EN-qualifier",
+                    "valueCode": "AC"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "telecom": [
+          {
+            "system": "phone",
+            "value": "201-867-5310",
+            "use": "mobile"
+          }
+        ],
+        "gender": "other",
+        "_gender": {
+          "extension": [
+            {
+              "url": "http://fhir.de/StructureDefinition/gender-amtlich-de",
+              "valueCoding": {
+                "system": "http://fhir.de/CodeSystem/gender-amtlich-de",
+                "code": "D",
+                "display": "divers"
+              }
+            }
+          ]
+        },
+        "birthDate": "1955-06-20",
+        "link": [
+          {
+            "other": {
+              "reference": "Patient/Patient-See-Also-Example"
+            },
+            "type": "seealso"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPatient"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "Patient-See-Also-Example",
+        "identifier": [
+          {
+            "system": "http://testkrankenhaus.de/fhir/sid/Patient",
+            "value": "IdentifierValuepatient-see-also",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "MR"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "family": "Müßtermánn",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Müßtermánn"
+                }
+              ]
+            },
+            "given": [
+              "Miléna"
+            ]
+          }
+        ],
+        "gender": "female",
+        "birthDate": "1955-06-20",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPatient"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "Account-Read-Patient-Example",
+        "identifier": [
+          {
+            "system": "http://fhir.de/sid/gkv/kvid-10",
+            "value": "K220635158",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://fhir.de/CodeSystem/identifier-type-de-basis",
+                  "code": "KVZ10"
+                }
+              ]
+            }
+          },
+          {
+            "system": "http://testkrankenhaus.de/fhir/sid/Patient",
+            "value": "IdentifierValueaccount-read-patient",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "MR"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "family": "Abrechnungsfall",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Abrechnungsfall"
+                }
+              ]
+            },
+            "given": [
+              "Anna"
+            ]
+          }
+        ],
+        "gender": "female",
+        "birthDate": "1970-03-04",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPatient"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "Patient-Delete-Example",
+        "identifier": [
+          {
+            "system": "http://testkrankenhaus.de/fhir/sid/Patient",
+            "value": "IdentifierValuepatient-delete",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "MR"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "family": "Loeschkandidat",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Loeschkandidat"
+                }
+              ]
+            },
+            "given": [
+              "Lars"
+            ]
+          }
+        ],
+        "gender": "male",
+        "birthDate": "1980-01-01",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPatient"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "Patient-Update-Cancellation-Active-Example",
+        "identifier": [
+          {
+            "system": "http://isiktest.gematik.de/fhir/sid/Patient",
+            "value": "IdentifierPatientUpdateCancellation",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "MR"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "family": "Storno-Update-Mustermann",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Storno-Update-Mustermann"
+                }
+              ]
+            },
+            "given": [
+              "Max"
+            ]
+          }
+        ],
+        "gender": "male",
+        "birthDate": "1968-05-13",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPatient"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Organization",
+        "id": "Organization-Read-Parent-Example",
+        "identifier": [
+          {
+            "system": "https://gematik.de/fhir/sid/telematik-id",
+            "value": "9876543210"
+          }
+        ],
+        "active": true,
+        "name": "Klinikverbund Entenhausen",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKOrganisation"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Organization"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Organization",
+        "id": "Organization-Read-Example",
+        "identifier": [
+          {
+            "system": "http://fhir.de/sid/arge-ik/iknr",
+            "value": "260120196"
+          },
+          {
+            "system": "https://fhir.kbv.de/NamingSystem/KBV_NS_Base_BSNR",
+            "value": "345678975"
+          },
+          {
+            "system": "https://gematik.de/fhir/sid/telematik-id",
+            "value": "1234567890"
+          },
+          {
+            "system": "https://fhir.krankenhaus.example/sid/OrgaID",
+            "value": "123456",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://snomed.info/sct",
+                  "code": "225746001",
+                  "display": "Organisationseinheit",
+                  "version": "http://snomed.info/sct/11000274103/version/20251115"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "type": [
+          {
+            "coding": [
+              {
+                "system": "http://terminology.hl7.org/CodeSystem/organization-type",
+                "code": "edu",
+                "display": "Educational Institute"
+              }
+            ]
+          }
+        ],
+        "name": "Uniklinik Entenhausen",
+        "alias": [
+          "UKE"
+        ],
+        "telecom": [
+          {
+            "system": "phone",
+            "value": "+49 123 4567890"
+          }
+        ],
+        "address": [
+          {
+            "type": "postal",
+            "line": [
+              "Hauptstraße 12"
+            ],
+            "_line": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-postBox",
+                    "valueString": "Hauptstraße 12"
+                  }
+                ]
+              }
+            ],
+            "city": "Berlin",
+            "postalCode": "10827",
+            "country": "DE"
+          },
+          {
+            "type": "physical",
+            "line": [
+              "Hauptstraße 14"
+            ],
+            "_line": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-streetName",
+                    "valueString": "Hauptstraße"
+                  },
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-houseNumber",
+                    "valueString": "14"
+                  }
+                ]
+              }
+            ],
+            "city": "Berlin",
+            "postalCode": "10827",
+            "country": "DE"
+          }
+        ],
+        "partOf": {
+          "reference": "Organization/Organization-Read-Parent-Example"
+        },
+        "contact": [
+          {
+            "purpose": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/contactentity-type",
+                  "code": "BILL",
+                  "display": "Billing"
+                }
+              ]
+            },
+            "name": {
+              "use": "official",
+              "family": "Mustermann",
+              "given": [
+                "Max"
+              ],
+              "prefix": [
+                "Dr."
+              ]
+            },
+            "telecom": [
+              {
+                "system": "phone",
+                "value": "+49 987 6543210"
+              }
+            ]
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKOrganisation"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Organization"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Location",
+        "id": "Location-Read-Example",
+        "identifier": [
+          {
+            "system": "http://fhir.de/sid/dkgev/standortnummer",
+            "value": "123456"
+          }
+        ],
+        "status": "active",
+        "name": "Station A",
+        "mode": "instance",
+        "type": [
+          {
+            "coding": [
+              {
+                "system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode",
+                "code": "LOCHFID",
+                "display": "Location Healthcare Facility ID"
+              }
+            ]
+          }
+        ],
+        "address": {
+          "line": [
+            "Krankenhausstraße 123"
+          ],
+          "city": "Musterstadt",
+          "postalCode": "10827",
+          "country": "DE"
+        },
+        "physicalType": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/location-physical-type",
+              "code": "wa",
+              "display": "Ward"
+            }
+          ]
+        },
+        "position": {
+          "latitude": 52.52,
+          "longitude": 13.405
+        },
+        "managingOrganization": {
+          "reference": "Organization/Organization-Read-Example"
+        },
+        "hoursOfOperation": [
+          {
+            "daysOfWeek": [
+              "mon"
+            ],
+            "allDay": true
+          },
+          {
+            "daysOfWeek": [
+              "tue"
+            ],
+            "allDay": true
+          },
+          {
+            "daysOfWeek": [
+              "wed"
+            ],
+            "allDay": true
+          },
+          {
+            "daysOfWeek": [
+              "thu"
+            ],
+            "allDay": true
+          },
+          {
+            "daysOfWeek": [
+              "fri"
+            ],
+            "allDay": true
+          },
+          {
+            "daysOfWeek": [
+              "sat"
+            ],
+            "allDay": false,
+            "openingTime": "08:00:00",
+            "closingTime": "13:00:00"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKStandort"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Location"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Location",
+        "id": "Location-Room-Read-Example",
+        "identifier": [
+          {
+            "system": "https://test.krankenhaus.de/fhir/sid/zimmerId",
+            "value": "Z001"
+          }
+        ],
+        "status": "active",
+        "operationalStatus": {
+          "system": "http://terminology.hl7.org/CodeSystem/v2-0116",
+          "code": "O",
+          "display": "Occupied"
+        },
+        "name": "Z001",
+        "mode": "instance",
+        "physicalType": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/location-physical-type",
+              "code": "ro",
+              "display": "Room"
+            }
+          ]
+        },
+        "managingOrganization": {
+          "reference": "Organization/Organization-Read-Example"
+        },
+        "partOf": {
+          "reference": "Location/Location-Read-Example"
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKStandortRaum"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Location"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Location",
+        "id": "Location-Bed-Placement-Read-Example",
+        "identifier": [
+          {
+            "system": "https://test.krankenhaus.de/fhir/sid/bettenstellplatzId",
+            "value": "B022"
+          }
+        ],
+        "status": "active",
+        "operationalStatus": {
+          "system": "http://terminology.hl7.org/CodeSystem/v2-0116",
+          "code": "O",
+          "display": "Occupied"
+        },
+        "name": "B022",
+        "mode": "instance",
+        "physicalType": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/location-physical-type",
+              "code": "bd",
+              "display": "Bed"
+            }
+          ]
+        },
+        "managingOrganization": {
+          "reference": "Organization/Organization-Read-Example"
+        },
+        "partOf": {
+          "reference": "Location/Location-Room-Read-Example"
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKStandortBettenstellplatz"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Location"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Practitioner",
+        "id": "Practitioner-Read-Example",
+        "identifier": [
+          {
+            "system": "https://fhir.kbv.de/NamingSystem/KBV_NS_Base_ANR",
+            "value": "123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "LANR"
+                }
+              ]
+            }
+          },
+          {
+            "system": "http://fhir.de/sid/bundesaerztekammer/efn",
+            "value": "123456789123456",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "DN"
+                }
+              ]
+            }
+          },
+          {
+            "system": "https://gematik.de/fhir/sid/telematik-id",
+            "value": "123456789"
+          }
+        ],
+        "active": true,
+        "name": [
+          {
+            "use": "official",
+            "text": "Walter Musterarzt",
+            "family": "Musterarzt",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Musterarzt"
+                }
+              ]
+            },
+            "given": [
+              "Walter"
+            ]
+          }
+        ],
+        "telecom": [
+          {
+            "system": "phone",
+            "value": "030 7654321"
+          }
+        ],
+        "gender": "male",
+        "address": [
+          {
+            "extension": [
+              {
+                "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-precinct",
+                "valueString": "Wilmersdorf"
+              }
+            ],
+            "type": "both",
+            "line": [
+              "Musterweg 13"
+            ],
+            "_line": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-streetName",
+                    "valueString": "Musterweg"
+                  },
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-houseNumber",
+                    "valueString": "13"
+                  }
+                ]
+              }
+            ],
+            "city": "Berlin",
+            "postalCode": "11111",
+            "country": "DE"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKPersonImGesundheitsberuf"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Practitioner"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "RelatedPerson",
+        "id": "RelatedPerson-Read-Example",
+        "identifier": [
+          {
+            "system": "http://fhir.de/sid/gkv/kvid-10",
+            "value": "A123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://fhir.de/CodeSystem/identifier-type-de-basis",
+                  "code": "KVZ10"
+                }
+              ]
+            }
+          }
+        ],
+        "active": true,
+        "patient": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "relationship": [
+          {
+            "coding": [
+              {
+                "system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode",
+                "code": "DAUC",
+                "display": "daughter of user of care"
+              }
+            ]
+          }
+        ],
+        "name": [
+          {
+            "use": "official",
+            "family": "Mustermann",
+            "_family": {
+              "extension": [
+                {
+                  "url": "http://hl7.org/fhir/StructureDefinition/humanname-own-name",
+                  "valueString": "Mustermann"
+                }
+              ]
+            },
+            "given": [
+              "Maxine"
+            ]
+          }
+        ],
+        "telecom": [
+          {
+            "system": "phone",
+            "value": "030 1234567"
+          }
+        ],
+        "address": [
+          {
+            "type": "both",
+            "line": [
+              "Unter den Linden 3"
+            ],
+            "_line": [
+              {
+                "extension": [
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-streetName",
+                    "valueString": "Unter den Linden"
+                  },
+                  {
+                    "url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-houseNumber",
+                    "valueString": "3"
+                  }
+                ]
+              }
+            ],
+            "city": "Berlin",
+            "postalCode": "13187",
+            "country": "DE"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKAngehoeriger"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "RelatedPerson"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Coverage",
+        "id": "Coverage-Read-Statutory-Example",
+        "status": "active",
+        "type": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/versicherungsart-de-basis",
+              "code": "GKV",
+              "display": "gesetzliche Krankenversicherung"
+            }
+          ]
+        },
+        "subscriber": {
+          "reference": "RelatedPerson/RelatedPerson-Read-Example",
+          "identifier": {
+            "system": "http://fhir.de/sid/gkv/kvid-10",
+            "value": "A123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://fhir.de/CodeSystem/identifier-type-de-basis",
+                  "code": "KVZ10"
+                }
+              ]
+            }
+          },
+          "display": "Maxine Mustermann"
+        },
+        "beneficiary": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "payor": [
+          {
+            "identifier": {
+              "system": "http://fhir.de/sid/arge-ik/iknr",
+              "value": "108018007",
+              "type": {
+                "coding": [
+                  {
+                    "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                    "code": "XX"
+                  }
+                ]
+              }
+            },
+            "display": "AOK Baden-Württemberg"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKVersicherungsverhaeltnisGesetzlich"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Coverage"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Coverage",
+        "id": "Coverage-Read-Private-Example",
+        "status": "active",
+        "type": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/versicherungsart-de-basis",
+              "code": "SEL",
+              "display": "Selbstzahler"
+            }
+          ]
+        },
+        "beneficiary": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "payor": [
+          {
+            "reference": "Patient/Patient-Read-Example",
+            "display": "Graf von und zu Mustermann"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKVersicherungsverhaeltnisSelbstzahler"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Coverage"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Account",
+        "id": "Account-Read-Example",
+        "identifier": [
+          {
+            "system": "https://test.krankenhaus.de/fhir/sid/abrechnungsnummer",
+            "value": "0123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "AN"
+                }
+              ]
+            }
+          }
+        ],
+        "status": "active",
+        "type": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/v3-ActCode",
+              "code": "IMP",
+              "display": "inpatient encounter"
+            }
+          ]
+        },
+        "subject": [
+          {
+            "reference": "Patient/Account-Read-Patient-Example"
+          }
+        ],
+        "coverage": [
+          {
+            "extension": [
+              {
+                "url": "http://fhir.de/StructureDefinition/ExtensionAbrechnungsart",
+                "valueCoding": {
+                  "system": "http://fhir.de/CodeSystem/dkgev/Abrechnungsart",
+                  "code": "DRG",
+                  "display": "Diagnosebezogene Fallgruppen"
+                }
+              }
+            ],
+            "coverage": {
+              "reference": "Coverage/Coverage-Read-Statutory-Example"
+            },
+            "priority": 1
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKAbrechnungsfall"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Account"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Condition",
+        "id": "Condition-Read-Resolved-Example",
+        "clinicalStatus": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/condition-clinical",
+              "code": "resolved",
+              "display": "Resolved"
+            }
+          ]
+        },
+        "verificationStatus": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/condition-ver-status",
+              "code": "confirmed",
+              "display": "Confirmed"
+            }
+          ]
+        },
+        "category": [
+          {
+            "coding": [
+              {
+                "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+                "code": "encounter-diagnosis",
+                "display": "Encounter Diagnosis"
+              }
+            ]
+          }
+        ],
+        "code": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/bfarm/icd-10-gm",
+              "version": "2026.0.0",
+              "code": "M17.0",
+              "display": "Primäre Gonarthrose, beidseitig"
+            }
+          ]
+        },
+        "bodySite": [
+          {
+            "coding": [
+              {
+                "system": "http://snomed.info/sct",
+                "version": "http://snomed.info/sct/11000274103/version/20251115",
+                "code": "49076000",
+                "display": "Kniegelenk"
+              }
+            ]
+          }
+        ],
+        "subject": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "onsetDateTime": "2025-12-20",
+        "abatementDateTime": "2026-01-07",
+        "recordedDate": "2025-12-23",
+        "note": [
+          {
+            "text": "Illness resolved"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKDiagnose"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Condition"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Condition",
+        "id": "Condition-Read-Active-Example",
+        "extension": [
+          {
+            "url": "http://hl7.org/fhir/StructureDefinition/condition-related",
+            "valueReference": {
+              "reference": "Condition/Condition-Read-Resolved-Example"
+            }
+          }
+        ],
+        "clinicalStatus": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/condition-clinical",
+              "code": "active",
+              "display": "Active"
+            }
+          ]
+        },
+        "category": [
+          {
+            "coding": [
+              {
+                "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+                "code": "encounter-diagnosis",
+                "display": "Encounter Diagnosis"
+              }
+            ]
+          }
+        ],
+        "code": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/bfarm/icd-10-gm",
+              "version": "2026.0.0",
+              "code": "J06.9",
+              "display": "Akute Infektion der oberen Atemwege, nicht näher bezeichnet"
+            }
+          ]
+        },
+        "bodySite": [
+          {
+            "coding": [
+              {
+                "system": "http://snomed.info/sct",
+                "version": "http://snomed.info/sct/11000274103/version/20251115",
+                "code": "49076000",
+                "display": "Kniegelenk"
+              }
+            ]
+          }
+        ],
+        "subject": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "onsetAge": {
+          "value": 52,
+          "unit": "years",
+          "system": "http://unitsofmeasure.org",
+          "code": "a"
+        },
+        "recordedDate": "2021-02-12",
+        "note": [
+          {
+            "text": "Test note"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKDiagnose"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Condition"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Encounter",
+        "id": "Encounter-Read-In-Progress-Example",
+        "extension": [
+          {
+            "url": "http://fhir.de/StructureDefinition/Aufnahmegrund",
+            "extension": [
+              {
+                "url": "ErsteUndZweiteStelle",
+                "valueCoding": {
+                  "system": "http://fhir.de/CodeSystem/dkgev/AufnahmegrundErsteUndZweiteStelle",
+                  "code": "01",
+                  "display": "Krankenhausbehandlung, vollstationär"
+                }
+              }
+            ]
+          }
+        ],
+        "identifier": [
+          {
+            "system": "https://test.krankenhaus.de/fhir/sid/fallnr",
+            "value": "0123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "VN"
+                }
+              ]
+            }
+          }
+        ],
+        "status": "in-progress",
+        "class": {
+          "system": "http://terminology.hl7.org/CodeSystem/v3-ActCode",
+          "code": "IMP",
+          "display": "inpatient encounter"
+        },
+        "type": [
+          {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/Kontaktebene",
+                "code": "abteilungskontakt",
+                "display": "Abteilungskontakt"
+              }
+            ]
+          },
+          {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/kontaktart-de",
+                "code": "normalstationaer",
+                "display": "Normalstationär"
+              }
+            ]
+          }
+        ],
+        "serviceType": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/dkgev/Fachabteilungsschluessel",
+              "code": "1500",
+              "display": "Allgemeine Chirurgie"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "period": {
+          "start": "2026-01-06"
+        },
+        "diagnosis": [
+          {
+            "condition": {
+              "reference": "Condition/Condition-Read-Active-Example"
+            },
+            "use": {
+              "coding": [
+                {
+                  "system": "http://fhir.de/CodeSystem/KontaktDiagnoseProzedur",
+                  "code": "treatment-diagnosis",
+                  "display": "Behandlungsrelevante Diagnosen"
+                }
+              ]
+            },
+            "rank": 1
+          }
+        ],
+        "hospitalization": {
+          "admitSource": {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/dgkev/Aufnahmeanlass",
+                "code": "E",
+                "display": "Einweisung durch einen Arzt"
+              }
+            ]
+          }
+        },
+        "location": [
+          {
+            "location": {
+              "reference": "Location/Location-Read-Example",
+              "identifier": {
+                "system": "https://test.krankenhaus.de/fhir/sid/zimmerId",
+                "value": "Z001"
+              },
+              "display": "Z001"
+            },
+            "status": "active",
+            "physicalType": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/location-physical-type",
+                  "code": "ro",
+                  "display": "Room"
+                }
+              ]
+            }
+          }
+        ],
+        "serviceProvider": {
+          "reference": "Organization/Organization-Read-Example",
+          "identifier": {
+            "system": "https://gematik.de/fhir/sid/telematik-id",
+            "value": "1234567890"
+          },
+          "display": "Hospital"
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKKontaktGesundheitseinrichtung"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Encounter"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Encounter",
+        "id": "Encounter-Read-Finished-Example",
+        "extension": [
+          {
+            "url": "http://fhir.de/StructureDefinition/Aufnahmegrund",
+            "extension": [
+              {
+                "url": "ErsteUndZweiteStelle",
+                "valueCoding": {
+                  "system": "http://fhir.de/CodeSystem/dkgev/AufnahmegrundErsteUndZweiteStelle",
+                  "code": "01",
+                  "display": "Krankenhausbehandlung, vollstationär"
+                }
+              }
+            ]
+          }
+        ],
+        "identifier": [
+          {
+            "system": "https://test.krankenhaus.de/fhir/sid/fallnr",
+            "value": "0123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "VN"
+                }
+              ]
+            }
+          }
+        ],
+        "status": "finished",
+        "class": {
+          "system": "http://terminology.hl7.org/CodeSystem/v3-ActCode",
+          "code": "IMP",
+          "display": "inpatient encounter"
+        },
+        "type": [
+          {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/Kontaktebene",
+                "code": "abteilungskontakt",
+                "display": "Abteilungskontakt"
+              }
+            ]
+          },
+          {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/kontaktart-de",
+                "code": "normalstationaer",
+                "display": "Normalstationär"
+              }
+            ]
+          }
+        ],
+        "serviceType": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/dkgev/Fachabteilungsschluessel",
+              "code": "1500",
+              "display": "Allgemeine Chirurgie"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Account-Read-Patient-Example"
+        },
+        "appointment": [
+          {
+            "reference": "Appointment/Appointment-Read-Example"
+          }
+        ],
+        "period": {
+          "start": "2026-01-06",
+          "end": "2026-01-08"
+        },
+        "hospitalization": {
+          "admitSource": {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/dgkev/Aufnahmeanlass",
+                "code": "E",
+                "display": "Einweisung durch einen Arzt"
+              }
+            ]
+          }
+        },
+        "location": [
+          {
+            "location": {
+              "reference": "Location/Location-Room-Read-Example",
+              "identifier": {
+                "system": "https://test.krankenhaus.de/fhir/sid/zimmerId",
+                "value": "Z001"
+              },
+              "display": "Z001"
+            },
+            "status": "active",
+            "physicalType": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/location-physical-type",
+                  "code": "ro",
+                  "display": "Room"
+                }
+              ]
+            }
+          }
+        ],
+        "account": [
+          {
+            "reference": "Account/Account-Read-Example",
+            "identifier": {
+              "system": "https://test.krankenhaus.de/fhir/sid/abrechnungsnummer",
+              "value": "0123456789"
+            }
+          }
+        ],
+        "serviceProvider": {
+          "reference": "Organization/Organization-Read-Parent-Example",
+          "identifier": {
+            "system": "https://gematik.de/fhir/sid/telematik-id",
+            "value": "9876543210"
+          },
+          "display": "Hospital"
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKKontaktGesundheitseinrichtung"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Encounter"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Encounter",
+        "id": "Encounter-Read-Planned-Example",
+        "extension": [
+          {
+            "url": "http://fhir.de/StructureDefinition/Aufnahmegrund",
+            "extension": [
+              {
+                "url": "ErsteUndZweiteStelle",
+                "valueCoding": {
+                  "system": "http://fhir.de/CodeSystem/dkgev/AufnahmegrundErsteUndZweiteStelle",
+                  "code": "01",
+                  "display": "Krankenhausbehandlung, vollstationär"
+                }
+              }
+            ]
+          },
+          {
+            "url": "http://hl7.org/fhir/5.0/StructureDefinition/extension-Encounter.plannedStartDate",
+            "valueDateTime": "2026-02-12"
+          }
+        ],
+        "identifier": [
+          {
+            "system": "https://test.krankenhaus.de/fhir/sid/fallnr",
+            "value": "0123456789",
+            "type": {
+              "coding": [
+                {
+                  "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  "code": "VN"
+                }
+              ]
+            }
+          }
+        ],
+        "status": "planned",
+        "class": {
+          "system": "http://terminology.hl7.org/CodeSystem/v3-ActCode",
+          "code": "IMP",
+          "display": "inpatient encounter"
+        },
+        "type": [
+          {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/Kontaktebene",
+                "code": "abteilungskontakt",
+                "display": "Abteilungskontakt"
+              }
+            ]
+          },
+          {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/kontaktart-de",
+                "code": "normalstationaer",
+                "display": "Normalstationär"
+              }
+            ]
+          }
+        ],
+        "serviceType": {
+          "coding": [
+            {
+              "system": "http://fhir.de/CodeSystem/dkgev/Fachabteilungsschluessel",
+              "code": "1500",
+              "display": "Allgemeine Chirurgie"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "hospitalization": {
+          "admitSource": {
+            "coding": [
+              {
+                "system": "http://fhir.de/CodeSystem/dgkev/Aufnahmeanlass",
+                "code": "E",
+                "display": "Einweisung durch einen Arzt"
+              }
+            ]
+          }
+        },
+        "location": [
+          {
+            "location": {
+              "display": "Surgery Department"
+            },
+            "status": "planned"
+          }
+        ],
+        "serviceProvider": {
+          "identifier": {
+            "system": "https://gematik.de/fhir/sid/telematik-id",
+            "value": "123456789"
+          },
+          "display": "Hospital"
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKKontaktGesundheitseinrichtung"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Encounter"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Appointment",
+        "id": "Appointment-Read-Example",
+        "status": "fulfilled",
+        "description": "Aufnahmetermin Allgemeine Chirurgie",
+        "start": "2026-01-06T08:00:00+01:00",
+        "end": "2026-01-06T09:00:00+01:00",
+        "participant": [
+          {
+            "actor": {
+              "reference": "Patient/Account-Read-Patient-Example"
+            },
+            "status": "accepted"
+          },
+          {
+            "actor": {
+              "reference": "Practitioner/Practitioner-Read-Example"
+            },
+            "status": "accepted"
+          }
+        ],
+        "meta": {
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Appointment"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Procedure",
+        "id": "Procedure-Read-Example",
+        "extension": [
+          {
+            "url": "http://fhir.de/StructureDefinition/ProzedurDokumentationsdatum",
+            "valueDateTime": "2026-01-05"
+          }
+        ],
+        "status": "completed",
+        "category": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "version": "http://snomed.info/sct/11000274103/version/20251115",
+              "code": "387713003",
+              "display": "Chirurgische Prozedur"
+            }
+          ]
+        },
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "version": "http://snomed.info/sct/11000274103/version/20251115",
+              "code": "6025007",
+              "display": "Appendektomie"
+            },
+            {
+              "system": "http://fhir.de/CodeSystem/bfarm/ops",
+              "version": "2026",
+              "code": "5-470.11",
+              "display": "Appendektomie, laparoskopisch"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "performedDateTime": "2026-01-05",
+        "note": [
+          {
+            "text": "Test note"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKProzedur"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Procedure"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "AllergyIntolerance",
+        "id": "AllergyIntolerance-Read-Example",
+        "clinicalStatus": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-clinical",
+              "code": "active",
+              "display": "Active"
+            }
+          ]
+        },
+        "verificationStatus": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification",
+              "code": "confirmed",
+              "display": "Confirmed"
+            }
+          ]
+        },
+        "type": "allergy",
+        "category": [
+          "environment"
+        ],
+        "criticality": "low",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "version": "http://snomed.info/sct/11000274103/version/20251115",
+              "code": "256262001",
+              "display": "Betula pendula pollen"
+            }
+          ]
+        },
+        "patient": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "onsetDateTime": "2025-12-01",
+        "recordedDate": "2026-01-05T10:00:00+01:00",
+        "recorder": {
+          "display": "Dr. Martin Mustermann"
+        },
+        "asserter": {
+          "display": "Dr. Berta Beispiel"
+        },
+        "note": [
+          {
+            "authorReference": {
+              "reference": "Practitioner/Practitioner-Read-Example"
+            },
+            "time": "2026-01-05T10:00:00+01:00",
+            "text": "Test note"
+          }
+        ],
+        "reaction": [
+          {
+            "manifestation": [
+              {
+                "coding": [
+                  {
+                    "system": "http://snomed.info/sct",
+                    "version": "http://snomed.info/sct/11000274103/version/20251115",
+                    "code": "76067001",
+                    "display": "Sneezing (finding)"
+                  }
+                ]
+              }
+            ],
+            "severity": "moderate",
+            "exposureRoute": {
+              "coding": [
+                {
+                  "system": "http://snomed.info/sct",
+                  "version": "http://snomed.info/sct/11000274103/version/20251115",
+                  "code": "14910006",
+                  "display": "Inspiration"
+                }
+              ]
+            }
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKAllergieUnvertraeglichkeit"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "AllergyIntolerance"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "id": "Alcohol-Abuse-Read-Example",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "version": "http://snomed.info/sct/11000274103/version/20251115",
+              "code": "15167005",
+              "display": "Schädlicher Gebrauch von Alkohol"
+            },
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "74043-1",
+              "display": "Alcohol use disorder"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Extended-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "performer": [
+          {
+            "reference": "Practitioner/Practitioner-Read-Example"
+          }
+        ],
+        "effectiveDateTime": "2026-01-06",
+        "valueCodeableConcept": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/v2-0532",
+              "code": "Y",
+              "display": "Yes"
+            }
+          ]
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKAlkoholAbusus"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Observation"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "id": "Breastfeeding-Read-Example",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "version": "http://snomed.info/sct/11000274103/version/20251115",
+              "code": "413712001",
+              "display": "Breastfeeding (mother)"
+            },
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "63895-7",
+              "display": "Breastfeeding status"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Extended-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "performer": [
+          {
+            "reference": "Practitioner/Practitioner-Read-Example"
+          }
+        ],
+        "effectiveDateTime": "2026-01-06",
+        "valueCodeableConcept": {
+          "coding": [
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "LA29252-6",
+              "display": "Currently breastfeeding"
+            }
+          ]
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKStillstatus"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Observation"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "id": "Expected-Pregnancy-Delivery-Date-Read-Example",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "11779-6",
+              "display": "Delivery date Estimated from last menstrual period"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Extended-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "performer": [
+          {
+            "reference": "Practitioner/Practitioner-Read-Example"
+          }
+        ],
+        "effectiveDateTime": "2026-01-06",
+        "valueDateTime": "2026-01-06",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKSchwangerschaftErwarteterEntbindungstermin"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Observation"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "id": "Pregnancy-Status-Read-Example",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "82810-3",
+              "display": "Pregnancy status"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Extended-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "performer": [
+          {
+            "reference": "Practitioner/Practitioner-Read-Example"
+          }
+        ],
+        "effectiveDateTime": "2026-01-06",
+        "valueCodeableConcept": {
+          "coding": [
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "LA15173-0",
+              "display": "Pregnant"
+            }
+          ]
+        },
+        "hasMember": [
+          {
+            "reference": "Observation/Expected-Pregnancy-Delivery-Date-Read-Example"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKSchwangerschaftsstatus"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Observation"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "id": "Smoking-Status-Read-Example",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "version": "http://snomed.info/sct/11000274103/version/20251115",
+              "code": "77176002",
+              "display": "Smoker"
+            },
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "72166-2",
+              "display": "Tobacco smoking status"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/Patient-Read-Extended-Example"
+        },
+        "encounter": {
+          "reference": "Encounter/Encounter-Read-In-Progress-Example"
+        },
+        "performer": [
+          {
+            "reference": "Practitioner/Practitioner-Read-Example"
+          }
+        ],
+        "effectiveDateTime": "2026-01-06",
+        "valueCodeableConcept": {
+          "coding": [
+            {
+              "system": "http://loinc.org",
+              "version": "2.81",
+              "code": "LA15920-4",
+              "display": "Former smoker"
+            }
+          ]
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKRaucherStatus"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Observation"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Binary",
+        "id": "Binary-Read-Example",
+        "contentType": "text/plain",
+        "securityContext": {
+          "reference": "Patient/Patient-Read-Example"
+        },
+        "data": "VGVzdA==",
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKBinary"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Binary"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "CodeSystem",
+        "id": "CodeSystem-Read-Example",
+        "url": "http://example.org/fhir/CodeSystem/TestKatalog",
+        "version": "1.0.0",
+        "name": "Test Catalog",
+        "title": "Test Catalog",
+        "status": "active",
+        "experimental": true,
+        "publisher": "gematik GmbH",
+        "date": "2026-01-01",
+        "content": "complete",
+        "caseSensitive": true,
+        "concept": [
+          {
+            "code": "test",
+            "display": "Test",
+            "definition": "This is a test code"
+          }
+        ],
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKCodeSystem"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "CodeSystem"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "ValueSet",
+        "id": "ValueSet-Read-Example",
+        "url": "http://example.org/fhir/ValueSet/TestValueSet",
+        "version": "1.0.0",
+        "name": "TestValueSet",
+        "title": "TestValueSet",
+        "status": "active",
+        "experimental": true,
+        "publisher": "gematik GmbH",
+        "date": "2026-01-01",
+        "useContext": [
+          {
+            "code": {
+              "system": "http://terminology.hl7.org/CodeSystem/usage-context-type",
+              "code": "focus"
+            },
+            "valueCodeableConcept": {
+              "coding": [
+                {
+                  "system": "http://hl7.org/fhir/resource-types",
+                  "code": "Encounter",
+                  "display": "Encounter"
+                }
+              ]
+            }
+          }
+        ],
+        "compose": {
+          "include": [
+            {
+              "system": "http://hl7.org/fhir/days-of-week",
+              "concept": [
+                {
+                  "code": "sat",
+                  "display": "Saturday"
+                },
+                {
+                  "code": "sun",
+                  "display": "Sunday"
+                }
+              ]
+            }
+          ]
+        },
+        "expansion": {
+          "identifier": "urn:uuid:9c1dd8d7-1b0e-4b5e-9a3f-9f0a6e15a111",
+          "timestamp": "2026-01-01T00:00:00+01:00",
+          "total": 2,
+          "contains": [
+            {
+              "system": "http://hl7.org/fhir/days-of-week",
+              "version": "4.0.1",
+              "code": "sat",
+              "display": "Saturday"
+            },
+            {
+              "system": "http://hl7.org/fhir/days-of-week",
+              "version": "4.0.1",
+              "code": "sun",
+              "display": "Sunday"
+            }
+          ]
+        },
+        "meta": {
+          "profile": [
+            "https://gematik.de/fhir/isik/StructureDefinition/ISiKValueSet"
+          ],
+          "tag": [
+            {
+              "system": "http://fhir.de/CodeSystem/common-meta-tag-de",
+              "code": "external"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "ValueSet"
+      }
+    }
+  ]
+}
