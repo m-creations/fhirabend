@@ -494,7 +494,7 @@
                      :format-arguments arguments))
 
 (defparameter *fhir-content-type*
-  '(("Content-Type" . "application/fhir+json")))
+  '(("Content-Type" . "application/fhir+json; charset=utf-8")))
 
 (defun %etag (version)
   (cons "ETag" (format nil "W/\"~d\"" version)))
