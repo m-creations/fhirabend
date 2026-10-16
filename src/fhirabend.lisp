@@ -739,6 +739,87 @@
       ((equal rtype "ValueSet")
        (%invalidate-binding-cache (car old-canonical))))))
 
+(defparameter *fhir-xml-content-type*
+  '(("Content-Type" . "application/fhir+xml; charset=utf-8")))
+
+(defparameter *xml-media-types*
+  '("application/fhir+xml" "application/xml" "text/xml" "xml"))
+
+(defparameter *json-media-types*
+  '("application/fhir+json" "application/json" "text/json" "json"))
+
+(defun %q-value (string)
+  (let ((dot (position #\. string)))
+    (if (null dot)
+        (or (parse-integer string :junk-allowed t) 0)
+        (+ (or (parse-integer string :end dot :junk-allowed t) 0)
+           (multiple-value-bind (digits consumed)
+               (parse-integer string :start (1+ dot) :junk-allowed t)
+             (if digits
+                 (/ digits (expt 10 (- consumed (1+ dot))))
+                 0))))))
+
+(defun %media-type-and-q (spec)
+  (let ((parts (%split-string spec #\;))
+        (q 1))
+    (dolist (parameter (rest parts))
+      (let ((parameter (string-trim " " parameter)))
+        (when (and (> (length parameter) 2)
+                   (string-equal "q=" parameter :end2 2))
+          (setf q (%q-value (subseq parameter 2))))))
+    (values (string-downcase (string-trim " " (first parts))) q)))
+
+(defun %accept-wants-xml-p (accept)
+  (let ((xml 0) (json 0))
+    (dolist (spec (%split-string (or accept "") #\,))
+      (multiple-value-bind (type q) (%media-type-and-q spec)
+        (cond ((member type *xml-media-types* :test #'equal)
+               (setf xml (max xml q)))
+              ((member type *json-media-types* :test #'equal)
+               (setf json (max json q))))))
+    (> xml json)))
+
+(defun %format-parameter (query)
+  (let ((value (cdr (assoc "_format" (%parse-query-string query)
+                           :test #'equal))))
+    (when value
+      (let ((type (substitute #\+ #\Space (%media-type-and-q value))))
+        (cond ((member type *xml-media-types* :test #'equal) :xml)
+              ((member type *json-media-types* :test #'equal) :json))))))
+
+(defun %xml-requested-p (accept query)
+  (case (%format-parameter query)
+    (:xml t)
+    (:json nil)
+    (t (%accept-wants-xml-p accept))))
+
+(defun %xml-headers (headers)
+  (append *fhir-xml-content-type*
+          (remove "Content-Type" headers
+                  :key #'car :test #'string-equal)))
+
+(defun %as-fhir-xml (plist)
+  (let ((body (getf plist :body)))
+    (if (and (stringp body) (plusp (length body))
+             (equal (cdr (first *fhir-content-type*))
+                    (cdr (assoc "Content-Type" (getf plist :headers)
+                                :test #'string-equal))))
+        (handler-case
+            (list* :headers (%xml-headers (getf plist :headers))
+                   :body (exsimd:write-xml (jaysimd:parse-document body))
+                   (loop for (key value) on plist by #'cddr
+                         unless (member key '(:headers :body))
+                           append (list key value)))
+          (error (c)
+            (%error-plist 500 (format nil "this response cannot be ~
+                                          rendered as XML: ~a" c))))
+        plist)))
+
+(defun %negotiate-format (accept query plist)
+  (if (%xml-requested-p accept query)
+      (%as-fhir-xml plist)
+      plist))
+
 (defun %json-escape (string)
   (with-output-to-string (s)
     (loop for ch across string
@@ -1064,6 +1145,7 @@
           ;; headers must be copied out on the event-loop thread
           (if-match (hclo:request-header req "If-Match"))
           (prefer (hclo:request-header req "Prefer"))
+          (accept (hclo:request-header req "Accept"))
           (authorization (hclo:request-header req "Authorization"))
           (origin (hclo:request-header req "Origin")))
       (unless (or (%maybe-serve-metrics req method path authorization)
@@ -1092,54 +1174,56 @@
                (%http-in-flight tenant-label 1)
                (unwind-protect
                     (let ((plist
-                            (%with-headers
-                             cors
-                             (handler-case
-                                 (cond
-                                   ((null tenant)
-                                    (fhir-error 404 "no such endpoint"))
-                                   ;; CORS preflight, answered before dispatch: no auth, no body
-                                   ((equal method "OPTIONS")
-                                    (list :status 204 :reason "No Content"
-                                          :headers (let ((*tenant* tenant))
-                                                     (%cors-headers
-                                                      origin :preflight t))
-                                          :body ""))
-                                   (t
-                                    (multiple-value-bind (rtype id sub)
-                                        (%parse-fhir-path path prefix)
-                                      (let ((*request-if-match* if-match)
-                                            (*request-prefer* prefer)
-                                            (*request-upload* body)
-                                            (*request-authorization* authorization)
-                                            (*request-token*
-                                              (%bearer-token authorization)))
-                                        (with-tenant (tenant)
-                                          ;; every URL in this response is built on the base the request came
-                                          ;; in on, tenant segment included
-                                          (let ((*public-url*
-                                                  (%request-base-url prefix)))
-                                            ;; the route label, classified inside the tenant whose registry says
-                                            ;; what a resource type is
-                                            (setf *metrics-route*
-                                                  (%interaction-route
-                                                   method rtype id sub))
-                                            (%dispatch-rest method rtype id sub
-                                                            body query)))))))
-                               (fhir-error (c)
-                                 (%error-plist (fhir-error-status c)
-                                               (princ-to-string c)))
-                               (jaysimd:json-parse-error (c)
-                                 (%error-plist 400 (princ-to-string c)))
-                               (cl-postgres-error:unique-violation (c)
-                                 ;; the unique index on (url, version) answers a duplicate canonical
-                                 ;; with a 409
-                                 (let ((message (princ-to-string c)))
-                                   (if (search "_canonical_uniq" message)
-                                       (%error-plist 409 "a resource with this canonical url and version already exists")
-                                       (%error-plist 400 message))))
-                               (error (c)
-                                 (%error-plist 400 (princ-to-string c)))))))
+                            (%negotiate-format
+                             accept query
+                             (%with-headers
+                              cors
+                              (handler-case
+                                  (cond
+                                    ((null tenant)
+                                     (fhir-error 404 "no such endpoint"))
+                                    ;; CORS preflight, answered before dispatch: no auth, no body
+                                    ((equal method "OPTIONS")
+                                     (list :status 204 :reason "No Content"
+                                           :headers (let ((*tenant* tenant))
+                                                      (%cors-headers
+                                                       origin :preflight t))
+                                           :body ""))
+                                    (t
+                                     (multiple-value-bind (rtype id sub)
+                                         (%parse-fhir-path path prefix)
+                                       (let ((*request-if-match* if-match)
+                                             (*request-prefer* prefer)
+                                             (*request-upload* body)
+                                             (*request-authorization* authorization)
+                                             (*request-token*
+                                               (%bearer-token authorization)))
+                                         (with-tenant (tenant)
+                                           ;; every URL in this response is built on the base the request came
+                                           ;; in on, tenant segment included
+                                           (let ((*public-url*
+                                                   (%request-base-url prefix)))
+                                             ;; the route label, classified inside the tenant whose registry says
+                                             ;; what a resource type is
+                                             (setf *metrics-route*
+                                                   (%interaction-route
+                                                    method rtype id sub))
+                                             (%dispatch-rest method rtype id sub
+                                                             body query)))))))
+                                (fhir-error (c)
+                                  (%error-plist (fhir-error-status c)
+                                                (princ-to-string c)))
+                                (jaysimd:json-parse-error (c)
+                                  (%error-plist 400 (princ-to-string c)))
+                                (cl-postgres-error:unique-violation (c)
+                                  ;; the unique index on (url, version) answers a duplicate canonical
+                                  ;; with a 409
+                                  (let ((message (princ-to-string c)))
+                                    (if (search "_canonical_uniq" message)
+                                        (%error-plist 409 "a resource with this canonical url and version already exists")
+                                        (%error-plist 400 message))))
+                                (error (c)
+                                  (%error-plist 400 (princ-to-string c))))))))
                       ;; error responses and 404s are requests too
                       (%http-observed tenant-label method *metrics-route*
                                       (getf plist :status)

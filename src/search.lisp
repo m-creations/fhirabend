@@ -1271,6 +1271,8 @@
             ((equal name "_id")
              (push (%compile-id-clause qb (%split-fhir-values value #\,))
                    clauses))
+            ;; _format is handled by the response path, not the compiler
+            ((equal name "_format"))
             ((and (plusp (length name)) (char= (char name 0) #\_))
              (unless (%lenient-p)
                (fhir-error 400 "unsupported search parameter ~a" name)))
@@ -1457,6 +1459,7 @@
                (unless (and n (>= n 0))
                  (fhir-error 400 "invalid _count ~a" value))
                (setf page-size (min n *max-page-size*))))
+            ((equal name "_format"))
             (t (fhir-error 400 "unsupported _history parameter ~a"
                            name)))))
       (let* ((qb (make-%query-builder))

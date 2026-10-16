@@ -135,6 +135,9 @@
            (unless (%valid-since-p value)
              (fhir-error 400 "invalid _since ~a" value))
            (setf since value))
+          ;; the format parameter is accepted and has no effect: a kickoff
+          ;; answers 202 with no body and the files are always ndjson
+          ((equal name "_format"))
           (t (fhir-error 400 "unsupported $export parameter ~a"
                          name)))))
     (let* ((job-id (%v4-uuid))

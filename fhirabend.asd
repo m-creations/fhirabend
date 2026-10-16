@@ -7,6 +7,8 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :licence "AGPL-3.0-or-later"
   :depends-on ("jaysimd" "hclo" "postmodern" "uuid" "perfect-hash"
                "cacle" "cl-ppcre" "cl-ppcre-unicode"
+               ;; FHIR XML writer over the jaysimd tape
+               "exsimd"
                ;; JOSE crypto and the OAuth2/OIDC protocol
                "cl-sesame" "cl-sesame/provider"
                ;; validation, with its regex evaluator adapters

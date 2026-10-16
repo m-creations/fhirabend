@@ -665,3 +665,108 @@
                            '("Prefer: handling=lenient") nil)
             (is (= 200 status))
             (is (search "\"type\":\"searchset\"" body)))))))
+
+(defun xml-of-json (json)
+  (sb-ext:octets-to-string
+   (exsimd:write-xml (jaysimd:parse-document json))
+   :external-format :utf-8))
+
+(defun blank-uuids (text)
+  (cl-ppcre:regex-replace-all
+   "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+   text "UUID"))
+
+(deftest test-end-to-end-xml-output ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Xmlfam")))
+          (flet ((both (path)
+                   ;; the same request twice, once per format
+                   (multiple-value-bind (json-status json headers)
+                       (curl-rest "GET" path)
+                     (is (search "application/fhir+json" headers))
+                     (multiple-value-bind (xml-status xml xml-headers)
+                         (curl-rest "GET" path nil
+                                    '("Accept: application/fhir+xml"))
+                       (is (= json-status xml-status))
+                       (is (search "application/fhir+xml; charset=utf-8"
+                                   xml-headers))
+                       (is (eql 0 (search "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" xml)))
+                       (is (equal (blank-uuids (xml-of-json json))
+                                  (blank-uuids xml)))
+                       xml))))
+            (let ((xml (both (format nil "/fhir/Patient/~a" id))))
+              (is (search "<Patient xmlns=\"http://hl7.org/fhir\">" xml))
+              (is (search "<family value=\"Xmlfam\"/>" xml)))
+            (let ((xml (both (format nil "/fhir/Patient?_id=~a" id))))
+              (is (search "<Bundle xmlns=\"http://hl7.org/fhir\">" xml))
+              (is (search "<type value=\"searchset\"/>" xml))
+              (is (search "<family value=\"Xmlfam\"/>" xml)))
+            (let ((xml (both "/fhir/metadata")))
+              (is (search "<CapabilityStatement xmlns=\"http://hl7.org/fhir\">" xml))
+              (is (search "<format value=\"application/fhir+xml\"/>" xml)))
+            ;; an error body is a resource too, and a client that
+            ;; asked for XML cannot read a JSON OperationOutcome
+            (let ((xml (both "/fhir/NotAThing/1")))
+              (is (search "<OperationOutcome xmlns=\"http://hl7.org/fhir\">" xml))
+              (is (search "<severity value=\"error\"/>" xml))
+              (is (search "<code value=\"not-found\"/>" xml))))))))
+
+(deftest test-end-to-end-format-negotiation ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let ((id (create-patient "Negotiated")))
+          (flet ((xml-p (path &optional headers)
+                   (multiple-value-bind (status body response-headers)
+                       (curl-rest "GET" path nil headers)
+                     (is (= 200 status))
+                     (let ((xml (and (search "application/fhir+xml"
+                                             response-headers)
+                                     t)))
+                       ;; the header and the body agree, always
+                       (is (eq xml (and (eql 0 (search "<?xml" body)) t)))
+                       xml))))
+            (let ((instance (format nil "/fhir/Patient/~a" id)))
+              ;; every spelling _format takes for XML
+              (is (xml-p (format nil "~a?_format=xml" instance)))
+              (is (xml-p (format nil "~a?_format=text/xml" instance)))
+              (is (xml-p (format nil "~a?_format=application/xml" instance)))
+              (is (xml-p (format nil "~a?_format=application/fhir%2Bxml"
+                                 instance)))
+              ;; and the same one with the plus sent raw, which the
+              ;; query string decodes as a space
+              (is (xml-p (format nil "~a?_format=application/fhir+xml"
+                                 instance)))
+              ;; JSON stays JSON, by default and by name
+              (is (not (xml-p instance)))
+              (is (not (xml-p (format nil "~a?_format=json" instance))))
+              (is (not (xml-p (format nil "~a?_format=application/fhir+json"
+                                      instance))))
+              ;; a value naming neither format is ignored
+              (is (not (xml-p (format nil "~a?_format=nonsense" instance))))
+              ;; the parameter wins over the header
+              (is (not (xml-p (format nil "~a?_format=json" instance)
+                              '("Accept: application/fhir+xml"))))
+              (is (xml-p (format nil "~a?_format=xml" instance)
+                         '("Accept: application/fhir+json")))
+              ;; weights decide between the two, and a tie goes to JSON
+              (is (xml-p instance '("Accept: application/fhir+json;q=0.5, application/fhir+xml;q=0.9")))
+              (is (not (xml-p instance '("Accept: application/fhir+json;q=0.9, application/fhir+xml;q=0.5"))))
+              (is (not (xml-p instance '("Accept: application/fhir+json, application/fhir+xml"))))
+              (is (not (xml-p instance '("Accept: */*"))))
+              (is (not (xml-p instance '("Accept: text/html"))))
+              ;; a search and a history bundle take the parameter
+              ;; without the query compiler refusing it
+              (is (xml-p (format nil "/fhir/Patient?_id=~a&_format=xml" id)))
+              (is (xml-p (format nil "/fhir/Patient/~a/_history?_format=xml"
+                                 id)))))
+          ;; the capability statement declares both formats in JSON too,
+          ;; which is where a client looks before it asks for either
+          (multiple-value-bind (status body) (curl-rest "GET" "/fhir/metadata")
+            (is (= 200 status))
+            (is (search "\"application/fhir+json\"" body))
+            (is (search "\"application/fhir+xml\"" body)))))))
