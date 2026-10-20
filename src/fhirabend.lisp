@@ -312,8 +312,8 @@
                        (format nil "SELECT 1 FROM ~a WHERE id = $1"
                                (%qtable table))
                        id :single))
-                 (error "version conflict updating ~a/~a ~
-                         (If-Match ~d)" table id if-match)
+                 (fhir-error 409 "version conflict updating ~a/~a ~
+                                  (If-Match ~d)" table id if-match)
                  (error "update target ~a/~a not found ~
                          (update-as-create is disabled)" table id)))
            (%rbac-check-scope rbac :update rtype table id)
@@ -521,15 +521,17 @@
                         *fhir-content-type*)
         :body (%write-body representation)))
 
+(defun %transaction-plist (results)
+  ;; FHIR transaction: 200 OK with a transaction-response bundle;
+  ;; all entries are stored in one transaction
+  (list :status 200 :reason "OK"
+        :headers *fhir-content-type*
+        :body (%transaction-response results)))
+
 (defun %rest-post-base (body)
   (multiple-value-bind (kind a b c) (ingest body)
     (ecase kind
-      (:bundle
-       ;; FHIR transaction: 200 OK with a transaction-response bundle;
-       ;; all entries are stored in one transaction
-       (list :status 200 :reason "OK"
-             :headers *fhir-content-type*
-             :body (%transaction-response a)))
+      (:bundle (%transaction-plist a))
       (:resource (%created-response a b c)))))
 
 (defun %rest-create (rtype body)
@@ -1133,6 +1135,17 @@
                (%operation-outcome (list (list nil "error" message nil))
                                    :code (%issue-code status)))))
 
+(defun %refusal-plist (condition)
+  (typecase condition
+    (fhir-error (%error-plist (fhir-error-status condition)
+                              (princ-to-string condition)))
+    (cl-postgres-error:unique-violation
+     (let ((message (princ-to-string condition)))
+       (if (search "_canonical_uniq" message)
+           (%error-plist 409 "a resource with this canonical url and version already exists")
+           (%error-plist 400 message))))
+    (t (%error-plist 400 (princ-to-string condition)))))
+
 (defun %with-headers (extra plist)
   (if extra
       (list* :headers (append (getf plist :headers) extra)
@@ -1229,20 +1242,7 @@
                                                     method rtype id sub))
                                              (%dispatch-rest method rtype id sub
                                                              body query)))))))
-                                (fhir-error (c)
-                                  (%error-plist (fhir-error-status c)
-                                                (princ-to-string c)))
-                                (jaysimd:json-parse-error (c)
-                                  (%error-plist 400 (princ-to-string c)))
-                                (cl-postgres-error:unique-violation (c)
-                                  ;; the unique index on (url, version) answers a duplicate canonical
-                                  ;; with a 409
-                                  (let ((message (princ-to-string c)))
-                                    (if (search "_canonical_uniq" message)
-                                        (%error-plist 409 "a resource with this canonical url and version already exists")
-                                        (%error-plist 400 message))))
-                                (error (c)
-                                  (%error-plist 400 (princ-to-string c))))))))
+                                (error (c) (%refusal-plist c)))))))
                       ;; error responses and 404s are requests too
                       (%http-observed tenant-label method *metrics-route*
                                       (getf plist :status)
@@ -1529,6 +1529,20 @@
   (%facade-call tenant identity
                 (lambda ()
                   (%add-concept url version code display designations))))
+
+(defun fhir-transaction (body &key tenant identity)
+  (%facade-call tenant identity
+                (lambda ()
+                  (handler-case
+                      (let* ((doc (jaysimd:parse-document body))
+                             (root (jaysimd:document-root doc))
+                             (rtype (%resource-type root)))
+                        (unless (equal "Bundle" rtype)
+                          (fhir-error 400 "not a transaction Bundle~
+                                           ~@[: resourceType ~a~]"
+                                      rtype))
+                        (%transaction-plist (%ingest-bundle root)))
+                    (error (c) (%refusal-plist c))))))
 
 (defun start (&key (port *http-port*) (address *http-address*)
                    ;; the pool applies the writes, so this is the server's write

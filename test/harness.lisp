@@ -102,6 +102,13 @@
        (format nil "SELECT count(*) FROM r4.\"~a\" WHERE id = $1"
                (string-downcase rtype))
        id :single))))
+
+(defun patients-named (family)
+  (postmodern:with-connection fhirabend:*db-spec*
+    (postmodern:query
+     "SELECT count(*) FROM r4.patient
+      WHERE j->'name'->0->>'family' = $1"
+     family :single)))
 (defun create-patient (&optional (family "Roe"))
   (multiple-value-bind (status body)
       (post-string (format nil "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}"

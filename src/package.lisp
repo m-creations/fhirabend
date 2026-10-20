@@ -23,6 +23,8 @@
            #:fhir-add-concept
            ;; completing an element path from the tenant's model
            #:fhir-complete
+           ;; a transaction Bundle applied in process
+           #:fhir-transaction
            ;; the reference Zulip handler, run beside the server
            #:start-zulip-handler
            #:*http-port*

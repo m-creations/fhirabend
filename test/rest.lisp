@@ -129,6 +129,86 @@
         (is (= 400 (fhirabend:fhir-create
                     "Patient" "{\"resourceType\":\"Observation\"}"))))))
 
+(deftest test-programmatic-facade-transaction ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (family (format nil "Facadetx~d" stamp)))
+        (ensure-server)
+        (multiple-value-bind (status body)
+            (fhirabend:fhir-transaction
+             (format nil
+                     "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                        {\"fullUrl\":\"urn:uuid:5f1ccc3c-1111-4111-8111-111111111111\",
+                         \"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]},
+                         \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}},
+                        {\"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                                       \"code\":{\"text\":\"x\"},
+                                       \"subject\":{\"reference\":\"urn:uuid:5f1ccc3c-1111-4111-8111-111111111111\"}},
+                         \"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}"
+                     family))
+          (is (= 200 status))
+          (is (search "\"type\":\"transaction-response\"" body))
+          (is (= 2 (count-substring "201 Created" body)))
+          (let ((locations (response-locations body)))
+            (is (= 2 (length locations)))
+            ;; both entries are in their tables
+            (is (= 1 (location-row-exists-p (first locations))))
+            (is (= 1 (location-row-exists-p (second locations))))
+            ;; and the second entry's urn:uuid now names the first
+            ;; entry's minted identifier
+            (let ((obs-id (subseq (second locations)
+                                  (1+ (position #\/ (second locations))))))
+              (postmodern:with-connection fhirabend:*db-spec*
+                (is (equal (first locations)
+                           (postmodern:query
+                            "SELECT j->'subject'->>'reference'
+                             FROM r4.observation WHERE id = $1::uuid"
+                            obs-id :single))))))))))
+
+(deftest test-programmatic-facade-transaction-refused ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let* ((stamp (get-universal-time))
+             (family (format nil "Facadetxnone~d" stamp)))
+        (ensure-server)
+        (let* ((id (create-patient "Facadetxtarget"))
+               (bundle
+                 (format nil
+                         "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                            {\"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]},
+                             \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}},
+                            {\"resource\":{\"resourceType\":\"Patient\",\"id\":\"~a\",\"name\":[{\"family\":\"Facadetxlost\"}]},
+                             \"request\":{\"method\":\"PUT\",\"url\":\"Patient/~a\",\"ifMatch\":\"W/\\\"7\\\"\"}}]}"
+                         family id id)))
+          (multiple-value-bind (status body)
+              (fhirabend:fhir-transaction bundle)
+            (is (= 409 status))
+            (is (search "\"resourceType\":\"OperationOutcome\"" body))
+            (is (search "version conflict" body))
+            ;; the first entry was not stored: the transaction is all
+            ;; or nothing on this transport too
+            (is (= 0 (patients-named family)))
+            ;; and the refusal is the wire's refusal, byte for byte
+            (multiple-value-bind (http-status http-body)
+                (curl-rest "POST" "/fhir" bundle)
+              (is (= 409 http-status))
+              (is (equal http-body body))))
+          ;; the update target is untouched
+          (is (search "Facadetxtarget"
+                      (nth-value 1 (fhirabend:fhir-read "Patient" id)))))
+        ;; a body that is not a Bundle is refused rather than created
+        (let ((family (format nil "Facadetxresource~d" stamp)))
+          (multiple-value-bind (status body)
+              (fhirabend:fhir-transaction
+               (format nil
+                       "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]}"
+                       family))
+            (is (= 400 status))
+            (is (search "\"resourceType\":\"OperationOutcome\"" body))
+            (is (search "not a transaction Bundle" body))
+            (is (= 0 (patients-named family))))))))
+
 (deftest test-programmatic-facade-refusal ()
   (if (not (db-available-p))
       (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
@@ -368,7 +448,7 @@
               (put-bundle "Patient" id
                           "{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Lost\"}]}"
                           1)
-            (is (= 400 status))
+            (is (= 409 status))
             (is (search "version conflict" body))
             (postmodern:with-connection fhirabend:*db-spec*
               (is (equal "After"
