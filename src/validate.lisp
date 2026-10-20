@@ -32,7 +32,7 @@
     (fhir-error 404 "unknown resource type ~a" rtype))
   (let* ((resource (if id
                        (%stored-resource rtype id)
-                       (jaysimd:parse body)))
+                       (%request-value body)))
          (declared (%get resource "resourceType")))
     (unless (equal declared rtype)
       (fhir-error 400 "resource is a ~a, endpoint expects ~a"
@@ -132,7 +132,7 @@
   (when *validate-writes*
     (%maybe-validate-parsed rtype
                             (jaysimd:document-root
-                             (jaysimd:parse-document body)))))
+                             (%request-document body)))))
 
 (defvar *canonical-cache* (make-hash-table :test #'equal))
 (defvar *canonical-lock* (sb-thread:make-mutex :name "fhirabend-canonicals"))

@@ -1881,7 +1881,7 @@
       (%parse-query-string query)))
 
 (defun %operation-body-params (body)
-  (let ((root (jaysimd:document-root (jaysimd:parse-document body)))
+  (let ((root (jaysimd:document-root (%request-document body)))
         (params '())
         (parts '())
         (inline nil))

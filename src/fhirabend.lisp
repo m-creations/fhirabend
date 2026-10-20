@@ -452,7 +452,7 @@
     (values id stored)))
 
 (defun ingest (body)
-  (let* ((doc (jaysimd:parse-document body))
+  (let* ((doc (%request-document body))
          (root (jaysimd:document-root doc))
          (rtype (%resource-type root)))
     (unless rtype
@@ -534,7 +534,7 @@
 
 (defun %rest-create (rtype body)
   (%resource-table rtype)
-  (let* ((doc (jaysimd:parse-document body))
+  (let* ((doc (%request-document body))
          (root (jaysimd:document-root doc))
          (body-type (%resource-type root)))
     (unless (equal body-type rtype)
@@ -583,7 +583,7 @@
 (defun %rest-update (rtype id body)
   (let* ((table (%checked-target rtype id))
          (plan (%rbac-plan rtype))
-         (doc (jaysimd:parse-document body))
+         (doc (%request-document body))
          (root (jaysimd:document-root doc))
          (body-type (%resource-type root))
          (expected (%if-match-version *request-if-match*))
@@ -674,7 +674,7 @@
 
 (defun %guard-terminology-write (rtype body)
   (when (and (equal rtype "ValueSet") (%current-term-index))
-    (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
+    (let ((root (jaysimd:document-root (%request-document body))))
       (when (jaysimd:json-get root "compose")
         (%compose-bitset (%current-term-index) root
                          (or (%string-member root "url") "<new>"))))))
@@ -699,7 +699,7 @@
 (defun %after-terminology-write (rtype body old-canonical)
   (cond
     ((equal rtype "CodeSystem")
-     (let ((root (jaysimd:document-root (jaysimd:parse-document body))))
+     (let ((root (jaysimd:document-root (%request-document body))))
        (postmodern:with-connection *db-spec*
          (if (%not-present-p root)
              (%compile-terminology)
@@ -720,7 +720,7 @@
                         (list removed
                               (%extract-codesystem root)))))))))
     ((equal rtype "ValueSet")
-     (let* ((root (jaysimd:document-root (jaysimd:parse-document body)))
+     (let* ((root (jaysimd:document-root (%request-document body)))
             (url (%string-member root "url")))
        (when url (%invalidate-binding-cache url))
        (when (and old-canonical (car old-canonical)
@@ -819,6 +819,23 @@
   (if (%xml-requested-p accept query)
       (%as-fhir-xml plist)
       plist))
+
+(defvar *request-content-type* nil)
+
+(defun %xml-body-p ()
+  (and (member (%media-type-and-q (or *request-content-type* ""))
+               *xml-media-types* :test #'equal)
+       t))
+
+(defun %request-document (body)
+  (if (%xml-body-p)
+      (handler-case (exsimd:parse-xml body)
+        (exsimd:xml-error (c) (fhir-error 400 "~a" c)))
+      (jaysimd:parse-document body)))
+
+(defun %request-value (body)
+  (jaysimd:tape-root-value
+   (jaysimd:document-tape (%request-document body))))
 
 (defun %json-escape (string)
   (with-output-to-string (s)
@@ -1146,6 +1163,7 @@
           (if-match (hclo:request-header req "If-Match"))
           (prefer (hclo:request-header req "Prefer"))
           (accept (hclo:request-header req "Accept"))
+          (content-type (hclo:request-header req "Content-Type"))
           (authorization (hclo:request-header req "Authorization"))
           (origin (hclo:request-header req "Origin")))
       (unless (or (%maybe-serve-metrics req method path authorization)
@@ -1194,6 +1212,7 @@
                                          (%parse-fhir-path path prefix)
                                        (let ((*request-if-match* if-match)
                                              (*request-prefer* prefer)
+                                             (*request-content-type* content-type)
                                              (*request-upload* body)
                                              (*request-authorization* authorization)
                                              (*request-token*

@@ -462,7 +462,7 @@
 (defun %guard-workflow-write (rtype body &optional target-id)
   (when (member rtype +workflow-definition-types+ :test #'equal)
     (%guard-workflow-parsed
-     rtype (jaysimd:document-root (jaysimd:parse-document body))
+     rtype (jaysimd:document-root (%request-document body))
      target-id)))
 
 (defun %wf-plan-canonical (root)

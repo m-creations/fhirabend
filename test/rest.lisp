@@ -770,3 +770,194 @@
             (is (= 200 status))
             (is (search "\"application/fhir+json\"" body))
             (is (search "\"application/fhir+xml\"" body)))))))
+
+(defun canonical-resource (json)
+  (blank-json-string
+   "id" (blank-json-string
+         "lastUpdated" (blank-json-string "reference" json))))
+
+(defun same-tape-p (ours theirs)
+  (let ((a (jaysimd:document-tape ours))
+        (b (jaysimd:document-tape theirs)))
+    (and (= (jaysimd:tape-word-count a) (jaysimd:tape-word-count b))
+         (loop for i below (jaysimd:tape-word-count a)
+               always (= (aref (jaysimd:tape-words a) i)
+                         (aref (jaysimd:tape-words b) i)))
+         (= (jaysimd::tape-strings-end a) (jaysimd::tape-strings-end b))
+         (loop for i below (jaysimd::tape-strings-end a)
+               always (= (aref (jaysimd:tape-strings a) i)
+                         (aref (jaysimd:tape-strings b) i))))))
+
+(deftest test-end-to-end-xml-input ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (progn
+        (ensure-server)
+        (let* ((json "{\"resourceType\":\"Patient\",\"active\":true,\"name\":[{\"family\":\"Xmlin\",\"given\":[\"Ada\",\"Lou\"]}],\"birthDate\":\"1815-12-10\"}")
+               (xml (xml-of-json json)))
+          (flet ((write-resource (method path type body)
+                   (curl-rest-h method path
+                                (list (format nil "Content-Type: ~a" type))
+                                body))
+                 (stored (path)
+                   (multiple-value-bind (status body) (curl-rest "GET" path)
+                     (is (= 200 status))
+                     (canonical-resource body))))
+            ;; the same create in both formats, compared as stored
+            (let (ids)
+              (dolist (both (list (list json "application/fhir+json")
+                                  (list xml "application/fhir+xml")
+                                  (list xml "application/xml")
+                                  (list xml "text/xml")))
+                (multiple-value-bind (status body)
+                    (write-resource "POST" "/fhir/Patient"
+                                    (second both) (first both))
+                  (is (= 201 status))
+                  (push (fetch-json-string "id" body) ids)))
+              (let ((answers (mapcar (lambda (id)
+                                       (stored (format nil "/fhir/Patient/~a"
+                                                       id)))
+                                     ids)))
+                (is (= 4 (length answers)))
+                ;; one stored resource, written four ways
+                (is (every (lambda (a) (equal a (first answers)))
+                           (rest answers))))
+              ;; an update takes XML too, and the row it leaves is the
+              ;; row the same update in JSON leaves
+              (let ((xml-id (first ids))
+                    (json-id (first (last ids)))
+                    (update "{\"resourceType\":\"Patient\",\"active\":false,\"name\":[{\"family\":\"Updated\"}]}"))
+                (multiple-value-bind (status body)
+                    (write-resource "PUT" (format nil "/fhir/Patient/~a"
+                                                  xml-id)
+                                    "application/fhir+xml"
+                                    (xml-of-json update))
+                  (is (= 200 status))
+                  (is (equal "Updated" (fetch-json-string "family" body))))
+                (is (= 200 (write-resource "PUT"
+                                           (format nil "/fhir/Patient/~a"
+                                                   json-id)
+                                           "application/fhir+json" update)))
+                (is (equal (stored (format nil "/fhir/Patient/~a" json-id))
+                           (stored (format nil "/fhir/Patient/~a" xml-id))))))
+            ;; the two bodies above are one document
+            (is (same-tape-p (exsimd:parse-xml xml)
+                             (jaysimd:parse-document json)))
+            ;; an operation that takes a resource body takes it in XML
+            (multiple-value-bind (status body)
+                (write-resource "POST" "/fhir/Patient/$validate"
+                                "application/fhir+xml" xml)
+              (is (= 200 status))
+              (is (search "\"resourceType\":\"OperationOutcome\"" body)))
+            ;; a body is never sniffed: the content type decides
+            (multiple-value-bind (status body)
+                (write-resource "POST" "/fhir/Patient"
+                                "application/fhir+json" xml)
+              (is (= 400 status))
+              (is (search "\"resourceType\":\"OperationOutcome\"" body)))
+            ;; XML that is not well formed, and XML naming an element
+            ;; FHIR R4 does not define
+            (multiple-value-bind (status body)
+                (write-resource "POST" "/fhir/Patient"
+                                "application/fhir+xml"
+                                "<Patient xmlns=\"http://hl7.org/fhir\"><name><family value=\"Broken\"/></Patient>")
+              (is (= 400 status))
+              (is (search "\"resourceType\":\"OperationOutcome\"" body))
+              (is (search "of the XML input" body)))
+            (multiple-value-bind (status body)
+                (write-resource "POST" "/fhir/Patient"
+                                "application/fhir+xml"
+                                "<Patient xmlns=\"http://hl7.org/fhir\"><nosuchthing value=\"1\"/></Patient>")
+              (is (= 400 status))
+              (is (search "Patient.nosuchthing" body)))
+            ;; and a client speaking XML in both directions reads the
+            ;; refusal in XML
+            (multiple-value-bind (status body)
+                (curl-rest-h "POST" "/fhir/Patient"
+                             '("Content-Type: application/fhir+xml"
+                               "Accept: application/fhir+xml")
+                             "<Patient xmlns=\"http://hl7.org/fhir\"><nosuchthing value=\"1\"/></Patient>")
+              (is (= 400 status))
+              (is (search "<OperationOutcome xmlns=\"http://hl7.org/fhir\">"
+                          body))
+              (is (search "Patient.nosuchthing" body))))))))
+
+(defun xml-transaction-bundle ()
+  "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+     {\"fullUrl\":\"urn:uuid:77777777-7777-4777-8777-777777777777\",
+      \"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"Txnxml\"}]},
+      \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}},
+     {\"fullUrl\":\"urn:uuid:88888888-8888-4888-8888-888888888888\",
+      \"resource\":{\"resourceType\":\"Observation\",\"status\":\"final\",
+                    \"code\":{\"text\":\"body weight\"},
+                    \"subject\":{\"reference\":\"urn:uuid:77777777-7777-4777-8777-777777777777\"},
+                    \"valueQuantity\":{\"value\":72.5,\"unit\":\"kg\"}},
+      \"request\":{\"method\":\"POST\",\"url\":\"Observation\"}}]}")
+
+(deftest test-end-to-end-xml-transaction ()
+  (let ((fixture (asdf:system-relative-pathname
+                  "fhirabend"
+                  "conformance/isik/fixtures/basis-bundle.json")))
+    (cond
+      ((not (db-available-p))
+       (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable"))
+      (t
+       (ensure-server)
+       (flet ((transact (headers body)
+                (multiple-value-bind (status response)
+                    (curl-rest-h "POST" "/fhir" headers body)
+                  (is (= 200 status))
+                  (is (search "\"type\":\"transaction-response\"" response))
+                  (response-locations response)))
+              (read-entry (location)
+                (multiple-value-bind (status body)
+                    (curl-rest "GET" (format nil "/fhir/~a" location))
+                  (is (= 200 status))
+                  (canonical-resource body))))
+         ;; the same transaction in both formats, entry by entry
+         (let* ((json (xml-transaction-bundle))
+                (from-json (transact '("Content-Type: application/fhir+json")
+                                     json))
+                (from-xml (transact '("Content-Type: application/fhir+xml")
+                                    (xml-of-json json))))
+           (is (= 2 (length from-xml)))
+           (is (= (length from-json) (length from-xml)))
+           (loop for a in from-json
+                 for b in from-xml
+                 do (is (= 1 (location-row-exists-p b)))
+                    (is (equal (read-entry a) (read-entry b)))))
+         ;; and the ISiK fixture, converted to XML here
+         (if (not (probe-file fixture))
+             (warn "ISiK fixture bundle not present - conversion skipped")
+             (uiop:with-temporary-file
+                 (:pathname p :stream s :direction :output
+                  :element-type '(unsigned-byte 8))
+               (write-sequence (exsimd:write-xml
+                                (jaysimd:parse-document
+                                 (uiop:read-file-string fixture)))
+                               s)
+               (close s)
+               (postmodern:with-connection fhirabend:*db-spec*
+                 (dolist (table '("codesystem" "valueset"))
+                   (postmodern:execute
+                    (format nil "DELETE FROM r4.\"~a\" ~
+                                 WHERE j->>'url' LIKE 'http://example.org/%'"
+                            table))))
+               (let ((locations
+                       (transact '("Content-Type: application/fhir+xml")
+                                 (format nil "@~a" (namestring p)))))
+                 (is (= 32 (length locations)))
+                 (dolist (location locations)
+                   (is (= 1 (location-row-exists-p location))))
+                 ;; an identifier and a German name: where a byte-level mistake in
+                 ;; the conversion would show
+                 (let ((all (with-output-to-string (out)
+                              (dolist (location locations)
+                                (write-string (nth-value
+                                               1 (curl-rest
+                                                  "GET"
+                                                  (format nil "/fhir/~a"
+                                                          location)))
+                                              out)))))
+                   (is (search "X485231029" all))
+                   (is (search "Gräfin" all)))))))))))

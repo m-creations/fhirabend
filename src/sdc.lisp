@@ -81,7 +81,7 @@
           :key (lambda (e) (%get e "url")) :test #'equal)))
 
 (defun %parse-parameters (body)
-  (let ((doc (jaysimd:parse body))
+  (let ((doc (%request-value body))
         (table (make-hash-table :test #'equal)))
     (unless (equal "Parameters" (%get doc "resourceType"))
       (fhir-error 400 "expected a Parameters resource"))
