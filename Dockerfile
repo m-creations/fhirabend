@@ -52,6 +52,9 @@ RUN mkdir -p config/tenants
 RUN chown -R fhirabend:fhirabend /app
 USER fhirabend
 ENV FHIRABEND_ADDRESS=0.0.0.0
+# The commit this image was built from, passed as a build argument.
+ARG REVISION
+ENV FHIRABEND_REVISION=${REVISION}
 EXPOSE 8888
 # Heap size: 8 GB by default, FHIRABEND_DYNAMIC_SPACE_MB overrides
 # it (a SNOMED CT compile wants about 24 GB).

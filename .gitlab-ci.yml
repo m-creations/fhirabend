@@ -148,9 +148,15 @@ fhirabend-image:
   variables:
     CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend"
     # the build reads the package repository credentials from this netrc
-    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc"
+    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc --opt build-arg:REVISION=$CI_COMMIT_SHA"
   before_script:
     - echo $NET_RC | base64 -d > /tmp/netrc
+  script:
+    - !reference [.build-container, script]
+    # only a build of the default branch moves fhirabend:main
+    - '[ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] || exit 0'
+    - export CONTAINER_TAG=main
+    - !reference [.build-container, script]
 
 # The images the conformance jobs run in: the released server plus
 # one suite's tooling. They never load the Lisp, so need no AVX2.
