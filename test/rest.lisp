@@ -225,6 +225,72 @@
             (is (= 422 http-status))
             (is (equal http-body body)))))))
 
+(deftest test-programmatic-facade-validation-issues ()
+  (if (not (db-available-p))
+      (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")
+      (let ((doubly-bad "{\"resourceType\":\"Patient\",\"foo\":1,\"bar\":2}")
+            (family (format nil "Facader19~d" (get-universal-time))))
+        (ensure-server)
+        (let ((id (create-patient "Facader19target")))
+          (setf fhirabend::*validate-writes* t)
+          (unwind-protect
+               (progn
+                 ;; a create: two findings, two issues, each naming
+                 ;; the element it was found at
+                 (multiple-value-bind (status body etag)
+                     (fhirabend:fhir-create "Patient" doubly-bad)
+                   (is (= 422 status))
+                   (is (null etag))
+                   (is (search "\"resourceType\":\"OperationOutcome\"" body))
+                   (is (= 2 (count-substring "\"expression\":[" body)))
+                   (is (search "\"expression\":[\"Patient.foo\"]" body))
+                   (is (search "\"expression\":[\"Patient.bar\"]" body))
+                   (is (search "has no element foo" body))
+                   (multiple-value-bind (http-status http-body)
+                       (curl-rest "POST" "/fhir/Patient" doubly-bad)
+                     (is (= 422 http-status))
+                     (is (equal http-body body))))
+                 ;; an update of a stored row: refused by the same
+                 ;; gate, before the row is touched
+                 (multiple-value-bind (status body)
+                     (fhirabend:fhir-update "Patient" id doubly-bad)
+                   (is (= 422 status))
+                   (is (= 2 (count-substring "\"expression\":[" body)))
+                   (is (search "\"expression\":[\"Patient.foo\"]" body))
+                   (multiple-value-bind (http-status http-body)
+                       (curl-rest "PUT" (format nil "/fhir/Patient/~a" id)
+                                  doubly-bad)
+                     (is (= 422 http-status))
+                     (is (equal http-body body))))
+                 (is (search "Facader19target"
+                             (nth-value 1 (fhirabend:fhir-read "Patient" id))))
+                 ;; a transaction whose second entry fails: the
+                 ;; expressions are re-rooted on that entry
+                 (let ((bundle
+                         (format nil
+                                 "{\"resourceType\":\"Bundle\",\"type\":\"transaction\",\"entry\":[
+                                    {\"resource\":{\"resourceType\":\"Patient\",\"name\":[{\"family\":\"~a\"}]},
+                                     \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}},
+                                    {\"resource\":~a,
+                                     \"request\":{\"method\":\"POST\",\"url\":\"Patient\"}}]}"
+                                 family doubly-bad)))
+                   (multiple-value-bind (status body)
+                       (fhirabend:fhir-transaction bundle)
+                     (is (= 422 status))
+                     (is (= 2 (count-substring "\"expression\":[" body)))
+                     (is (search "\"expression\":[\"Bundle.entry[1].resource.foo\"]"
+                                 body))
+                     (is (search "\"expression\":[\"Bundle.entry[1].resource.bar\"]"
+                                 body))
+                     ;; the conformant first entry was not stored
+                     (is (= 0 (patients-named family)))
+                     (multiple-value-bind (http-status http-body)
+                         (curl-rest "POST" "/fhir" bundle)
+                       (is (= 422 http-status))
+                       (is (equal http-body body))
+                       (is (= 0 (patients-named family)))))))
+            (setf fhirabend::*validate-writes* nil))))))
+
 (deftest test-programmatic-facade-dangling-reference ()
   (if (not (db-available-p))
       (warn "fhirabend facade test SKIPPED - PostgreSQL not reachable")

@@ -333,24 +333,26 @@
         (overrides '()))
     (unless (and entries (eq :array (jaysimd:json-type entries)))
       (error "Bundle without entry array"))
-    ;; the Bundle itself is gated over the pristine tape before planning,
-    ;; entries excepted (%ENTRY-ALREADY-GATED); one resolution scope lets
-    ;; resolve() see the sibling entries, not just the store
+    ;; entries are gated first, so a finding names its entry; then the
+    ;; Bundle itself over the pristine tape (%ENTRY-ALREADY-GATED skips the
+    ;; entries); one resolution scope lets resolve() see sibling entries
     (let ((*bundle-scope* (cons entries nil)))
+      ;; the gate runs before planning, on the document as the client sent
+      ;; it; on refusal the entry index names the entry in the FHIRPath
+      (let ((index -1))
+        (jaysimd:map-json-array
+         (lambda (entry)
+           (incf index)
+           (when (eq :object (jaysimd:json-type entry))
+             (let* ((resource (jaysimd:json-get entry "resource"))
+                    (rtype (%resource-type resource)))
+               ;; entries without resourceType fail in %plan-entry
+               (when rtype
+                 (%guard-workflow-shape rtype resource)
+                 (%maybe-validate-parsed rtype resource index)))))
+         entries))
       (let ((fhirprofile:*contained-validator* #'%entry-already-gated))
         (%maybe-validate-parsed "Bundle" root))
-      ;; the gate runs before planning, on the document as the client
-      ;; sent it, without the mutation overlay
-      (jaysimd:map-json-array
-       (lambda (entry)
-         (when (eq :object (jaysimd:json-type entry))
-           (let* ((resource (jaysimd:json-get entry "resource"))
-                  (rtype (%resource-type resource)))
-             ;; entries without resourceType fail in %plan-entry
-             (when rtype
-               (%guard-workflow-shape rtype resource)
-               (%maybe-validate-parsed rtype resource)))))
-       entries)
       (jaysimd:map-json-array
        (lambda (entry) (push (%plan-entry entry idmap) planned))
        entries)
@@ -473,7 +475,8 @@
               (%after-workflow-write rtype override)))))))
 
 (define-condition fhir-error (simple-error)
-  ((status :initarg :status :reader fhir-error-status)))
+  ((status :initarg :status :reader fhir-error-status)
+   (issues :initarg :issues :initform nil :reader fhir-error-issues)))
 
 (defvar *request-if-match* nil)
 (defvar *request-prefer* nil)
@@ -1121,7 +1124,7 @@
     ((500 502 503 504) "exception")
     (t "processing")))
 
-(defun %error-plist (status message)
+(defun %error-plist (status message &optional issues)
   (list :status status
         :reason (case status
                   (400 "Bad Request") (401 "Unauthorized")
@@ -1132,13 +1135,15 @@
                   (501 "Not Implemented") (t "Error"))
         :headers *fhir-content-type*
         :body (%json-string
-               (%operation-outcome (list (list nil "error" message nil))
-                                   :code (%issue-code status)))))
+               (%operation-outcome
+                (or issues (list (list nil "error" message nil)))
+                :code (%issue-code status)))))
 
 (defun %refusal-plist (condition)
   (typecase condition
     (fhir-error (%error-plist (fhir-error-status condition)
-                              (princ-to-string condition)))
+                              (princ-to-string condition)
+                              (fhir-error-issues condition)))
     (cl-postgres-error:unique-violation
      (let ((message (princ-to-string condition)))
        (if (search "_canonical_uniq" message)
@@ -1487,9 +1492,7 @@
         ;; the refusal body is the OperationOutcome the HTTP handler renders,
         ;; not its printed message
         (values (fhir-error-status c)
-                (getf (%error-plist (fhir-error-status c)
-                                    (princ-to-string c))
-                      :body))))))
+                (getf (%refusal-plist c) :body))))))
 
 (defun fhir-read (type id &key tenant identity)
   (%facade-call tenant identity (lambda () (%rest-read type id))))

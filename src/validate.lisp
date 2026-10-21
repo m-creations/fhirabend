@@ -81,16 +81,32 @@
   (let ((tenant (%effective-tenant)))
     (and tenant (eq :fail-fast (tenant-validation-mode tenant)))))
 
-(defun %reject (errors)
-  (fhir-error 422 "~d validation error~:p: ~{~a~^, ~}"
-              (length errors)
-              (mapcar (lambda (v)
-                        (format nil "~a (~a)" (first v) (fourth v)))
-                      errors)))
+(defun %entry-expression (entry-index path)
+  (if entry-index
+      (let ((prefix (format nil "Bundle.entry[~d].resource" entry-index))
+            (dot (position #\. path)))
+        (if dot
+            (concatenate 'string prefix (subseq path dot))
+            prefix))
+      path))
+
+(defun %reject (errors &optional entry-index)
+  (let ((issues (loop for (key severity human path) in errors
+                      collect (list key severity human
+                                    (%entry-expression entry-index
+                                                       path)))))
+    (error 'fhir-error
+           :status 422
+           :issues issues
+           :format-control "~d validation error~:p: ~{~a~^, ~}"
+           :format-arguments
+           (list (length issues)
+                 (loop for (key nil nil path) in issues
+                       collect (format nil "~a (~a)" key path))))))
 
 (defvar *gate-stats* (vector 0 0 0 0 0 0 0 0))
 
-(defun %gate-schematicl (rtype resource)
+(defun %gate-schematicl (rtype resource &optional entry-index)
   ;; tier and outcome are decided here; the metric is recorded on
   ;; each of the four ways out
   (let ((gate-start (get-internal-real-time))
@@ -113,7 +129,8 @@
             (errors
              ;; fail-fast changes only how much of the result is disclosed
              (%validation-observed tenant tier "rejected" gate-start)
-             (%reject (if (%fail-fast-p) (list (first errors)) errors)))
+             (%reject (if (%fail-fast-p) (list (first errors)) errors)
+                      entry-index))
             ((and decided (not conformant))
              (%validation-observed tenant tier "rejected" gate-start)
              (format *error-output*
@@ -124,9 +141,9 @@
              (fhir-error 422 "~a failed conformance validation" rtype))
             (t (%validation-observed tenant tier "accepted" gate-start))))))))
 
-(defun %maybe-validate-parsed (rtype resource)
+(defun %maybe-validate-parsed (rtype resource &optional entry-index)
   (when *validate-writes*
-    (%gate-schematicl rtype resource)))
+    (%gate-schematicl rtype resource entry-index)))
 
 (defun %maybe-validate-write (rtype body)
   (when *validate-writes*
