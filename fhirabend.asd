@@ -11,16 +11,12 @@ tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
                "exsimd"
                ;; JOSE crypto and the OAuth2/OIDC protocol
                "cl-sesame" "cl-sesame/provider"
-               ;; validation, with its regex evaluator adapters
+               ;; validation; value patterns go to tyrannosaurus-regex
                "schematicl-fhirprofile"
                ;; the CQL subset for workflow conditions
                "schematicl-cql"
                ;; UCUM engine for http://unitsofmeasure.org
                "schematicl-ucum"
-               ;; regex ladder: trex first, omrn behind it, ppcre last
-               "schematicl-evaluator/trex"
-               "schematicl-evaluator/omrn"
-               "schematicl-evaluator/ppcre"
                "cl-migratum"
                "cl-migratum.provider.local-path"
                "cl-migratum.driver.postmodern-postgresql")
