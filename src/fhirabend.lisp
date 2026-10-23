@@ -1610,8 +1610,11 @@
         (error "FHIRABEND_SEARCH_DEFAULT_TOTAL is ~a, not none, ~
                 estimate or accurate" total))
       (setf *search-default-total* total)))
-  ;; FHIRABEND_GATE_STATS: report the gate counters periodically; the
-  ;; value is the interval in seconds
+  ;; the one argument: write every tenant's validator code cache and
+  ;; exit; after the settings above, which decide the code
+  (when (member "compile-tenants" (rest sb-ext:*posix-argv*) :test #'equal)
+    (compile-tenants)
+    (uiop:quit 0))
   (let ((gate-stats (uiop:getenv "FHIRABEND_GATE_STATS")))
     (when gate-stats
       (let ((interval (or (ignore-errors

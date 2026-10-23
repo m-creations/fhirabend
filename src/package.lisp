@@ -12,6 +12,8 @@
   (:export #:start
            #:main
            #:migrate
+           ;; writes every tenant's validator code cache
+           #:compile-tenants
            ;; the programmatic facade: in-process FHIR reads and writes for a
            ;; co-deployed application
            #:fhir-read

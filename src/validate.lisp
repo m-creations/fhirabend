@@ -515,7 +515,8 @@
     (format t "~&[validate] ~a: model built in ~,1fs~%"
             (tenant-name *tenant*)
             (/ (- (get-internal-real-time) start)
-               internal-time-units-per-second))))
+               internal-time-units-per-second))
+    (%queue-cached-validators)))
 
 (defvar *tenant-models* (make-hash-table :test #'equal))
 (defvar *tenant-model-lock*
@@ -670,12 +671,69 @@
                  (ignore-errors
                   (fhirprofile:compile-conformance-validator
                    rtype :profiles profiles :model (%tenant-model)
-                         :invariants *validator-invariants*))))))
+                         :invariants *validator-invariants*
+                         :cache (%tenant-code-cache)))))))
       (when validator
         (incf (car *validator-compiles*))
         (incf (cdr *validator-compiles*) (- (get-internal-real-time) start)))
       (setf (gethash key table) (or validator :none))
       validator)))
+
+(defvar *code-caches* (make-hash-table :test #'equal :synchronized t))
+
+(defun %code-cache-directory ()
+  (merge-pathnames ".compiled/validators/" (tenant-directory *tenant*)))
+
+(defun %tenant-code-cache ()
+  (let ((dir (tenant-directory *tenant*)))
+    (multiple-value-bind (cache foundp) (gethash dir *code-caches*)
+      (if foundp
+          cache
+          (setf (gethash dir *code-caches*)
+                (ignore-errors
+                 (fhirprofile:open-code-cache (%code-cache-directory))))))))
+
+(defun %tenant-validator-plan ()
+  (append
+   (mapcar #'list
+           (sort (loop for type being the hash-keys of (tenant-types *tenant*)
+                       collect type)
+                 #'string<))
+   (sort (loop for url being the hash-keys of (%canonical-index)
+                 using (hash-value file)
+               for sd = (ignore-errors (%read-json-file file))
+               for type = (and sd (%get sd "type"))
+               when (and (stringp type)
+                         (equal (%get sd "kind") "resource")
+                         (equal (%get sd "derivation") "constraint"))
+                 collect (list type url))
+         #'string< :key #'second)))
+
+(defun compile-tenants ()
+  (loop for (tenant) in (load-tenants)
+        do (with-tenant (tenant)
+             (let ((cache (or (%tenant-code-cache)
+                              (error "tenant ~a: no code cache in ~a"
+                                     (tenant-name tenant)
+                                     (%code-cache-directory))))
+                   (start (get-internal-real-time))
+                   (built 0))
+               (loop for (rtype . profile-urls) in (%tenant-validator-plan)
+                     do (when (%conformance-validator rtype profile-urls)
+                          (incf built)))
+               (format t "~&[validate] ~a: ~d validators, ~d bodies ~
+                          written, ~,1fs~%"
+                       (tenant-name tenant) built
+                       (fhirprofile:save-code-cache cache)
+                       (/ (- (get-internal-real-time) start)
+                          internal-time-units-per-second))))))
+
+(defun %queue-cached-validators ()
+  (when (and *compile-validators*
+             (%tenant-code-cache)
+             (directory (merge-pathnames "*.fasl" (%code-cache-directory))))
+    (loop for (rtype . profile-urls) in (%tenant-validator-plan)
+          do (%queue-validator *tenant* rtype profile-urls))))
 
 (defun %declared-profiles (resource)
   (let ((urls (loop for url in (%elements (%get resource "meta" "profile"))
