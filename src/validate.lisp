@@ -611,10 +611,13 @@
   (loop
     (let ((key (sb-thread:with-mutex (*schematicl-lock*)
                  (pop *validator-queue*))))
-      (unless key (return))
-      (destructuring-bind (tenant rtype profile-urls) key
-        (with-tenant (tenant)
-          (ignore-errors (%conformance-validator rtype profile-urls)))))))
+      (cond (key
+             (destructuring-bind (tenant rtype profile-urls) key
+               (with-tenant (tenant)
+                 (ignore-errors
+                  (%conformance-validator rtype profile-urls)))))
+            ;; the worker leaves only after a round that wrote nothing
+            ((zerop (%save-code-caches)) (return))))))
 
 (defun %queue-validator (tenant rtype profile-urls
                          &optional (key (%validator-key rtype profile-urls))
@@ -728,12 +731,23 @@
                        (/ (- (get-internal-real-time) start)
                           internal-time-units-per-second))))))
 
+(defvar *compile-tenants* nil)
+
 (defun %queue-cached-validators ()
   (when (and *compile-validators*
-             (%tenant-code-cache)
-             (directory (merge-pathnames "*.fasl" (%code-cache-directory))))
+             (or *compile-tenants*
+                 (and (%tenant-code-cache)
+                      (directory (merge-pathnames
+                                  "*.fasl" (%code-cache-directory))))))
     (loop for (rtype . profile-urls) in (%tenant-validator-plan)
           do (%queue-validator *tenant* rtype profile-urls))))
+
+(defun %save-code-caches ()
+  (if *compile-tenants*
+      (loop for cache being the hash-values of *code-caches*
+            when cache
+              sum (or (ignore-errors (fhirprofile:save-code-cache cache)) 0))
+      0))
 
 (defun %declared-profiles (resource)
   (let ((urls (loop for url in (%elements (%get resource "meta" "profile"))
