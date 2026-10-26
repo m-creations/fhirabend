@@ -80,8 +80,14 @@ for SCRIPT in $SCRIPTS; do
   RUN_SCRIPT="$(dirname "$SCRIPT")/.resolved-$(basename "$SCRIPT")"
   subst "$SCRIPT" "$RUN_SCRIPT"
   say "running $SCRIPT"
+  # The messages of these two suites are the HL7 validator's and
+  # change with the terminology server; they are not compared.
+  case "$SCRIPT" in
+    *us_core*|*bulk*) MESSAGES=--no-compare-messages ;;
+    *) MESSAGES= ;;
+  esac
   set +e
-  bundle exec inferno execute_script --allow-commands "$RUN_SCRIPT"
+  bundle exec inferno execute_script --allow-commands $MESSAGES "$RUN_SCRIPT"
   rc=$?
   set -e
   say "$SCRIPT: exit $rc"
