@@ -1610,10 +1610,10 @@
         (error "FHIRABEND_SEARCH_DEFAULT_TOTAL is ~a, not none, ~
                 estimate or accurate" total))
       (setf *search-default-total* total)))
-  ;; compile every tenant's validators in the background at wiring
-  ;; and keep the code
-  (when (uiop:getenv "FHIRABEND_COMPILE_TENANTS")
-    (setf *compile-tenants* t))
+  ;; compile every served tenant's validators in the background at
+  ;; wiring, unless FHIRABEND_NO_COMPILE_TENANTS is set
+  (setf *compile-tenants*
+        (not (uiop:getenv "FHIRABEND_NO_COMPILE_TENANTS")))
   ;; the one argument: write every tenant's validator code cache and
   ;; exit; after the settings above, which decide the code
   (when (member "compile-tenants" (rest sb-ext:*posix-argv*) :test #'equal)
