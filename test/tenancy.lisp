@@ -11,6 +11,30 @@
                (format nil ".fhir/packages/~a/" name)
                (user-homedir-pathname))))
 
+(deftest test-capability-lists-search-parameters ()
+  (let* ((statement
+           (jaysimd:parse
+            (fhirabend::%tenant-capability
+             "t" "4.0.1" '("Observation" "Patient") '()
+             '(("Patient" "family" "string" ("name.family") nil nil)
+               ("Patient" "birthdate" "date" ("birthDate") nil nil)
+               ("Observation" "code" "token" ("code") nil nil)))))
+         (resources (gethash "resource"
+                             (aref (gethash "rest" statement) 0))))
+    (flet ((parameters (type)
+             (loop for resource across resources
+                   when (equal type (gethash "type" resource))
+                     return (loop for entry across
+                                    (gethash "searchParam" resource)
+                                  collect (cons (gethash "name" entry)
+                                                (gethash "type" entry))))))
+      (is (equal '(("_id" . "token") ("_count" . "number")
+                   ("birthdate" . "date") ("family" . "string"))
+                 (parameters "Patient")))
+      (is (equal '(("_id" . "token") ("_count" . "number")
+                   ("code" . "token"))
+                 (parameters "Observation"))))))
+
 (deftest test-end-to-end-tenancy ()
   (cond
     ((not (db-available-p))
