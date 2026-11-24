@@ -190,15 +190,16 @@
   (with-tenant ((%require-effective-tenant))
     (postmodern:with-connection *db-spec*
     ;; received ASC: of duplicate url|version rows the latest wins;
-    ;; distinct versions each get their own system id
-    (dolist (row (%dynamic-query
-                  (format nil "SELECT j::text FROM ~a r ~
-                               ORDER BY received"
-                          (%qtable (gethash "CodeSystem"
-                                            *resource-types*)))
-                  '()))
-      (%extract-codesystem
-       (jaysimd:document-root (jaysimd:parse-document (first row)))))
+    ;; distinct versions get their own system id. One transaction.
+    (postmodern:with-transaction ()
+      (dolist (row (%dynamic-query
+                    (format nil "SELECT j::text FROM ~a r ~
+                                 ORDER BY received"
+                            (%qtable (gethash "CodeSystem"
+                                              *resource-types*)))
+                    '()))
+        (%extract-codesystem
+         (jaysimd:document-root (jaysimd:parse-document (first row))))))
     ;; a versionless row shadowed by a versioned one is a leftover
     (prune-superseded-term-systems)
     (%compile-terminology))))
