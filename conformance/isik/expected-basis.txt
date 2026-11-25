@@ -2,14 +2,7 @@ fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operat
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	33
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	34
 fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Encounter-Search	Negative Search for the Encounter by Admission Date with the Search parameter 'date-start' and 'ge' Modifier and Patient	183
-fail	Encounter-Search	Negative Search for the Encounter by Admission Date with the Search parameter 'end-date' and 'le' Modifier and Patient	188
 fail	Encounter-Search	Search for the Encounter by Account Identifier	84
-fail	Encounter-Search	Search for the Encounter by Admission Date with both Search parameters 'date-start' and 'end-date' and Patient	193
-fail	Encounter-Search	Search for the Encounter by Admission Date with the Search parameter 'date-start' and Patient	176
-fail	Encounter-Search	Search for the Encounter by Admission Date with the Search parameter 'end-date' and Patient	167
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	36
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	37
 fail	Observation-Statuses-Search	Search for Observation resources by Status "final" and Encounter	70
 fail	Procedure-Search	Negative search for Procedure by ID, Status and Patient	85
 pass	Account-Read	Precondition	10
@@ -114,12 +107,17 @@ pass	Encounter-Read-Planned	Precondition	10
 pass	Encounter-Read-Planned	Read and Validate planned Encounter by its ID	37
 pass	Encounter-Read-Planned	Read and Validation of the CapabilityStatement	33
 pass	Encounter-Search	Negative Search for the Encounter by Admission Date and Patient	102
+pass	Encounter-Search	Negative Search for the Encounter by Admission Date with the Search parameter 'date-start' and 'ge' Modifier and Patient	183
+pass	Encounter-Search	Negative Search for the Encounter by Admission Date with the Search parameter 'end-date' and 'le' Modifier and Patient	188
 pass	Encounter-Search	Precondition	11
 pass	Encounter-Search	Read and Validation of the CapabilityStatement	18
 pass	Encounter-Search	Search for the Encounter by Account ID and Patient	78
 pass	Encounter-Search	Search for the Encounter by Admission Date with 'ge' und 'le' Modifiers and Patient	159
 pass	Encounter-Search	Search for the Encounter by Admission Date with 'gt' Modifier and Patient	96
 pass	Encounter-Search	Search for the Encounter by Admission Date with 'le' Modifier and Patient	90
+pass	Encounter-Search	Search for the Encounter by Admission Date with both Search parameters 'date-start' and 'end-date' and Patient	193
+pass	Encounter-Search	Search for the Encounter by Admission Date with the Search parameter 'date-start' and Patient	176
+pass	Encounter-Search	Search for the Encounter by Admission Date with the Search parameter 'end-date' and Patient	167
 pass	Encounter-Search	Search for the Encounter by Admission Identifier	202
 pass	Encounter-Search	Search for the Encounter by Class and Patient	60
 pass	Encounter-Search	Search for the Encounter by Count	50
@@ -139,6 +137,8 @@ pass	Encounter-Search	Validation of the search parameter definitions in the Capa
 pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	33
 pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	34
 pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	35
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	36
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	37
 pass	Encounter-Search-Extended	Precondition	11
 pass	Encounter-Search-Extended	Read and Validation of the CapabilityStatement	18
 pass	Encounter-Search-Extended	Search for the encounter by Location and Patient	30
