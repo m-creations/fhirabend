@@ -59,10 +59,11 @@ for ref in "$@"; do
 
   # And it has to be the package that was asked for: npmjs.com serves
   # placeholder packages under several FHIR package names.
-  got_name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-             "$work/x/package/package.json" | head -1)
-  got_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-                "$work/x/package/package.json" | head -1)
+  # Read as JSON: "name" also occurs inside "maintainers".
+  read -r got_name got_version < <(python3 -c '
+import json, sys
+meta = json.load(open(sys.argv[1]))
+print(meta.get("name"), meta.get("version"))' "$work/x/package/package.json")
   if [ "$got_name" != "$name" ] || [ "$got_version" != "$version" ]; then
     echo "$REGISTRY served '$got_name@$got_version' for '$name@$version'" >&2
     echo "(a registry proxying npmjs will do this: several FHIR" >&2
