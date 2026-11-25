@@ -1,109 +1,18 @@
-fail	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	35
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	36
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	37
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	38
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	39
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	40
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	41
-fail	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	42
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	32
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	33
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	34
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	31
 fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	31
 fail	Encounter-Search	Negative Search for the Encounter by Admission Date with the Search parameter 'date-start' and 'ge' Modifier and Patient	183
 fail	Encounter-Search	Negative Search for the Encounter by Admission Date with the Search parameter 'end-date' and 'le' Modifier and Patient	188
 fail	Encounter-Search	Search for the Encounter by Account Identifier	84
 fail	Encounter-Search	Search for the Encounter by Admission Date with both Search parameters 'date-start' and 'end-date' and Patient	193
 fail	Encounter-Search	Search for the Encounter by Admission Date with the Search parameter 'date-start' and Patient	176
 fail	Encounter-Search	Search for the Encounter by Admission Date with the Search parameter 'end-date' and Patient	167
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	33
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	34
-fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	35
 fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	36
 fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	37
-fail	Encounter-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Encounter-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	28
 fail	Observation-Statuses-Search	Search for Observation resources by Status "final" and Encounter	70
 fail	Observation-Statuses-Search	Search for Observation resources that have the given Tag, group by _count	63
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	33
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	34
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	35
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	36
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	37
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	38
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	39
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	40
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	41
-fail	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	42
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	33
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	30
 fail	Procedure-Search	Negative search for Procedure by ID, Status and Patient	85
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	31
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	32
-fail	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	33
-fail	RelatedPerson-Search	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	RelatedPerson-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	RelatedPerson-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	26
-fail	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	27
-fail	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	28
-fail	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	29
-fail	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	30
-fail	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	31
 pass	Account-Read	Precondition	10
 pass	Account-Read	Read and Validate the Account by its ID	33
 pass	Account-Read	Read and Validation of the CapabilityStatement	29
@@ -113,6 +22,12 @@ pass	Account-Search	Search for the Account by ID	38
 pass	Account-Search	Search for the Account by Patient and Identifier	49
 pass	Account-Search	Search for the Account by Status, group by _count	55
 pass	Account-Search	Search for the Account by Type, Patient and ID	60
+pass	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Account-Search	Validation of the search parameter definitions in the CapabilityStatement	31
 pass	AllergyIntolerance-Read	Precondition	11
 pass	AllergyIntolerance-Read	Read and Validate the AllergyIntolerance by its ID	67
 pass	AllergyIntolerance-Read	Read and Validation of the CapabilityStatement	63
@@ -124,6 +39,14 @@ pass	AllergyIntolerance-Search	Search for the AllergyIntolerance by registered D
 pass	AllergyIntolerance-Search	Search for the AllergyIntolerance resource by ID	49
 pass	AllergyIntolerance-Search	Search for the AllergyIntolerance resources by Patient, group by _count	68
 pass	AllergyIntolerance-Search	Search for the AllergyIntolerance resources that have the Category 'environment', group by _count	73
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	35
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	36
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	37
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	38
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	39
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	40
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	41
+pass	AllergyIntolerance-Search	Validation of the search parameter definitions in the CapabilityStatement	42
 pass	Binary-Read	Precondition	10
 pass	Binary-Read	Read and Validate Binary data in FHIR format by its ID	28
 pass	Binary-Read	Read and Validation of the CapabilityStatement	24
@@ -143,6 +66,12 @@ pass	Condition-Search	Search for the Condition by Patient (Search Parameter 'pat
 pass	Condition-Search	Search for the Condition by Patient (Search Parameter 'subject'), group by _count	47
 pass	Condition-Search	Search for the Condition by Recorded Date with 'ge' Modifier and Patient ('subject'), group by _count	62
 pass	Condition-Search	Search for the Condition by Recorded Date with 'le' Modifier and Patient ('subject'), group by _count	68
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	31
 pass	Coverage-Read-Private	Precondition	10
 pass	Coverage-Read-Private	Read and Validate private Coverage by its ID	33
 pass	Coverage-Read-Private	Read and Validation of the CapabilityStatement	29
@@ -157,6 +86,12 @@ pass	Coverage-Search-Private	Search for the Coverage by Beneficiary and Payor	59
 pass	Coverage-Search-Private	Search for the Coverage by ID	39
 pass	Coverage-Search-Private	Search for the Coverage by Status and Beneficiary	66
 pass	Coverage-Search-Private	Search for the Coverage by Type of Insurance and Beneficiary	72
+pass	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Coverage-Search-Private	Validation of the search parameter definitions in the CapabilityStatement	31
 pass	Coverage-Search-Statutory	Precondition	10
 pass	Coverage-Search-Statutory	Read and Validation of the CapabilityStatement	17
 pass	Coverage-Search-Statutory	Search for the Coverage by ID	39
@@ -164,6 +99,12 @@ pass	Coverage-Search-Statutory	Search for the Coverage by Status and Beneficiary
 pass	Coverage-Search-Statutory	Search for the Coverage by Type (Negative Test) and Beneficiary	68
 pass	Coverage-Search-Statutory	Search for the Coverage by Type and Beneficiary	62
 pass	Coverage-Search-Statutory	Search for the Coverage by insured person's number	51
+pass	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Coverage-Search-Statutory	Validation of the search parameter definitions in the CapabilityStatement	31
 pass	Encounter-Read-Finished	Precondition	10
 pass	Encounter-Read-Finished	Read and Validate finished Encounter by its ID	39
 pass	Encounter-Read-Finished	Read and Validation of the CapabilityStatement	35
@@ -190,10 +131,21 @@ pass	Encounter-Search	Search for the Encounter by identifier.system	207
 pass	Encounter-Search	Search for the encounter by ID	45
 pass	Encounter-Search	Search for the encounter by Location and Patient	212
 pass	Encounter-Search	Search for the encounter by Service Provider and Patient	219
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	31
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	32
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	33
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	34
+pass	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	35
 pass	Encounter-Search-Extended	Precondition	11
 pass	Encounter-Search-Extended	Read and Validation of the CapabilityStatement	18
 pass	Encounter-Search-Extended	Search for the encounter by Location and Patient	30
 pass	Encounter-Search-Extended	Search for the encounter by Service Provider and Patient	37
+pass	Encounter-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Encounter-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	28
 pass	Observation-Alcohol-Abuse-Read	Precondition	10
 pass	Observation-Alcohol-Abuse-Read	Read and Validate alcohol abuse Observation by its ID	48
 pass	Observation-Alcohol-Abuse-Read	Read and Validation of the CapabilityStatement	44
@@ -224,6 +176,18 @@ pass	Observation-Statuses-Search	Search for Observation resources by ID	59
 pass	Observation-Statuses-Search	Search for Observation resources by ID	60
 pass	Observation-Statuses-Search	Search for Observation resources by ID	61
 pass	Observation-Statuses-Search	Search for Observation resources by Patient (search parameter 'patient')	90
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	31
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	32
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	33
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	34
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	35
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	36
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	37
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	38
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	39
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	40
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	41
+pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	42
 pass	Patient-Read	Precondition	10
 pass	Patient-Read	Read and Validate Patient by their ID	37
 pass	Patient-Read	Read and Validation of the CapabilityStatement	33
@@ -238,6 +202,13 @@ pass	Patient-Search	Search for Patient with an empty search parameter to be igno
 pass	Patient-Search	Search for Patients by Date of birth	78
 pass	Patient-Search	Search for Patients that have a Family Name containing "Mustermann" and Birthdate >= 1955-06-20, group by _count	55
 pass	Patient-Search	Search for Patients that have a Family Name containing "Mustermann" and Gender male, group by _count	63
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	31
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	32
+pass	Patient-Search	Validation of the search parameter definitions in the CapabilityStatement	33
 pass	Patient-Search-Extended	Precondition	10
 pass	Patient-Search-Extended	Read and Validation of the CapabilityStatement	17
 pass	Patient-Search-Extended	Search for Patients by Address (city), group by _count	47
@@ -247,6 +218,13 @@ pass	Patient-Search-Extended	Search for Patients by Address, group by _count	42
 pass	Patient-Search-Extended	Search for Patients by Name, group by _count	34
 pass	Patient-Search-Extended	Search for Patients by Phone Number, group by _count	67
 pass	Patient-Search-Extended	Search for Patients by Status, group by _count	62
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	31
+pass	Patient-Search-Extended	Validation of the search parameter definitions in the CapabilityStatement	32
 pass	Practitioner-Read	Precondition	10
 pass	Practitioner-Read	Read and Validate Practitioner resource by its ID	35
 pass	Practitioner-Read	Read and Validation of the CapabilityStatement	31
@@ -259,6 +237,11 @@ pass	Practitioner-Search	Search for Practitioner resource by ID	41
 pass	Practitioner-Search	Search for Practitioner resource by Identifier LANR	50
 pass	Practitioner-Search	Search for Practitioner resource by Identifier Telematik-ID	56
 pass	Practitioner-Search	Search for Practitioner resource by Last Name (family) and ID	68
+pass	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Practitioner-Search	Validation of the search parameter definitions in the CapabilityStatement	30
 pass	Procedure-Read	Precondition	10
 pass	Procedure-Read	Read and Validate Procedure by its ID	36
 pass	Procedure-Read	Read and Validation of the CapabilityStatement	32
@@ -271,6 +254,14 @@ pass	Procedure-Search	Search for Procedures by Code (OPS) and Patient	69
 pass	Procedure-Search	Search for Procedures by Encounter and Patient	80
 pass	Procedure-Search	Search for Procedures by Performed Date and Patient	74
 pass	Procedure-Search	Search for Procedures by Status and Patient	57
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	31
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	32
+pass	Procedure-Search	Validation of the search parameter definitions in the CapabilityStatement	33
 pass	RelatedPerson-Read	Precondition	10
 pass	RelatedPerson-Read	Read and Validate RelatedPerson resource by its ID	32
 pass	RelatedPerson-Read	Read and Validation of the CapabilityStatement	28
@@ -279,6 +270,9 @@ pass	RelatedPerson-Search	Read and Validation of the CapabilityStatement	17
 pass	RelatedPerson-Search	Search for RelatedPerson by ID	40
 pass	RelatedPerson-Search	Search for RelatedPerson by Patient ID	56
 pass	RelatedPerson-Search	Search for RelatedPerson resource by Count	52
+pass	RelatedPerson-Search	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	RelatedPerson-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	RelatedPerson-Search	Validation of the search parameter definitions in the CapabilityStatement	28
 pass	ValueSet-Read	Precondition	10
 pass	ValueSet-Read	Read and Validate ValueSet by its ID	30
 pass	ValueSet-Read	Read and Validation of the CapabilityStatement	26
@@ -290,3 +284,9 @@ pass	ValueSet-Search	Search for ValueSet by additional search parameters and ID	
 pass	ValueSet-Search	Search for ValueSet by additional search parameters and ID	60
 pass	ValueSet-Search	Search for ValueSet by additional search parameters and ID	61
 pass	ValueSet-Search	Search for ValueSet resource by Count	47
+pass	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	26
+pass	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	27
+pass	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	28
+pass	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	29
+pass	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	30
+pass	ValueSet-Search	Validation of the search parameter definitions in the CapabilityStatement	31
