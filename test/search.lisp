@@ -1208,6 +1208,34 @@
               (is (= 0 (total "/fhir/Encounter?subject=Patient/~a&~
                                status=planned"
                               pid)))))))))
+
+(deftest test-end-to-end-tag-search ()
+  (if (not (db-available-p))
+      (warn "fhirabend end-to-end tests SKIPPED - PostgreSQL not reachable")
+      (let ((code (format nil "tag-~d" (get-universal-time)))
+            (system "http://example.org/tags"))
+        (ensure-server)
+        (is (= 201 (curl-rest
+                    "POST" "/fhir/Patient"
+                    (format nil "{\"resourceType\":\"Patient\",~
+                                 \"meta\":{\"tag\":[{\"system\":\"~a\",~
+                                                    \"code\":\"~a\"}]}}"
+                            system code))))
+        (flet ((total (path &rest args)
+                 (multiple-value-bind (status body)
+                     (curl-rest "GET" (apply #'format nil path args))
+                   (is (= 200 status))
+                   (fetch-total body))))
+          (is (= 1 (total "/fhir/Patient?_tag=~a" code)))
+          (is (= 1 (total "/fhir/Patient?_tag=~a|~a" system code)))
+          (is (= 0 (total "/fhir/Patient?_tag=http://example.org/other|~a"
+                          code)))
+          (is (= 0 (total "/fhir/Observation?_tag=~a" code))))
+        ;; an underscore parameter outside the registry is still refused
+        (is (= 400 (curl-rest "GET" "/fhir/Patient?_nosuch=x")))
+        (multiple-value-bind (status body) (curl-rest "GET" "/fhir/metadata")
+          (is (= 200 status))
+          (is (search "{\"name\":\"_tag\",\"type\":\"token\"}" body))))))
 (deftest test-end-to-end-uri-search ()
   (if (not (db-available-p))
       (warn "fhirabend end-to-end tests SKIPPED — PostgreSQL not reachable")

@@ -1273,7 +1273,11 @@
                    clauses))
             ;; _format is handled by the response path, not the compiler
             ((equal name "_format"))
-            ((and (plusp (length name)) (char= (char name 0) #\_))
+            ;; an underscore parameter the registry holds (_tag)
+            ;; is compiled below like any other
+            ((and (plusp (length name)) (char= (char name 0) #\_)
+                  (not (%search-param
+                        rtype (subseq name 0 (position #\: name)))))
              (unless (%lenient-p)
                (fhir-error 400 "unsupported search parameter ~a" name)))
             ((find #\. name)

@@ -402,6 +402,19 @@
           (%wf-write-cascade-audit (car override) (cdr override)))
         (%build-workflow-registry)))))
 
+(defun %declared-tags (root)
+  ;; copy only the members of a Coding; an extension on a tag is dropped
+  (loop for tag in (%elements (%get root "meta" "tag"))
+        for coding = (make-hash-table :test #'equal)
+        do (dolist (key '("system" "version" "code" "display"))
+             (let ((value (%get tag key)))
+               (when (stringp value)
+                 (setf (gethash key coding) value))))
+           (when (eq t (%get tag "userSelected"))
+             (setf (gethash "userSelected" coding) t))
+        when (plusp (hash-table-count coding))
+          collect coding))
+
 (defun %ingest-resource (doc root rtype &key committed)
   (let* ((table (%resource-table rtype))
          (plan (%rbac-plan rtype))
@@ -422,14 +435,18 @@
     ;; profiles to find the narrowed reference elements
     (%rewrite-references root idmap unresolved nil claims)
     ;; stamp ingestion metadata through the overlay, without
-    ;; materialising the document; meta.profile is kept
-    (let ((profiles (%declared-profiles root)))
+    ;; materialising the document; meta.profile and meta.tag are kept
+    (let ((profiles (%declared-profiles root))
+          (tags (%declared-tags root)))
       (jaysimd:json-set root "meta"
                         (let ((meta (make-hash-table :test #'equal)))
                           (setf (gethash "source" meta) "fhirabend")
                           (when profiles
                             (setf (gethash "profile" meta)
                                   (coerce profiles 'vector)))
+                          (when tags
+                            (setf (gethash "tag" meta)
+                                  (coerce tags 'vector)))
                           meta)))
     (flet ((store ()
              (%check-external-references unresolved (car claims))
