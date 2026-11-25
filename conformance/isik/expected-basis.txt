@@ -11,7 +11,6 @@ fail	Encounter-Search	Search for the Encounter by Admission Date with the Search
 fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	36
 fail	Encounter-Search	Validation of the search parameter definitions in the CapabilityStatement	37
 fail	Observation-Statuses-Search	Search for Observation resources by Status "final" and Encounter	70
-fail	Observation-Statuses-Search	Search for Observation resources that have the given Tag, group by _count	63
 fail	Procedure-Search	Negative search for Procedure by ID, Status and Patient	85
 pass	Account-Read	Precondition	10
 pass	Account-Read	Read and Validate the Account by its ID	33
@@ -176,6 +175,7 @@ pass	Observation-Statuses-Search	Search for Observation resources by ID	59
 pass	Observation-Statuses-Search	Search for Observation resources by ID	60
 pass	Observation-Statuses-Search	Search for Observation resources by ID	61
 pass	Observation-Statuses-Search	Search for Observation resources by Patient (search parameter 'patient')	90
+pass	Observation-Statuses-Search	Search for Observation resources that have the given Tag, group by _count	63
 pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	31
 pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	32
 pass	Observation-Statuses-Search	Validation of the search parameter definitions in the CapabilityStatement	33
