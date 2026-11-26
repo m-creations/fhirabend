@@ -15,13 +15,21 @@ workflow:
 
 stages: [check, package, conformance, perf, report, promote]
 
+# CI variables this file needs from the project or the group:
+#   REGISTRY_MIRROR             prefix that pulls an image through the
+#                               registry proxy, with its trailing slash
+#   PACKAGE_REPOSITORY_URL      base address of the package repository
+#   PIPELINE_TEMPLATES_PROJECT  project of the included job templates
+#   COMPARE_PROJECT             project of the performance comparison
+#   NET_RC                      base64 netrc for the package repository
+#
 # Three kinds of pipeline:
 #
-#   tag X.Y.Z-rcN   build all three images and run every gate against
+#   tag X.Y.Z-rcN   build the images and run every gate against
 #                   them
 #   tag X.Y.Z       promote the candidate on this commit; nothing is
 #                   built or tested (see ci/promote-images.sh)
-#   schedule        build all three images from the tip of main, run
+#   schedule        build the images from the tip of main, run
 #                   every gate, the unit tests and the validating
 #                   performance cell, and post a report; `web` starts
 #                   the same pipeline by hand
@@ -148,7 +156,7 @@ fhirabend-image:
   variables:
     CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend"
     # the build reads the package repository credentials from this netrc
-    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc --opt build-arg:REVISION=$CI_COMMIT_SHA"
+    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc --opt build-arg:REVISION=$CI_COMMIT_SHA --opt build-arg:NEXUS_URL=$NEXUS_URL --opt build-arg:REGISTRY_MIRROR=$MIRROR"
   before_script:
     - echo $NET_RC | base64 -d > /tmp/netrc
   script:
@@ -171,7 +179,7 @@ fhirabend-image:
     CONTAINER_BASE_IMAGE: "$DOCKER_PUSH_REGISTRY/fhirabend:$IMAGE_TAG"
     # the Dockerfile is a subpath; the context is the repository root
     DOCKER_CONTEXT: .
-    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc"
+    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc --opt build-arg:NEXUS_URL=$NEXUS_URL --opt build-arg:REGISTRY_MIRROR=$MIRROR"
   before_script:
     - echo $NET_RC | base64 -d > /tmp/netrc
 
