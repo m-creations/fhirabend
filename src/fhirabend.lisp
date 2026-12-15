@@ -45,12 +45,23 @@
            (migratum:apply-pending driver)
         (migratum:driver-shutdown driver)))))
 
-(defvar *uuid-lock* (sb-thread:make-mutex :name "fhirabend-uuid"))
-
 (defun %v4-uuid ()
-  ;; global lock: the uuid random state is shared between threads
-  (sb-thread:with-mutex (*uuid-lock*)
-    (format nil "~(~a~)" (uuid:make-v4-uuid))))
+  (let ((octets (make-array 16 :element-type '(unsigned-byte 8)))
+        (fd (sb-unix:unix-open "/dev/urandom" sb-unix:o_rdonly 0)))
+    (unless fd
+      (error "cannot open /dev/urandom"))
+    (unwind-protect
+         (sb-sys:with-pinned-objects (octets)
+           (unless (eql 16 (sb-unix:unix-read fd (sb-sys:vector-sap octets) 16))
+             (error "short read from /dev/urandom")))
+      (sb-unix:unix-close fd))
+    (setf (aref octets 6) (logior #x40 (logand (aref octets 6) #x0f))
+          (aref octets 8) (logior #x80 (logand (aref octets 8) #x3f)))
+    (with-output-to-string (out)
+      (dotimes (i 16)
+        (when (member i '(4 6 8 10))
+          (write-char #\- out))
+        (format out "~(~2,'0x~)" (aref octets i))))))
 
 (defun %string-member (node key)
   (let ((v (and node (eq :object (jaysimd:json-type node))

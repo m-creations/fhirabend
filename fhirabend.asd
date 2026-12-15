@@ -6,7 +6,7 @@
 tape -> serialize-jsonb -> binary_jsonb -> PostgreSQL jsonb column."
   :author "m-creations GmbH"
   :licence "AGPL-3.0-or-later"
-  :depends-on ("jaysimd" "hclo" "postmodern" "uuid" "perfect-hash"
+  :depends-on ("jaysimd" "hclo" "postmodern" "perfect-hash"
                "cacle" "cl-ppcre" "cl-ppcre-unicode"
                ;; FHIR XML writer over the jaysimd tape
                "exsimd"

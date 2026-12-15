@@ -301,7 +301,7 @@
           (is (= 201 status))
           (let* ((id (fetch-json-string "id" body))
                  (claimed (format nil "{\"resourceType\":\"Task\",\"status\":\"in-progress\",\"intent\":\"order\",\"owner\":{\"reference\":\"Practitioner/~a\"}}"
-                                  (string-downcase (princ-to-string (uuid:make-v4-uuid))))))
+                                  (fhirabend::%v4-uuid))))
             (multiple-value-bind (status body etag)
                 (fhirabend:fhir-update "Task" id claimed)
               (is (= 400 status))
