@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: © 2024 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 include:
   - project: $PIPELINE_TEMPLATES_PROJECT
     ref: main

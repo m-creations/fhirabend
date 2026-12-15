@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2024 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 ALTER TABLE r4.term_concept ADD COLUMN parent_code text;
 --;;
 UPDATE r4.term_concept c

@@ -1,0 +1,16 @@
+The material marked with this identifier is in the public domain and
+is not subject to copyright. It may be used, reproduced and
+distributed freely.
+
+- The CVX vaccine code table is published by the U.S. Centers for
+  Disease Control and Prevention (CDC). "Most of the information on
+  the CDC and ATSDR websites is not subject to copyright, is in the
+  public domain, and may be freely used or reproduced without
+  obtaining copyright permission."
+  https://www.cdc.gov/other/agencymaterials.html
+
+- The RxNorm Current Prescribable Content subset is published by the
+  U.S. National Library of Medicine (NLM): "The National Library of
+  Medicine provides this subset without any licensing restrictions.
+  No license required; public domain."
+  https://www.nlm.nih.gov/research/umls/rxnorm/docs/prescribe.html

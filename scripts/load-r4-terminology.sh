@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2023 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Loads the HL7 R4 core terminology (valuesets.json: every ValueSet
 # and CodeSystem of the R4 specification) into a running FHIRAbend
 # and recompiles the terminology index. Re-running against a loaded

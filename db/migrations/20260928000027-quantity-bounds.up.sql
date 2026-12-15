@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2026 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE FUNCTION fhirabend.fhir_quantity_lo(v jsonb) RETURNS numeric AS $fn$
 DECLARE
     lim CONSTANT numeric := 1e15;

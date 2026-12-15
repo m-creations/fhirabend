@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: © 2025 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 
 REGISTRY="${FHIR_PACKAGE_REGISTRY:-https://packages.fhir.org}"

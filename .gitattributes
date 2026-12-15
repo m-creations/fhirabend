@@ -1,2 +1,5 @@
+# SPDX-FileCopyrightText: © 2024 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 test/fixtures/rf2-mini/* -text
 test/fixtures/cvx/* -text

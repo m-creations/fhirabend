@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: © 2024 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # This image requires AVX2 to build and to run: jaysimd is written
 # against sb-simd-avx2 with no scalar fallback.
 ARG NEXUS_URL

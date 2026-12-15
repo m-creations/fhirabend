@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2023 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 -- SSD/NVMe storage with a cached working set: favour index scans.
 ALTER SYSTEM SET random_page_cost = 1.1;
 

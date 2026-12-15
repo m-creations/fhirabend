@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2024 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE SCHEMA fhirabend;
 --;;
 ALTER FUNCTION r4.f_unaccent(text) SET SCHEMA fhirabend;

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2025 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Convert the CDC cvx.txt table into one complete CVX CodeSystem.
 
 Usage: gen-cvx-codesystem.py <cvx.txt> [resource-id]

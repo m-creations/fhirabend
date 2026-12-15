@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2026 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE FUNCTION fhirabend.fhir_number_bounds(s text) RETURNS numrange AS $fn$
 DECLARE
     v    numeric;

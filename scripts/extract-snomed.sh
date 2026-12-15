@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2024 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 
 zip=${1:?usage: extract-snomed.sh <release.zip> [outdir]}

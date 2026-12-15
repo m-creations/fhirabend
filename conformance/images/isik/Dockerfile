@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # BASE_IMAGE is the released FHIRAbend image, SUITE_IMAGE the
 # ISiK test suite's.
 ARG BASE_IMAGE

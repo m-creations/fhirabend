@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2026 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE OR REPLACE FUNCTION fhirabend.fhir_date_window(s text, p text)
 RETURNS tstzrange
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$

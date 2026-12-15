@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2024 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 ALTER TABLE auth.token DROP CONSTRAINT token_pkey;
 --;;
 ALTER TABLE auth.token ADD PRIMARY KEY (token);

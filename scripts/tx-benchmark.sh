@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2024 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 
 BASE_URL="${1:-http://127.0.0.1:8888/fhir}"

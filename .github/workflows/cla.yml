@@ -1,0 +1,23 @@
+# Shared workflow for CLA acceptance in a PR
+#
+# cf. https://github.com/m-creations/github-workflows/blob/main/.github/workflows/cla.yml
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+
+name: "CLA Assistant"
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, closed, synchronize]
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  cla:
+    uses: m-creations/github-workflows/.github/workflows/cla.yml@1

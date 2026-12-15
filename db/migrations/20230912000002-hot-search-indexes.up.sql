@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2023 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE INDEX patient_gender_gin ON r4.patient
     USING gin ((j->'gender') jsonb_path_ops);
 --;;

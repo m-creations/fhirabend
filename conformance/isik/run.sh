@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 
 HARNESS="$(cd "$(dirname "$0")" && pwd)"

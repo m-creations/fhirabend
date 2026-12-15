@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2023 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 DROP INDEX IF EXISTS r4.observation_content_trgm;
 --;;
 ALTER TABLE r4.observation DROP COLUMN IF EXISTS content_text;

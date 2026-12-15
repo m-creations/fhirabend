@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 sessions:
   - suite: us_core_v610
     preset: fhirabend-us-core

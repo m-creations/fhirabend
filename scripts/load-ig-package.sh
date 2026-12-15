@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2023 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Loads the terminology resources (ValueSets and CodeSystems) of a
 # FHIR IG package into a running FHIRAbend and recompiles the index.
 #

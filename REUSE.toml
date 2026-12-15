@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Copyright and licence of the files that cannot carry a header:
+# test data, recorded baselines, JSON and generated files.
+
+version = 1
+
+# Our own data
+
+[[annotations]]
+path = [
+  "db/migrations/20230829000001-r4-resource-tables.down.sql",
+  "db/migrations/20230829000001-r4-resource-tables.up.sql",
+]
+SPDX-FileCopyrightText = "© 2023 m-creations GmbH"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+[[annotations]]
+path = [
+  "test/fixtures/rf2-mini/**",
+  "test/tx-ecosystem/known-failures.txt",
+]
+SPDX-FileCopyrightText = "© 2024 m-creations GmbH"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+[[annotations]]
+path = [
+  "test/fixtures/loinc-*.csv",
+  "test/fixtures/synthea-us-core-codes.json",
+  "conformance/inferno/config/presets/fhirabend.json.template",
+  "conformance/inferno/scripts/fhirabend_standalone_with_commands_expected.json",
+  "conformance/openid/config/*.json",
+]
+SPDX-FileCopyrightText = "© 2025 m-creations GmbH"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+[[annotations]]
+path = [
+  "conformance/inferno/config/presets/fhirabend-bulk.json.template",
+  "conformance/inferno/config/presets/fhirabend-us-core.json.template",
+  "conformance/inferno/scripts/fhirabend_bulk_expected.json",
+  "conformance/inferno/scripts/fhirabend_us_core_expected.json",
+  "conformance/isik/expected-basis.txt",
+  "conformance/isik/fixtures/basis-bundle.json",
+]
+SPDX-FileCopyrightText = "© 2026 m-creations GmbH"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# Third-party material
+
+# HL7 FHIR terminology ecosystem test cases, github.com/HL7/fhir-tx-ecosystem-ig
+[[annotations]]
+path = [
+  "test/tx-ecosystem/test-cases.json",
+  "test/tx-ecosystem/simple/**",
+  "test/tx-ecosystem/version/**",
+  "test/tx-ecosystem/valueset-version/**",
+]
+SPDX-FileCopyrightText = "Copyright (c) 2017, HL7"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Key set of the Inferno Bulk Data Test Kit, github.com/inferno-framework/bulk-data-test-kit
+[[annotations]]
+path = "conformance/inferno/fixtures/inferno-bulk-jwks.json"
+SPDX-FileCopyrightText = "Inferno Team"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Data template of the ISiK test suite, github.com/gematik/isik-testsuite
+[[annotations]]
+path = "conformance/isik/testdata/basis.yaml"
+SPDX-FileCopyrightText = "Copyright 2025-2026 gematik GmbH"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Rows of the CDC CVX vaccine code table
+[[annotations]]
+path = "test/fixtures/cvx/cvx.txt"
+SPDX-FileCopyrightText = "U.S. Centers for Disease Control and Prevention"
+SPDX-License-Identifier = "LicenseRef-PublicDomain"
+
+# Rows of the NLM RxNorm Current Prescribable Content, with invented 999xxx rows
+[[annotations]]
+path = "test/fixtures/rxnorm/RXNCONSO.RRF"
+SPDX-FileCopyrightText = [
+  "U.S. National Library of Medicine",
+  "© 2025 m-creations GmbH",
+]
+SPDX-License-Identifier = "LicenseRef-PublicDomain AND AGPL-3.0-or-later"

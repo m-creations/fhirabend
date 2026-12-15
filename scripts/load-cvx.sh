@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: © 2025 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Loads the CDC CVX vaccine code set into a running FHIRAbend. The
 # write compiles the system. The table is US public domain:
 #

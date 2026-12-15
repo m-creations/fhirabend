@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2023 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE OR REPLACE FUNCTION r4.promote_content_column(p_table text)
 RETURNS void AS $fn$
 DECLARE

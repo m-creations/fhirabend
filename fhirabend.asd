@@ -1,4 +1,5 @@
-;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;; SPDX-FileCopyrightText: © 2023 m-creations GmbH
+;;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defsystem "fhirabend"
   :description "End-to-end FHIR ingest demo: hclo HTTP server -> jaysimd

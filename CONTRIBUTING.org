@@ -1,0 +1,80 @@
+#+title: Contributing to FHIRAbend
+#+options: toc:nil
+
+Contributions are welcome: bug reports, corrections, tests and code.
+
+* Licence of your contribution
+
+FHIRAbend is published under the GNU Affero General Public License
+(AGPL), version 3 or later. m-creations GmbH also offers it under
+commercial licences. A contribution can only be merged when it can be
+distributed under both.
+
+You therefore have to accept the Contributor Licence Agreement, once.
+
+Read the [[https://github.com/m-creations/licensing/blob/main/CONTRIBUTOR_LICENCE_AGREEMENT.md][Contributor Licence Agreement]]. You keep the ownership of
+your contribution and grant m-creations GmbH the right to distribute it
+under the AGPL and under other licence terms. In return, m-creations
+GmbH commits to keep every merged contribution available under an
+open-source licence.
+
+When you open your first pull request, a bot asks you to accept the
+agreement. You accept by posting the exact text which is displayed to
+you by the bot in a comment on the pull request.
+
+The acceptance is recorded in the branch =contributor-signatures= of
+this repository and covers your later contributions as well. A pull
+request is merged only after every author of its commits has accepted.
+
+If you contribute on behalf of your employer, make sure that you are
+permitted to accept the agreement for these contributions.
+
+* What we cannot accept
+
+- Code copied or translated from another project, including another
+  FHIR server or FHIR library, unless its licence permits distribution
+  under terms of our choice. Name the source and the licence in the
+  pull request. Material under a copyleft licence of a third party
+  cannot be merged.
+- Test data without a licence that permits redistribution.
+- Content of licensed terminologies, such as LOINC, SNOMED CT or the
+  full RxNorm release under the UMLS licence. Tests use invented codes
+  in the layout of the release files instead.
+
+* How to make a change
+
+1. Open an issue and describe the change you intend, ideally before you
+   invest time and effort, so that it can be discussed and agreed.
+2. Change the files in this repository as you would in any Common Lisp
+   project, and add or adapt a test that shows the change.
+3. Run the tests against a PostgreSQL database:
+   =(asdf:test-system "fhirabend")=.
+4. Open a pull request and name the number of the issue in it.
+
+A pull request without an issue cannot be accepted.
+
+The maintainers may modify an accepted contribution so that it fits the
+rest of the code better. The merged commit can therefore differ from
+the one you submitted. You remain its author.
+
+* Commits and pull requests
+
+- One topic per pull request, with the tests that show the change.
+- The subject of a commit states the change. A body is optional and
+  short.
+- Written English is British.
+- Do not rewrite the history of a branch that is under review.
+
+* Reporting a security problem
+
+Do not open a public issue for a vulnerability. Report it by e-mail to
+security@m-creations.com, with the steps to reproduce it. We confirm
+the receipt and tell you how we proceed.
+
+* Licence of this file
+
+The text in this file is published under [[./LICENSES/AGPL-3.0-or-later.txt][GNU Affero General Public License, version 3 or later]]. m-creations GmbH also offers the server under commercial licences.
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+SPDX-FileCopyrightText: © 2026 m-creations GmbH

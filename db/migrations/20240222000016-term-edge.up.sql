@@ -1,3 +1,5 @@
+-- SPDX-FileCopyrightText: © 2024 m-creations GmbH
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 CREATE TABLE r4.term_edge (
     system_id integer NOT NULL REFERENCES r4.term_uri(id),
     child_code text NOT NULL,
