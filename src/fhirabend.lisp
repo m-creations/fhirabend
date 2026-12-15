@@ -46,15 +46,15 @@
         (migratum:driver-shutdown driver)))))
 
 (defun %v4-uuid ()
-  (let ((octets (make-array 16 :element-type '(unsigned-byte 8)))
-        (fd (sb-unix:unix-open "/dev/urandom" sb-unix:o_rdonly 0)))
-    (unless fd
-      (error "cannot open /dev/urandom"))
-    (unwind-protect
-         (sb-sys:with-pinned-objects (octets)
-           (unless (eql 16 (sb-unix:unix-read fd (sb-sys:vector-sap octets) 16))
-             (error "short read from /dev/urandom")))
-      (sb-unix:unix-close fd))
+  (let ((octets (make-array 16 :element-type '(unsigned-byte 8))))
+    (sb-sys:with-pinned-objects (octets)
+      (unless (eql 16 (sb-alien:alien-funcall
+                       (sb-alien:extern-alien
+                        "getrandom"
+                        (function sb-alien:long sb-alien:system-area-pointer
+                                  sb-alien:unsigned-long sb-alien:unsigned-int))
+                       (sb-sys:vector-sap octets) 16 0))
+        (error "getrandom failed: ~a" (sb-int:strerror))))
     (setf (aref octets 6) (logior #x40 (logand (aref octets 6) #x0f))
           (aref octets 8) (logior #x80 (logand (aref octets 8) #x3f)))
     (with-output-to-string (out)
