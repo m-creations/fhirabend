@@ -86,3 +86,10 @@ SPDX-FileCopyrightText = [
   "© 2025 m-creations GmbH",
 ]
 SPDX-License-Identifier = "LicenseRef-PublicDomain AND AGPL-3.0-or-later"
+
+# NOTICE quotes the copyright of third-party material; it is not its own
+[[annotations]]
+path = "NOTICE"
+precedence = "override"
+SPDX-FileCopyrightText = "2023 m-creations GmbH"
+SPDX-License-Identifier = "AGPL-3.0-or-later"

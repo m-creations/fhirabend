@@ -3,31 +3,34 @@ Copyright © 2023-present m-creations GmbH
 
 FHIRAbend is published under the GNU Affero General Public License,
 version 3 or later; its text is in LICENSES/AGPL-3.0-or-later.txt.
-Every file states its own copyright and licence, following the REUSE
-specification (https://reuse.software); REUSE.toml does this for the
-files that cannot carry a header.
+m-creations GmbH also offers it under commercial licences.
 
-Third-party material in the test data:
+Third-party material in this repository, with its licence; the licence
+texts are in LICENSES/, named by their SPDX identifiers.
 
-- test/tx-ecosystem/ (except run.py and known-failures.txt): test
-  cases of the HL7 FHIR terminology ecosystem,
-  https://github.com/HL7/fhir-tx-ecosystem-ig. Copyright (c) 2017,
-  HL7. CC0 1.0, LICENSES/CC0-1.0.txt.
-- conformance/inferno/fixtures/inferno-bulk-jwks.json: public keys
-  from the Inferno Bulk Data Test Kit,
-  https://github.com/inferno-framework/bulk-data-test-kit. Inferno
-  Team. Apache License 2.0, LICENSES/Apache-2.0.txt.
-- conformance/isik/testdata/basis.yaml: data template of the ISiK test
-  suite, https://github.com/gematik/isik-testsuite, adapted for this
-  project. Copyright 2025-2026 gematik GmbH. Apache License 2.0,
-  LICENSES/Apache-2.0.txt.
-- test/fixtures/cvx/cvx.txt: rows of the CVX vaccine code table of the
-  U.S. Centers for Disease Control and Prevention. Public domain,
-  LICENSES/LicenseRef-PublicDomain.txt.
-- test/fixtures/rxnorm/RXNCONSO.RRF: rows of the RxNorm Current
-  Prescribable Content of the U.S. National Library of Medicine, and
-  invented rows under 999xxx identifiers. The NLM rows are in the
-  public domain, LICENSES/LicenseRef-PublicDomain.txt.
+HL7 FHIR terminology ecosystem test cases, https://github.com/HL7/fhir-tx-ecosystem-ig
+  Used in:   test/tx-ecosystem/ (except run.py and known-failures.txt)
+  Copyright: Copyright (c) 2017, HL7
+  Licence:   CC0-1.0
 
-SPDX-FileCopyrightText: © 2023 m-creations GmbH
-SPDX-License-Identifier: AGPL-3.0-or-later
+Inferno Bulk Data Test Kit, https://github.com/inferno-framework/bulk-data-test-kit
+  Used in:   conformance/inferno/fixtures/inferno-bulk-jwks.json (public keys)
+  Copyright: Inferno Team
+  Licence:   Apache-2.0
+
+ISiK test suite, https://github.com/gematik/isik-testsuite
+  Used in:   conformance/isik/testdata/basis.yaml (data template, adapted
+             for this project)
+  Copyright: Copyright 2025-2026 gematik GmbH
+  Licence:   Apache-2.0
+
+CVX vaccine code table, U.S. Centers for Disease Control and Prevention
+  Used in:   test/fixtures/cvx/cvx.txt (rows of the table)
+  Copyright: none, public domain
+  Licence:   LicenseRef-PublicDomain
+
+RxNorm Current Prescribable Content, U.S. National Library of Medicine
+  Used in:   test/fixtures/rxnorm/RXNCONSO.RRF (rows of the release,
+             besides invented rows under 999xxx identifiers)
+  Copyright: none, public domain
+  Licence:   LicenseRef-PublicDomain
