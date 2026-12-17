@@ -16,7 +16,7 @@ RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
     echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
        > /etc/apt/sources.list.d/build.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-         libhclo libsesame \
+         libhclo0 libsesame0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY qlfile qlfile.lock ./
@@ -40,7 +40,7 @@ RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
     && echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
        > /etc/apt/sources.list.d/build.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-         libhclo libsesame \
+         libhclo0 libsesame0 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10000 --home /app fhirabend
 # Same shared-library paths and /app layout as the lisp stage: the
