@@ -161,7 +161,7 @@
                        (list "python3"
                              (namestring (asdf:system-relative-pathname
                                           "fhirabend"
-                                          "dev/check-exposition.py"))
+                                          "test/check-exposition.py"))
                              (namestring path))
                        :output :string :error-output :string
                        :ignore-error-status t))
