@@ -28,6 +28,7 @@ SPDX-License-Identifier = "AGPL-3.0-or-later"
 path = [
   "test/fixtures/loinc-*.csv",
   "test/fixtures/synthea-us-core-codes.json",
+  "conformance/inferno/Gemfile.lock",
   "conformance/inferno/config/presets/fhirabend.json.template",
   "conformance/inferno/scripts/fhirabend_standalone_with_commands_expected.json",
   "conformance/openid/config/*.json",
