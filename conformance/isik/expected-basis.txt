@@ -1,9 +1,9 @@
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	32
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	33
 fail	Composition-Post	Upload of an incorrect DocumentBundle with the POST Operation	34
-fail	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	32
+pass	Condition-Search	Validation of the search parameter definitions in the CapabilityStatement	32
 fail	Encounter-Search	Search for the Encounter by Account Identifier	84
-fail	Observation-Statuses-Search	Search for Observation resources by Status "final" and Encounter	70
+pass	Observation-Statuses-Search	Search for Observation resources by Status "final" and Encounter	70
 fail	Procedure-Search	Negative search for Procedure by ID, Status and Patient	85
 pass	Account-Read	Precondition	10
 pass	Account-Read	Read and Validate the Account by its ID	33
