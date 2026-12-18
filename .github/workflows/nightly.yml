@@ -1,0 +1,136 @@
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Nightly from the tip of main, and on a push that changes it: the
+# image, the test suite, and the OpenID, Inferno and ISiK conformance
+# kits against the image.
+
+name: "Nightly"
+on:
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+  # a change of the nightly itself runs it
+  push:
+    paths:
+      - .github/workflows/nightly.yml
+      - .github/scripts/conformance.sh
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  POSTGRES_IMAGE: ghcr.io/m-creations/postgres:17.12
+
+jobs:
+  image:
+    uses: ./.github/workflows/image.yml
+    with:
+      save: true
+
+  suite:
+    # jaysimd executes AVX2 as it loads, which GitHub's runners have
+    runs-on: ubuntu-24.04
+    container: ghcr.io/m-creations/sbcl:2.6.10-1.8.7
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: ghcr.io/m-creations/postgres:17.12
+        env:
+          POSTGRES_DB: fhirabend
+          POSTGRES_USER: fhirabend
+          POSTGRES_PASSWORD: fhirabend
+    env:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: fhirabend
+      PGUSER: fhirabend
+      PGPASSWORD: fhirabend
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare
+        run: |
+          # libhclo and libsesame are loaded through CFFI; the end-to-end
+          # tests use curl and python3
+          apt-get update -q
+          apt-get install -yq --no-install-recommends libhclo0 libsesame0 python3
+          # without these packages the suite skips its tenancy, RBAC and
+          # validation tests and still exits 0
+          scripts/fetch-fhir-packages.sh hl7.fhir.r5.core@5.0.0
+          # the r4 tenant with US Core: a checkout has no tenant directory
+          FHIR_PACKAGE_LINK_DIR=config/tenants/r4 scripts/fetch-fhir-packages.sh \
+            hl7.fhir.r4.core@4.0.1 hl7.fhir.us.core@6.1.0
+          qlot install
+      - name: Test
+        run: |
+          qlot exec sbcl --dynamic-space-size 24576 --non-interactive \
+            --eval '(ql:quickload "fhirabend/test")' \
+            --eval '(asdf:test-system "fhirabend")'
+
+  conformance:
+    needs: image
+    runs-on: ubuntu-24.04
+    # the ISiK suite alone runs about 45 minutes
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        kit: [openid, inferno, isik]
+    env:
+      KIT: ${{ matrix.kit }}
+      SUITE_TAG: release-v5.2.3
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: fhirabend-image
+          path: ${{ runner.temp }}
+      - name: Build the kit's image
+        run: |
+          zstd -dc "$RUNNER_TEMP/fhirabend.tar.zst" | docker load
+          docker build -t conformance --build-arg BASE_IMAGE=fhirabend \
+            -f "conformance/images/$KIT/Dockerfile" .
+      - name: Start the services
+        shell: bash
+        run: |
+          # every container on the host network, so every address is
+          # localhost, as the kits expect
+          run() { docker run -d --network host "$@" >/dev/null; }
+          run --name postgres -e POSTGRES_DB=fhirabend -e POSTGRES_USER=fhirabend \
+            -e POSTGRES_PASSWORD=fhirabend "$POSTGRES_IMAGE"
+          case $KIT in
+            openid)
+              suite=registry.gitlab.com/openid/conformance-suite
+              run --name mongodb mongo:6.0.13
+              # placeholders: the suite will not start with an empty client id
+              run --name server -e BASE_URL=https://localhost:8443 \
+                -e BASE_MTLS_URL=https://localhost:8444 -e MONGODB_HOST=localhost \
+                -e SPRING_PROFILES_ACTIVE=dev \
+                -e OIDC_GOOGLE_CLIENTID=google-client -e OIDC_GOOGLE_SECRET=google-secret \
+                -e OIDC_GITLAB_CLIENTID=gitlab-client -e OIDC_GITLAB_SECRET=gitlab-secret \
+                "$suite:$SUITE_TAG"
+              # its configuration proxies to the host name server
+              run --name nginx --add-host server:127.0.0.1 "$suite/nginx:$SUITE_TAG" ;;
+            inferno)
+              # pinned: the expected results were recorded with this validator
+              run --name validator infernocommunity/inferno-resource-validator:1.0.83 ;;
+          esac
+      - name: Run the kit
+        run: |
+          # the image's user writes the results into the checkout
+          chmod -R a+rwX "$GITHUB_WORKSPACE"
+          docker run --rm --network host -e SUITE_TAG -v "$GITHUB_WORKSPACE:/work" \
+            -w /work conformance .github/scripts/conformance.sh "$KIT"
+      - name: Service logs
+        if: always()
+        run: |
+          mkdir -p "conformance/$KIT/results"
+          for c in $(docker ps -aq); do
+            docker logs "$c" > "conformance/$KIT/results/$(docker inspect -f '{{.Name}}' "$c" | tr -d /).log" 2>&1
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: conformance-${{ matrix.kit }}
+          path: conformance/${{ matrix.kit }}/results/

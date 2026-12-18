@@ -3,7 +3,8 @@
 #
 # Builds the image and checks that it starts and answers
 # /fhir/metadata against PostgreSQL with binary_jsonb. A tag pushes
-# ghcr.io/<owner>/fhirabend:<tag>.
+# ghcr.io/<owner>/fhirabend:<tag>. Called with save, it leaves the
+# image as the artifact fhirabend-image for the jobs that follow.
 
 name: "Image"
 on:
@@ -12,6 +13,11 @@ on:
     tags: ['*']
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      save:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,6 +56,15 @@ jobs:
           done
           docker logs app
           exit 1
+      - name: Save
+        if: inputs.save
+        run: docker save fhirabend | zstd -T0 > "$RUNNER_TEMP/fhirabend.tar.zst"
+      - uses: actions/upload-artifact@v7
+        if: inputs.save
+        with:
+          name: fhirabend-image
+          path: ${{ runner.temp }}/fhirabend.tar.zst
+          retention-days: 1
       - name: Push
         if: github.ref_type == 'tag'
         env:
