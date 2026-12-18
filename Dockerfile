@@ -2,45 +2,38 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # This image requires AVX2 to build and to run: jaysimd is written
 # against sb-simd-avx2 with no scalar fallback.
-ARG NEXUS_URL
 # SBCL image with qlot preinstalled; pin the full tag
-# (<sbcl-version>-<qlot-sha7>)
-ARG REGISTRY_MIRROR
-ARG SBCL_IMAGE=${REGISTRY_MIRROR}cl/sbcl:2.6.7-ddd8743
+# (<sbcl-version>-<qlot-version>)
+ARG SBCL_IMAGE=ghcr.io/m-creations/sbcl:2.6.10-1.8.7
 
 FROM ${SBCL_IMAGE} AS lisp
-ARG NEXUS_URL
-# libhclo and libsesame (C shims loaded through CFFI) from the
-# package repository; the netrc secret doubles as apt auth
-RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
-    echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
-       > /etc/apt/sources.list.d/build.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-         libhclo0 libsesame0 \
+# libhclo and libsesame (C shims loaded through CFFI) from the apt
+# repository the base image configures
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libhclo0 libsesame0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY qlfile qlfile.lock ./
-RUN --mount=type=secret,id=netrc,target=/root/.netrc qlot install
+RUN qlot install
 COPY fhirabend.asd ./
 COPY src/ src/
 COPY db/migrations/ db/migrations/
 # config/ is not in the repository; the path must exist because
 # *tenants-dir* is baked into the dumped core
 RUN mkdir -p config/tenants
-RUN --mount=type=secret,id=netrc,target=/root/.netrc \
-    qlot exec sbcl --dynamic-space-size 8192 --non-interactive \
+RUN qlot exec sbcl --dynamic-space-size 8192 --non-interactive \
       --eval '(ql:quickload "fhirabend")' \
       --eval '(sb-ext:save-lisp-and-die "fhirabend.bin" :executable t :toplevel (function fhirabend:main) :save-runtime-options :accept-runtime-options)'
 
-FROM debian:bookworm-slim
-ARG NEXUS_URL
-RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
-    apt-get update && apt-get install -y --no-install-recommends \
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates \
-    && echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
-       > /etc/apt/sources.list.d/build.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-         libhclo0 libsesame0 \
+    && rm -rf /var/lib/apt/lists/*
+# the apt repository of the lisp stage, for the same two libraries
+COPY --from=lisp /etc/apt/keyrings/m-creations.gpg /etc/apt/keyrings/
+COPY --from=lisp /etc/apt/sources.list.d/m-creations.sources /etc/apt/sources.list.d/
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libhclo0 libsesame0 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10000 --home /app fhirabend
 # Same shared-library paths and /app layout as the lisp stage: the

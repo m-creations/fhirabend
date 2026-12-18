@@ -6,10 +6,7 @@ ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
 USER root
-# the netrc is mounted for apt: build secrets of the base image do
-# not carry over
-RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
-    apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-venv postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 

@@ -23,7 +23,7 @@ stages: [check, package, conformance, perf, report, promote]
 #   PACKAGE_REPOSITORY_URL      base address of the package repository
 #   PIPELINE_TEMPLATES_PROJECT  project of the included job templates
 #   COMPARE_PROJECT             project of the performance comparison
-#   NET_RC                      base64 netrc for the package repository
+#   NET_RC                      base64 netrc for the FHIR package registry
 #
 # Three kinds of pipeline:
 #
@@ -92,7 +92,7 @@ unit-tests:
     - *on-nightly
   # jaysimd executes AVX2 as it loads
   tags: [avx2]
-  image: ${REGISTRY_MIRROR}cl/sbcl:2.6.7-ddd8743
+  image: ghcr.io/m-creations/sbcl:2.6.10-1.8.7
   timeout: 45m
   variables:
     PGHOST: localhost
@@ -111,12 +111,9 @@ unit-tests:
   before_script:
     - echo "$NET_RC" | base64 -d > "$HOME/.netrc"
     - chmod 600 "$HOME/.netrc"
-    # apt reads the same netrc: auth.conf.d takes netrc syntax.
-    - cp "$HOME/.netrc" /etc/apt/auth.conf.d/build.conf
-    - echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main"
-        > /etc/apt/sources.list.d/build.list
-    # libhclo and libsesame are loaded through CFFI; the end-to-end tests
-    # use curl and python3
+    # libhclo and libsesame are loaded through CFFI, from the apt
+    # repository the image configures; the end-to-end tests use curl
+    # and python3
     - apt-get update && apt-get install -y --no-install-recommends
         libhclo0 libsesame0 curl ca-certificates python3
     # without these packages the suite skips its tenancy, RBAC and
@@ -157,10 +154,7 @@ fhirabend-image:
   tags: [avx2]
   variables:
     CONTAINER_NAME: "$DOCKER_PUSH_REGISTRY/fhirabend"
-    # the build reads the package repository credentials from this netrc
-    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc --opt build-arg:REVISION=$CI_COMMIT_SHA --opt build-arg:NEXUS_URL=$NEXUS_URL --opt build-arg:REGISTRY_MIRROR=$MIRROR"
-  before_script:
-    - echo $NET_RC | base64 -d > /tmp/netrc
+    BUILDKIT_CUSTOM_ARGS: "--opt build-arg:REVISION=$CI_COMMIT_SHA"
   script:
     - !reference [.build-container, script]
     # only a build of the default branch moves fhirabend:main
@@ -181,9 +175,8 @@ fhirabend-image:
     CONTAINER_BASE_IMAGE: "$DOCKER_PUSH_REGISTRY/fhirabend:$IMAGE_TAG"
     # the Dockerfile is a subpath; the context is the repository root
     DOCKER_CONTEXT: .
-    BUILDKIT_CUSTOM_ARGS: "--secret id=netrc,src=/tmp/netrc --opt build-arg:NEXUS_URL=$NEXUS_URL --opt build-arg:REGISTRY_MIRROR=$MIRROR"
-  before_script:
-    - echo $NET_RC | base64 -d > /tmp/netrc
+    # the ISiK image pulls the suite image through the proxy
+    BUILDKIT_CUSTOM_ARGS: "--opt build-arg:REGISTRY_MIRROR=$MIRROR"
 
 conformance-openid-image:
   extends: .conformance-image

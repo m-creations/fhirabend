@@ -3,18 +3,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # BASE_IMAGE is the released FHIRAbend image.
 ARG BASE_IMAGE
-ARG NEXUS_URL
 
 FROM ${BASE_IMAGE} AS server
 
-FROM ruby:3.3.6
-ARG NEXUS_URL
+FROM ruby:3.3.14-trixie
 
-RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
-    echo "deb [trusted=yes] $NEXUS_URL/repository/apt-bookworm bookworm main" \
-       > /etc/apt/sources.list.d/build.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-         libhclo0 libsesame0 postgresql-client python3 \
+# the apt repository of the server image, for the same two libraries
+COPY --from=server /etc/apt/keyrings/m-creations.gpg /etc/apt/keyrings/
+COPY --from=server /etc/apt/sources.list.d/m-creations.sources /etc/apt/sources.list.d/
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libhclo0 libsesame0 postgresql-client python3 \
     && rm -rf /var/lib/apt/lists/*
 
 # python3 for conformance/inferno/ci-seed.py: this image carries the

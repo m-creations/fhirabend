@@ -1,0 +1,8 @@
+("quicklisp" .
+ (:class qlot/source/dist:source-dist
+  :initargs (:distribution "https://beta.quicklisp.org/dist/quicklisp.txt" :%version :latest)
+  :version "2026-11-29"))
+("m-creations" .
+ (:class qlot/source/dist:source-dist
+  :initargs (:distribution "https://ql.m-creations.net/m-creations.txt" :%version :latest)
+  :version "2026.12.17-17.37.13"))

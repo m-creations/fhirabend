@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: © 2026 m-creations GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Builds the image and checks that it starts and answers
+# /fhir/metadata against PostgreSQL with binary_jsonb. A tag pushes
+# ghcr.io/<owner>/fhirabend:<tag>.
+
+name: "Image"
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    # jaysimd needs AVX2 to compile and to load, which GitHub's
+    # runners have
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build -t fhirabend --build-arg REVISION="$GITHUB_SHA" .
+      - name: Smoke test
+        shell: bash
+        run: |
+          # an r4 tenant with the R4 core package; the server writes
+          # its compiled registry into the tenant directory
+          t=$RUNNER_TEMP/fhir
+          FHIR_PACKAGE_STORE=$t/store FHIR_PACKAGE_LINK_DIR=$t/tenants/r4 \
+            scripts/fetch-fhir-packages.sh hl7.fhir.r4.core@4.0.1
+          chmod -R a+rwX "$t"
+          docker network create smoke
+          docker run -d --name db --network smoke -e POSTGRES_USER=fhirabend \
+            -e POSTGRES_PASSWORD=fhirabend -e POSTGRES_DB=fhirabend \
+            ghcr.io/m-creations/postgres:17.12
+          # the server's first act is to migrate; a refused connection is fatal
+          until docker exec db pg_isready -q -h 127.0.0.1 -U fhirabend; do sleep 1; done
+          docker run -d --name app --network smoke -p 8888:8888 \
+            -e PGHOST=db -e PGPORT=5432 -e PGUSER=fhirabend -e PGPASSWORD=fhirabend \
+            -v "$t:$t" -v "$t/tenants:/app/config/tenants" fhirabend
+          for _ in $(seq 60); do
+            curl -fs -o /dev/null http://127.0.0.1:8888/fhir/metadata && exit 0
+            sleep 5
+          done
+          docker logs app
+          exit 1
+      - name: Push
+        if: github.ref_type == 'tag'
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          image=ghcr.io/${OWNER,,}/fhirabend:$GITHUB_REF_NAME
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag fhirabend "$image"
+          docker push "$image"

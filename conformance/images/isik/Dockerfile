@@ -4,19 +4,17 @@
 # BASE_IMAGE is the released FHIRAbend image, SUITE_IMAGE the
 # ISiK test suite's.
 ARG BASE_IMAGE
-ARG NEXUS_URL
 ARG REGISTRY_MIRROR
 ARG SUITE_IMAGE=${REGISTRY_MIRROR}gematik1/isik-testsuite:3.0.5
 
 FROM ${SUITE_IMAGE} AS suite
 
 FROM ${BASE_IMAGE}
-ARG NEXUS_URL
 USER root
 
-RUN --mount=type=secret,id=netrc,target=/etc/apt/auth.conf.d/build.conf \
-    apt-get update && apt-get install -y --no-install-recommends \
-      openjdk-17-jre-headless maven python3 postgresql-client \
+# trixie ships Java 21, which runs the suite built for Java 17
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      openjdk-21-jre-headless maven python3 postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 # The suite as its image carries it, with its Maven repository, so

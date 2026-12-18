@@ -8,6 +8,12 @@ version = 1
 
 # Our own data
 
+# the lock file qlot writes
+[[annotations]]
+path = "qlfile.lock"
+SPDX-FileCopyrightText = "© 2023 m-creations GmbH"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
 [[annotations]]
 path = [
   "db/migrations/20230829000001-r4-resource-tables.down.sql",
