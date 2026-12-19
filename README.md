@@ -27,9 +27,9 @@ a deployment mounts.
   it against PostgreSQL and checks `/fhir/metadata`; a tag publishes it.
 - `.github/workflows/nightly.yml` runs the test suite and three
   conformance kits against the image: the OpenID Connect conformance
-  suite, Inferno (SMART App Launch, US Core, Bulk Data) and the ISiK
-  test suite. Each kit compares its results with a recorded baseline in
-  `conformance/`.
+  suite, Inferno (SMART App Launch, US Core, Bulk Data) and the
+  mandatory scenarios of the ISiK module Basis, stage 5. Each kit
+  compares its results with a recorded baseline in `conformance/`.
 
 ## Contributions
 

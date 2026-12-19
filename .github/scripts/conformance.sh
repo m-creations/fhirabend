@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: © 2026 m-creations GmbH
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Runs one conformance kit (openid, inferno or isik) inside its image,
-# from the root of the checkout. The services of the kit run in their
-# own containers on the host network, so every address is localhost.
+# Runs one conformance kit inside its image, from the root of the
+# checkout: openid, inferno, or isik (the ISiK module Basis). The
+# services of the kit run in their own containers on the host network,
+# so every address is localhost.
 set -euo pipefail
 kit=$1
 

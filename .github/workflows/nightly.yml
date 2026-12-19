@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Nightly from the tip of main, and on a push that changes it: the
-# image, the test suite, and the OpenID, Inferno and ISiK conformance
-# kits against the image.
+# image, the test suite, and the conformance kits against the image:
+# OpenID, Inferno and the ISiK module Basis.
 
 name: "Nightly"
 on:
@@ -71,7 +71,7 @@ jobs:
   conformance:
     needs: image
     runs-on: ubuntu-24.04
-    # the ISiK suite alone runs about 45 minutes
+    # the ISiK Basis scenarios alone run about 45 minutes
     timeout-minutes: 90
     strategy:
       fail-fast: false
